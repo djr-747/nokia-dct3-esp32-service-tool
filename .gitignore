@@ -1,0 +1,47 @@
+# Handset images, identity records and local acquisition evidence
+/backups/
+/dumps/
+/dct3-output/
+/WORKLOG.md
+/docs/restore.md
+
+# Local builds, releases and experiments
+/build/
+/dist/
+/tmp/
+/emu/
+/.venv/
+/.ruff_cache/
+/.coverage
+*.py[cod]
+__pycache__/
+*.o
+*.elf
+
+# Generated firmware header. Regenerate with make images.
+/firmware/dct3_service/images.h
+
+# Bench captures and external reference material stay local.
+/bench/
+/reference/
+*.fls
+*.bt2
+*.tia
+*.Tia
+*.TIA
+*.FLS
+*.bin
+*.BIN
+*.rom
+*.hex
+*.eep
+*.eeprom
+*.dump
+*.fiasco
+*.log
+*.audit
+*.partial
+*.zip
+*.exe
+*.pdf
+pair.txt

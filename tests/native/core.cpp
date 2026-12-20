@@ -1,0 +1,1832 @@
+// Offline tests. The bridge is scripted and has no OS port handle.
+#include "desktop.hpp"
+#include "eeprom.hpp"
+#include "provision.hpp"
+#include "service.hpp"
+#include "survey.hpp"
+#include "../../firmware/handset/xfer_codec.h"
+#include <family_images.h>
+#include <emulator_images.h>
+#include <algorithm>
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include <thread>
+
+using namespace dct3;
+namespace {
+unsigned tests = 0;
+void check(bool ok, const std::string& what) {
+  require(ok, "Test failed: " + what);
+  ++tests;
+}
+template <class Test>
+void reject(Test fn, const std::string& what) {
+  try {
+    fn();
+  } catch (const Error&) {
+    ++tests;
+    return;
+  }
+  throw Error("Expected rejection: " + what);
+}
+Bytes bytes(std::string_view s) { return {s.begin(), s.end()}; }
+void writeWord(Bytes& data, unsigned pos, uint32_t value) {
+  for (unsigned i = 0; i < 4; ++i) data[pos + 3 - i] = uint8_t(value >> (i * 8));
+}
+void copyAt(Bytes& data, unsigned pos, std::string_view text) {
+  std::copy(text.begin(), text.end(), data.begin() + pos);
+}
+Bytes testImage() {
+  Bytes data(2 * MiB, 255);
+  data[0] = 0x20;
+  data[1] = 0x65;
+  copyAt(data, 0x100, "V 5.31\n28-06-01\nNSM-3\n");
+  copyAt(data, 0x14d358, "PPM");
+  data[0x14d35b] = 0;
+  copyAt(data, 0x14d35c, "V 05.31\n28-06-01\nNSM-3\n");
+  data[0x14d358 + 40] = 'A';
+  data[0x1d0000] = 42;
+  return data;
+}
+Bytes record(unsigned a, View data) {
+  unsigned n = unsigned(data.size());
+  Bytes out{11, uint8_t(a >> 16), uint8_t(a >> 8), uint8_t(a),
+            0,  uint8_t(n >> 16), uint8_t(n >> 8), uint8_t(n),
+            255};
+  for (auto v : data) out[4] -= v;
+  for (int i = 1; i < 8; ++i) out[8] -= out[i];
+  append(out, data);
+  return out;
+}
+void externalEeprom(const fs::path& dir) {
+  unsigned count = 0;
+  for (const auto& m : models) {
+    const auto& memory = m.board.i2c;
+    if (!memory.kib) continue;
+    ++count;
+    Bytes data(memory.bytes());
+    for (size_t i = 0; i < data.size(); ++i) data[i] = uint8_t(11 * i + 9);
+    const auto before = data;
+    const auto checked = checkEeprom(m, data);
+    const auto twice = checkEeprom(m, checked.corrected);
+    check(checked.records.size() >= 2 && checked.changes && !twice.changes &&
+              twice.corrected == checked.corrected && before == data,
+          std::string(m.name) + " checksum repair reaches a fixed point");
+    for (const auto& r : checked.records)
+      std::copy_n(checked.corrected.begin() + r.offset, r.width, data.begin() + r.offset);
+    check(data == checked.corrected, "Only EEPROM checksum bytes changed");
+    reject([&] { checkEeprom(m, View(data).first(data.size() - 1)); }, "Truncated EEPROM");
+    data.push_back(0xff);
+    reject([&] { checkEeprom(m, data); }, "Oversized EEPROM");
+    reject([&] { checkEeprom(m, Bytes(memory.bytes(), 255)); }, "Uniform EEPROM");
+  }
+  check(count == 10 && modelOf("5110").board.i2c.banked() &&
+            modelOf("6110").board.i2c.bytes() == 8192 && modelOf("3210").board.i2c.scl == 3 &&
+            !modelOf("5510").board.i2c.kib, "External EEPROM profile sizes and clock pins");
+  const auto& up8t = modelOf("6110").board;
+  check(up8t.genOut1Vpp && up8t.i2c.scl == 2 && up8t.i2c.writeControl == 3 &&
+            up8t.link == LinkPreset::Slow && !modelOf("6110").compressed(),
+        "UP8T flash enable and EEPROM protection use separate MAD2 pins");
+  Bytes known(2048, 1);
+  known[0x74] = 0x91;
+  known[0x75] = 0xa8;
+  auto result = checkEeprom(modelOf("5110"), known);
+  check(be(result.corrected, 0x3e, 2) == 62 && be(result.corrected, 0x11e, 2) == 220,
+        "Big-endian record and tune checksums exclude two correction bytes");
+  for (const char* phone : {"6110", "6130", "6150", "8810"}) {
+    const auto& m = modelOf(phone);
+    Bytes data(m.board.i2c.bytes(), 1);
+    data[0x74] = 0xa7;
+    data[0x75] = 0x3c;
+    const unsigned field = m.board.i2c.records == RecordMap::Nsm1 ? 0x164 : 0x11e;
+    const auto report = checkEeprom(m, data);
+    check(be(report.corrected, field, 2) == field - 0x42 && report.corrected[0x74] == 0xa7 &&
+              report.corrected[0x75] == 0x3c && report.records.back().offset == field,
+          std::string(phone) + " omits both calibration bytes from the tune checksum");
+    auto stale = report.corrected;
+    stale[field + 1] ^= 14;
+    const auto repaired = checkEeprom(m, stale);
+    check(repaired.changes == 1 && repaired.corrected == report.corrected,
+          "Repair of one stale checksum preserves all calibration data");
+  }
+  auto source = dir / "eeprom.bin", fixed = dir / "fixed.bin";
+  saveNew(source, known);
+  reject([&] { run(parse({"eeprom", "check", "--model", "5110", pathText(source)}), {}); },
+         "Bad checksum must fail check");
+  run(parse({"eeprom", "repair", "--model", "5110", pathText(source), "-o", pathText(fixed)}), {});
+  run(parse({"eeprom", "check", "--model", "5110", pathText(fixed)}), {});
+  check(readFile(source) == known && readFile(fixed) == result.corrected,
+        "Offline repair preserves original");
+  reject([&] { run(parse({"eeprom", "repair", "--model", "5110", pathText(source), "-o",
+                           pathText(source)}), {}); }, "In-place EEPROM repair");
+  reject([&] { parse({"eeprom", "read", "--model", "5510", "--port", "none", "-o", "out"}); },
+         "Flash-only handset");
+  reject([&] { parse({"eeprom", "restore", "--model", "5110", "--start", "200000"}); },
+         "No partial EEPROM writes");
+  reject([&] { run(parse({"eeprom", "restore", "--model", "5110", "--port", "absent",
+                          pathText(source), "-o", pathText(dir / "missing")}), {}); },
+         "EEPROM restore needs approval");
+
+  auto api = parse({"id", "--model", "6150", "--port", "test", "--internal-ram"});
+  check(api.request.internalRam && !api.request.lcd.value_or(true), "Internal RAM has no LCD");
+  for (const auto flag : {"--lcd", "--compress-read", "--ram-kib", "--bt2", "--busc"}) {
+    std::vector<std::string> args{"read", "--port", "test", "--model", "6150", "--internal-ram", flag};
+    if (std::string_view(flag) == "--ram-kib") args.push_back("128");
+    if (std::string_view(flag) == "--busc") args.push_back("6a0f6120");
+    if (std::string_view(flag) == "--bt2") args.push_back("loader.bin");
+    reject([&] { parse(args); }, std::string("Unsafe recovery option ") + flag);
+  }
+  reject([] { parse({"id", "--model", "3210", "--port", "test", "--internal-ram"}); },
+         "Wrong HPI window");
+  reject([] { parse({"id", "--model", "6150", "--port", "emu:1234", "--internal-ram"}); },
+         "Internal RAM reader on the emulator protocol");
+  reject([] { parse({"write", "--model", "6150", "--port", "test", "--internal-ram"}); },
+         "Internal RAM NOR writes");
+  reject([&] { parse({"eeprom", "restore", "--model", "5110", "--port", "test", "--internal-ram",
+                      "--overwrite-eeprom", "--confirm", hash(known), "-o", "out", pathText(source)}); },
+         "Internal RAM replacement EEPROM bytes");
+  const auto rescue = dir / "rescue";
+  fs::create_directories(rescue);
+  saveNew(rescue / "A.bin", known);
+  saveNew(rescue / "B.bin", known);
+  saveText(rescue / "pair.txt", "DCT3-I2C/1 5110 2048 " + hash(known) + " unbound\n");
+  reject([&] { (void)reviewEeprom(modelOf("5110"), rescue); },
+         "Desktop must reject an unbound pair before showing restore approval");
+  auto refuseBeforePort = [](const Options& job, const std::string& reason) {
+    try {
+      eepromCommand(job, {});
+    } catch (const Error& e) {
+      check(std::string_view(e.what()).find(reason) != std::string_view::npos,
+            "EEPROM rejected before opening serial port: " + reason + " (" + e.what() + ")");
+      return;
+    }
+    throw Error("Unexpected access to an unapproved EEPROM");
+  };
+  for (const auto& invalid : {source, rescue}) {
+    auto guarded = parse({"eeprom", "restore", "--model", "5110", "--port", "absent",
+                          "--overwrite-eeprom", "--confirm", hash(known), "--base", pathText(invalid),
+                          "-o", pathText(dir / "guard"), pathText(source)});
+    refuseBeforePort(guarded, invalid == source ? "paired backup directory" : "no COBBA binding");
+  }
+  auto refresh = parse({"eeprom", "refresh", "--model", "5110", "--port", "absent", "--internal-ram",
+                        "--overwrite-eeprom", "--confirm", hash(known), "-o", pathText(dir / "no-write"),
+                        pathText(rescue)});
+  refresh.approval = hash(result.corrected);
+  refuseBeforePort(refresh, "--confirm");
+  refresh.approval = hash(known);
+  refresh.files = {source};
+  refuseBeforePort(refresh, "matching pair");
+  refresh.files = {rescue};
+  refresh.request.internalRam = false;
+  refuseBeforePort(refresh, "no COBBA binding");
+  refresh.eepromAction = "restore";
+  refuseBeforePort(refresh, "no COBBA binding");
+
+  using namespace dct3::ui;
+  Desktop desktop(parse({"gui", "--model", "5110", "--port", "unused-for-review"}));
+  desktop.output = pathText(dir);
+  desktop.options.fast = true;
+  desktop.options.files = {source};
+  desktop.options.request.overwrite = true;
+  desktop.perform(SerialMemoryMenu);
+  check(desktop.modal == Modal::Popup && desktop.items.size() == 6 &&
+            desktop.items.front().title.find("2 KiB") != std::string::npos,
+        "Desktop offers whole-chip operations for selected EEPROM size");
+  desktop.perform(Choice, 5);
+  check(desktop.modal == Modal::Browser && desktop.owner == EeRestore, "EEPROM file picker");
+  desktop.browserText = pathText(fs::absolute(fixed));
+  desktop.perform(SelectPath);
+  check(desktop.modal == Modal::Question && !desktop.busy &&
+            desktop.approved.command == "eeprom" && desktop.approved.eepromAction == "restore" &&
+            !desktop.approved.fast && desktop.approved.approval == hash(result.corrected) &&
+            desktop.approved.files == std::vector{fs::absolute(fixed)} &&
+            desktop.body.find("Raw file") != std::string::npos &&
+            desktop.approved.output.parent_path() == dir, "EEPROM review isolated from NOR options");
+  desktop.key(Key::Enter);
+  check(desktop.modal == Modal::Closed && !desktop.busy && desktop.approved.approval.empty(),
+        "Enter cancels an EEPROM restore");
+  saveNew(dir / "A.bin", result.corrected);
+  saveNew(dir / "B.bin", result.corrected);
+  saveText(dir / "pair.txt", "DCT3-I2C/1 5110 2048 " + hash(result.corrected) + " " + hash(known));
+  desktop.perform(EeRestore);
+  desktop.browserText = pathText(fs::absolute(dir / "pair.txt"));
+  desktop.perform(SelectPath);
+  check(desktop.modal == Modal::Question &&
+            desktop.body.find("handset must match") != std::string::npos &&
+            desktop.approved.files == std::vector{fs::absolute(dir)}, "Paired EEPROM restore");
+  desktop.perform(Cancel);
+  desktop.perform(EeCheck);
+  desktop.browserText = pathText(fs::absolute(dir / "pair.txt"));
+  desktop.perform(SelectPath);
+  const auto timeout = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (desktop.busy && std::chrono::steady_clock::now() < timeout) desktop.tick();
+  check(!desktop.busy && desktop.lastResult == "Done" && desktop.options.files.front() == source,
+        "Offline desktop EEPROM check preserves NOR state");
+  Desktop other(parse({"gui", "--model", "5510"}));
+  other.perform(SerialMemoryMenu);
+  check(other.modal == Modal::Info && !other.busy, "No I2C menu on NOR-only profiles");
+}
+
+void surveyTables(const fs::path& dir) {
+  // Construct artificial data records in bus order. The second selector
+  // width and the wildcard are independent of the chip catalogue.
+  auto table = [](bool wide, std::initializer_list<uint32_t> ids) {
+    Bytes data{0x55, 0x44, 0x33};
+    unsigned index = 0;
+    for (auto id : ids) {
+      if (wide) data.push_back(0);
+      data.push_back(++index);
+      add32(data, id);
+      data.push_back(0xff);
+      data.push_back(0xff);
+    }
+    return data;
+  };
+  fs::create_directories(dir / "3330" / "release");
+  fs::create_directories(dir / "3410");
+  auto raw = table(false, {0x00898896, 0x0089ffff, 0x00200090, 0x00898896});
+  saveNew(dir / "3330" / "release" / "a.fls", raw);
+  saveNew(dir / "3410" / "b.FLS", table(true, {0x00200090, 0x00898896, 0x0089fefe}));
+  saveNew(dir / "3410" / "one.fls", table(true, {0x00898890, 0x00898890, 0x0089ffff}));
+  raw.resize(3 + 2 * 7 - 1);
+  saveNew(dir / "3410" / "cut.fls", raw);
+  const auto report = surveyFirmware(dir);
+  check(report.find("4 images, 2 with tables, 2 distinct tables, 2 models") != std::string::npos &&
+            report.find("| `00898896` | 1, 2, 4 | 3330, 3410 |") != std::string::npos,
+        "Detect both selector widths and merge repeated entries");
+  check(report.find("0089FEFE") != std::string::npos && report.find("0089FFFF") == std::string::npos &&
+            report.find("00898890") == std::string::npos,
+        "Report leads near known parts and exclude wildcards and weak matches");
+}
+void basics() {
+  check(hash({}) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "SHA empty");
+  check(hash(bytes("abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        "SHA abc");
+  check(hash(Bytes(1000000, 'a')) ==
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0",
+        "SHA million");
+  check(crc(bytes("123456789")) == 0xcbf43926, "IEEE CRC32");
+  check(decode(encode(bytes("binary data"))) == bytes("binary data"), "hex round trip");
+  reject([] { (void)decode("0123ab9"); }, "odd bytes");
+  reject([] { (void)number("xxx"); }, "bad number");
+  reject([] { (void)modelOf("NHM-5"); }, "ambiguous product");
+  check(modelOf("nsm-3").settings == 0x3d0000 && modelOf("3210").vpp(), "models");
+  for (const auto& m : models) {
+    check(m.mib == 1 || m.mib == 2 || m.mib == 4, "geometry");
+    check(m.ppm[0] > Base && m.ppm[0] < m.preserve() && m.preserve() <= m.end(), "partitions");
+    check(exampleChip(m).size() == m.size(), "default plan capacity");
+  }
+  {
+    auto layout = [](std::vector<std::string> args) {
+      args.insert(args.begin(), "layout");
+      std::string result;
+      run(parse(args), {[&](const auto& row) { result += row + "\n"; }, {}, {}});
+      return result;
+    };
+    auto top = layout({"--model", "6210", "--chip", "00898896"});
+    check(top.find("200000-5EFFFF  000000-3EFFFF  000000-3EFFFF  63 x 64 KiB") != std::string::npos &&
+          top.find("5F0000-5FFFFF  3F0000-3FFFFF  3F0000-3FFFFF  8 x 8 KiB") != std::string::npos,
+          "Linear A21 CPU, file and chip offsets");
+    auto direct = layout({"--model", "5210", "--chip", "00898896"});
+    check(direct.find("3F0000-3FFFFF  1F0000-1FFFFF  3F0000-3FFFFF") != std::string::npos &&
+          direct.find("400000-5FFFFF  200000-3FFFFF  000000-1FFFFF") != std::string::npos,
+          "Direct A21 CPU, file and chip offsets");
+    auto bottom = layout({"--model", "6250", "--chip", "00898897", "--detail"});
+    check(bottom.find("200000-201FFF") != std::string::npos &&
+          bottom.find("20E000-20FFFF") != std::string::npos &&
+          bottom.find("71 sectors") != std::string::npos, "Individual bottom sectors");
+    check(layout({"--model", "6210", "--chip", "001F00C8"}).find("unconfirmed") !=
+          std::string::npos, "Array IDs do not imply erase geometry");
+    reject([&] { layout({"--model", "6210"}); }, "layout without ID");
+    reject([&] { layout({"--model", "6210", "--chip", "00B00048"}); }, "wrong layout capacity");
+  }
+  check(parse({"emu-flash", "--stay", "image.fls"}).request.port == "emu:8210", "emulator default");
+  check(parse({"gui", "--port", "emu:8210", "--stay"}).stay, "desktop park preference");
+  {
+    auto f = parse({"write", "--fast", "--model", "8210", "--port", "COM1", "-o", "x.fls",
+                    "img.fls"});
+    check(f.fast && !f.verify && f.source.empty(), "fast write parse without base");
+    auto fv = parse({"write", "--fast", "--verify", "--model", "8210", "--port", "COM1", "-o",
+                     "x.fls", "img.fls"});
+    check(fv.verify, "fast write verify parse");
+    auto nv = parse({"write", "--base", "before", "--no-verify", "--model", "8210", "--port",
+                     "COM1", "-o", "x.fls", "img.fls"});
+    check(!nv.fast && !nv.verify, "safe write no-verify parse");
+    reject([] {
+      (void)parse({"plan", "--fast", "--model", "8210", "--base", "before", "img.fls"});
+    }, "fast only applies to write/emu-flash");
+    auto p = parse({"provision", "--model", "8210", "--mcu", "mcu", "--ppm", "ppm", "--eeprom",
+                    "ee", "--imei", "490154208210015", "--serial", "TEST00001", "-o", "out"});
+    check(p.serial == "TEST00001", "provision serial parse");
+    auto zr = parse({"verify", "--compress-read", "--busc", "590f6520", "--ram-kib", "128",
+                     "page.fls"});
+    check(zr.request.compressRead && zr.request.busc == 0x590f6520u &&
+              zr.request.ramKib == 128,
+          "compressed read and BusC overrides parse");
+    auto zw = parse({"write", "--fast", "--compress-write", "--model", "8210", "--port", "COM1",
+                     "-o", "x.fls", "img.fls"});
+    check(zw.request.compressWrite && !zw.request.compressRead, "compressed write parse");
+    auto tw = parse({"write", "--fast", "--pup-timing", "6,1,2", "--read-timing", "3,3,3",
+                     "--reply-timing", "6,6,16", "--model", "8210", "--port", "COM1", "-o",
+                     "x.fls", "img.fls"});
+    check(tw.request.pupTiming && tw.request.pupTiming->setup == 6 &&
+              tw.request.pupTiming->low == 1 && tw.request.pupTiming->high == 2 &&
+              tw.request.readTiming && tw.request.readTiming->low == 3 &&
+              tw.request.readTiming->high == 3 && tw.request.readTiming->gap == 3 &&
+              tw.request.replyTiming && tw.request.replyTiming->low == 6 &&
+              tw.request.replyTiming->high == 6 && tw.request.replyTiming->gap == 16,
+          "resident payload timing overrides parse");
+    reject([] {
+      (void)parse({"read", "--pup-timing", "0,1,1", "page.fls"});
+    }, "zero PUP payload timing");
+    reject([] {
+      (void)parse({"read", "--read-timing", "3,3", "page.fls"});
+    }, "short read timing list");
+    reject([] {
+      (void)parse({"read", "--reply-timing", "6,6,41", "page.fls"});
+    }, "out-of-range reply timing");
+    reject([] {
+      (void)parse({"read", "--compress-read", "--busc", "0", "page.fls"});
+    }, "zero BusC override");
+    reject([] {
+      (void)parse({"read", "--compress-read", "--ram-kib", "64", "page.fls"});
+    }, "out-of-range RAM override");
+  }
+  reject([] { run(parse({"read", "--port", "not-an-open-port", "-o", "unused.fls"}), {}); },
+         "USB needs a model");
+  reject([] { run(parse({"pulse", "--port", "emu:8210", "--ms", "100"}), {}); },
+         "no physical relay on virtual cable");
+  check(parse({"read", "--start", "20aff0", "--end", "20aff1"}).request.end == 0x20aff2,
+        "inclusive end");
+  reject([] { (void)parse({"write", "--oops", "foo"}); }, "unknown option");
+  reject([] { (void)parse({"read", "--lcd", "--no-lcd"}); }, "conflicting LCD choices");
+  reject([] { (void)parse({"emu-flash", "--scope", "blank", "--start", "201000"}); },
+         "missing erase end");
+  reject([] { (void)parse({"write", "--port", "auto", "img.fls"}); }, "write missing base");
+  reject([] { (void)parse({"emu-run", "--port", "emu:8210", "--port", "COM1"}); },
+         "repeated option");
+  reject(
+      [] {
+        auto o = parse({"emu-run", "--port", "/dev/ttyUSB0"});
+        run(o, {});
+      },
+      "never route emu-run to USB");
+  reject([] { (void)connectEmulator("emu:badhost:8210"); }, "non-local endpoint");
+  reject([] { (void)connectEmulator("emu:80"); }, "out of range");
+}
+void fastWrite() {
+  auto& m = modelOf("8210");
+  auto& c = chipOf("008988C2");
+  Bytes old(c.size(), 0x55), target(c.size(), 0xff);
+  target[0] = 0x20;
+  target[1] = 0x65;
+  target[0x340000 - Base + 7] = 0x42;
+  target[0x3d0000 - Base + 0x26] = 0x99;
+  auto full = fastPlan(m, c, target, Scope::Full);
+  check(full.sectors.size() == 39 && full.eraseCount == 39, "fast full plan erases all sectors");
+  check(full.sectors.back().start == Base, "fast plan leaves reset vectors last");
+  for (auto& sec : full.sectors) {
+    check(sec.batches.front().jobs.front().op == Op::EraseBlind,
+          "fast sector starts with blind erase");
+    for (auto& b : sec.batches) (void)b.encode();
+  }
+  for (auto& sec : full.sectors)
+    for (auto& b : sec.batches) executeOffline(old, c, b);
+  identical(target, old);
+
+  Bytes programImage(c.size(), 0x55), programTarget = programImage;
+  programTarget[0x300000 - Base] = 0x12;
+  programTarget[0x3d0000 - Base] = 0x42;
+  auto program = fastPlan(m, c, programTarget, Scope::Program);
+  check(program.sectors.size() == 29 && program.eraseCount == 29,
+        "fast program excludes settings sectors");
+  for (auto& sec : program.sectors)
+    for (auto& b : sec.batches) executeOffline(programImage, c, b);
+  check(std::equal(programTarget.begin(), programTarget.begin() + (0x3d0000 - Base),
+                   programImage.begin()) &&
+            programImage[0x3d0000 - Base] == 0x55,
+        "fast program preserves settings sector");
+
+  Bytes rangeTarget(c.size(), 0xff);
+  rangeTarget[Base + 1] = 0x42;
+  reject(
+      [&] { (void)fastPlan(m, c, rangeTarget, Scope::Range, Base + 1, Base + 2); },
+      "fast partial sector needs base or full-sector range");
+  auto partial = fastPlan(m, c, rangeTarget, Scope::Range, Base + 1, Base + 2, true);
+  Bytes rb(c.size(), 0x11);
+  for (auto& sec : partial.sectors)
+    for (auto& b : sec.batches) executeOffline(rb, c, b);
+  identical(View(rangeTarget).first(Main), View(rb).first(Main));
+  check(rb[Main] == 0x11, "Fast partial range leaves adjacent sectors untouched");
+  check(scopeTouchesSettings(m, Scope::Full) && !scopeTouchesSettings(m, Scope::Program) &&
+            !scopeTouchesSettings(m, Scope::Range, Base, 0x3d0000) &&
+            scopeTouchesSettings(m, Scope::Range, 0x3d0000, 0x3e0000),
+        "settings scope detection");
+
+  auto probe = probeBatch(target, Base, 1);
+  auto erase = full.sectors.back().batches.front().jobs.front();
+  Batch bad;
+  bad.jobs = {probe.jobs[0], erase};
+  reject([&] { (void)bad.encode(); }, "blind erase must be first job in a batch");
+}
+void compressedTransfers() {
+  check(modelOf("8210").busc == 0x590f6520u && modelOf("8210").ramKib == 256 &&
+            modelOf("8210").compressed(),
+        "8210 BusC/SRAM inventory");
+  check(modelOf("5210").busc == 0x590f6520u && modelOf("5210").ramKib == 512 &&
+            modelOf("5210").compressed(),
+        "5210 BusC/SRAM inventory");
+  check(modelOf("3410").busc == 0xee176520u && modelOf("3410").ramKib == 512,
+        "3410 BusC/SRAM inventory");
+  check(modelOf("6210").busc == 0x7f0f6120u && modelOf("6210").ramKib == 512,
+        "6210 BusC/SRAM inventory");
+  check(modelOf("7110").busc == 0x590f6120u && modelOf("7110").compressed(),
+        "7110 BusC inventory");
+  check(modelOf("8810").busc == 0x6a0f6520u && modelOf("8810").ramKib == 256,
+        "8810 BusC inventory");
+  check(modelOf("5110").busc == 0x6a0f6120u && modelOf("5110").ramKib == 64 &&
+            !modelOf("5110").compressed(),
+        "64 KiB 5110 stays on raw RS01");
+  for (const auto& m : models) {
+    check(m.busc != 0 && (m.ramKib == 64 || m.ramKib >= 128),
+          "every profile has an inventory entry");
+    if (m.config) {
+      check(m.config == uint8_t(m.busc >> 8) &&
+                &secondaryFor(m.config) == (m.config == 0x61 ? &secondary61 : &secondary) &&
+                &guestSecondaryFor(m.config) ==
+                    (m.config == 0x61 ? &guestSecondary61 : &guestSecondary),
+            "hardware and emulator BT2 startup selection");
+    }
+    check(m.compressed() == (m.busc != 0 && m.ramKib >= 128 && m.config != 0),
+          "compression capability follows BusC, SRAM and BT2 config");
+  }
+
+  std::vector<uint16_t> hash(DCT3_XFER_HASH);
+  auto roundTrip = [&](const Bytes& raw, bool requireLz4 = false) {
+    Bytes frame(DCT3_XFER_HEADER + raw.size());
+    const auto len = dct3_xfer_build(raw.data(), raw.size(), frame.data(), frame.size(), hash.data());
+    check(len >= DCT3_XFER_HEADER && len <= DCT3_XFER_HEADER + raw.size(),
+          "frame built within bound");
+    check(dct3_xfer_get32(frame.data()) == DCT3_XFER_PREFIX &&
+              dct3_xfer_get32(frame.data() + 4) == DCT3_XFER_MAGIC,
+          "frame prefix and magic");
+    Bytes out(raw.size());
+    size_t produced = 0;
+    uint32_t codec = 9, wire = 0;
+    check(dct3_xfer_parse(frame.data(), len, out.data(), out.size(), &produced, &codec, &wire),
+          "framed block decodes");
+    check(produced == raw.size() && out == raw &&
+              dct3_xfer_get32(frame.data() + 16) == wire,
+          "framed round trip and wire length");
+    if (requireLz4) check(codec == DCT3_XFER_LZ4 && wire < raw.size(), "LZ4 reduces block");
+    return std::make_pair(frame, len);
+  };
+  const Bytes blank(4096, 0xff);
+  auto blankFrame = roundTrip(blank, true);
+  Bytes pattern(4096);
+  for (size_t i = 0; i < pattern.size(); ++i) {
+    pattern[i] = uint8_t((i % 64u) < 32u ? 0x55 : uint8_t(i * 13u + (i >> 5)));
+  }
+  roundTrip(pattern);
+  Bytes random(4096);
+  uint32_t rng = 0x12345678u;
+  for (auto& b : random) {
+    rng = rng * 1664525u + 1013904223u;
+    b = uint8_t(rng >> 24);
+  }
+  roundTrip(random);
+  Bytes maxRaw(DCT3_XFER_MAX_RAW);
+  for (size_t i = 0; i < maxRaw.size(); ++i) maxRaw[i] = uint8_t(i < 4096 ? 0 : (i % 23));
+  roundTrip(maxRaw);
+
+  // Corrupt payload, CRC, lengths and decoder bounds must fail closed.
+  Bytes bad = blankFrame.first;
+  bad[bad.size() - 1] ^= 1;
+  Bytes out(4096);
+  size_t produced = 0;
+  check(!dct3_xfer_parse(bad.data(), bad.size(), out.data(), out.size(), &produced, nullptr,
+                         nullptr),
+        "payload corruption rejected");
+  bad = blankFrame.first;
+  dct3_xfer_put32(bad.data() + 20, dct3_xfer_get32(bad.data() + 20) ^ 1);
+  check(!dct3_xfer_parse(bad.data(), bad.size(), out.data(), out.size(), &produced, nullptr,
+                         nullptr),
+        "raw CRC mutation rejected");
+  bad = blankFrame.first;
+  dct3_xfer_put32(bad.data() + 16, 0x10000u);
+  check(!dct3_xfer_parse(bad.data(), bad.size(), out.data(), out.size(), &produced, nullptr,
+                         nullptr),
+        "wire length mutation rejected");
+  check(!dct3_xfer_parse(blankFrame.first.data(), blankFrame.second, out.data(), 2048,
+                         &produced, nullptr, nullptr),
+        "decompression output bound enforced");
+  const uint8_t zeroOffset[] = {0x10, 'a', 0x00, 0x00};
+  check(!dct3_lz4_decompress(zeroOffset, sizeof zeroOffset, out.data(), out.size(), &produced),
+        "zero LZ4 offset rejected");
+  const uint8_t shortToken[] = {0xf0};
+  check(!dct3_lz4_decompress(shortToken, sizeof shortToken, out.data(), out.size(), &produced),
+        "truncated LZ4 length rejected");
+  uint8_t tiny[1];
+  check(dct3_lz4_compress(blank.data(), blank.size(), tiny, 1, hash.data()) == 0,
+        "compressor output bound enforced");
+}
+void images(const fs::path& dir) {
+  auto& m = modelOf("8210");
+  auto data = testImage();
+  auto i = inspect(data);
+  check(!i.packed && i.matches.size() == 1 && i.tags.size() == 2, "full image detection");
+  check(ppmStart(m, data) == 0x34d358 && i.tags[1].pack == "A", "custom PPM");
+  checkProduct(m, data);
+  checkBanks(data);
+  reject([] { checkBanks(Bytes(2 * MiB, 255)); }, "mirrored banks");
+  auto other = data;
+  other[12] = 7;
+  other[0x14d800] = 5;
+  other[0x1d0000] = 9;
+  auto program = compose(m, data, {other}, {});
+  check(program[12] == 7 && program[0x14d800] == 5 && !changesSettings(m, data, program),
+        "protect settings");
+  auto all = compose(m, data, {other}, {Scope::Full});
+  check(all == other && changesSettings(m, data, all), "exact full");
+  auto mcu = compose(m, data, {other}, {Scope::Mcu});
+  auto ppm = compose(m, data, {other}, {Scope::Ppm});
+  check(mcu[12] == 7 && mcu[0x14d800] == 255 && ppm[12] == 255 && ppm[0x14d800] == 5,
+        "actual firmware boundary");
+  auto withRaw = compose(m, data, {{11, 22, 33}}, {Scope::Program, 0, 0, true});
+  check(withRaw[0] == 11 && withRaw[3] == data[3] && !changesSettings(m, data, withRaw),
+        "arbitrary 0B prefix");
+  reject([&] { (void)compose(m, data, {{22, 33}}, {Scope::Range, m.end() - 1}); },
+         "range overflow");
+  auto crossing = compose(m, data, {{1, 2}}, {Scope::Range, m.settings - 1});
+  check(changesSettings(m, data, crossing) && crossing[0x1d0000] == 2, "crossing EEPROM");
+  auto blank = compose(m, crossing, {}, {Scope::Erase, m.settings - 1, m.settings});
+  check(blank[0x1cffff] == 255 && blank[0x1d0000] == 2, "one byte erase");
+  reject([&] { (void)compose(m, data, {{1}}, {Scope::Erase, Base, Base + 1}); },
+         "erase with input");
+  reject([&] { (void)compose(m, data, {{}}, {Scope::Program}); }, "empty input");
+  auto broken = other;
+  broken[0x14d362] = '6';
+  reject([&] { (void)compose(m, data, {broken}, {}); }, "version mismatch");
+  auto pack = record(Base, View(data).first(4096));
+  auto pack2 = record(0x34d358, View(data).subspan(0x14d358, 128));
+  auto combo = assemble(m, {pack2, pack});
+  check(combo[1] == 0x65 && combo[0x14d358] == 'P' && combo[0x1d0000] == 255, "pack addresses");
+  auto unpacked = compose(m, data, {pack, pack2}, {});
+  check(!changesSettings(m, data, unpacked), "assemble preserves EEPROM");
+  {
+    auto b = data;
+    b[0x14d358 + 40] = 'B';
+    auto pack3 = record(0x34d358, View(b).subspan(0x14d358, 128));
+    auto merged = pack2;
+    append(merged, pack3);
+    append(merged, pack);  // MCU last, as in NHM-2 v5.42
+    auto variants = embeddedPacks(merged, "release.fiasco");
+    check(variants.size() == 2 && variants[1].pack == "B", "Multiple PPM choices");
+    reject([&] { (void)assemble(m, {merged}); }, "ambiguous combination");
+    auto alternative = assemble(m, {pack, pack3});
+    identical(assemble(m, {selectEmbedded(merged, "b")}), alternative);
+    reject([&] { (void)selectEmbedded(merged, "C"); }, "missing variant");
+    auto damaged = merged;
+    damaged[100] ^= 1;
+    reject([&] { (void)selectEmbedded(damaged, "B"); }, "checksum in unselected pack");
+    auto duplicate = merged;
+    append(duplicate, pack3);
+    reject([&] { (void)selectEmbedded(duplicate, "A"); }, "repeated PPM");
+    auto crossed = pack;
+    append(crossed, pack2);
+    append(crossed, record(0x34d000, View(b).subspan(0x14d358, 128)));
+    reject([&] { (void)selectEmbedded(crossed, "A"); }, "inconsistent package layout");
+    auto tail = record(0x3cffff, Bytes{8, 9, 10});
+    auto preserved = compose(m, data, {pack, pack2, tail}, {});
+    check(preserved[0x1cffff] == 8 && !changesSettings(m, data, preserved), "clipped package");
+    auto full = compose(m, data, {pack, pack2, tail}, {Scope::Full});
+    check(full[0x1d0000] == 9 && full[0x1d0001] == 10 && full.back() == data.back(),
+          "explicit settings");
+    auto wrong = data;
+    copyAt(wrong, 0x100, "V 5.31\n28-06-01\nNSM-3D\n");
+    copyAt(wrong, 0x14d35c, "V 05.31\n28-06-01\nNSM-3D\n");
+    auto otherModel = compose(m, data, {wrong}, {});
+    check(firmwareWarning(m, otherModel).find("8250") != std::string::npos &&
+              !changesSettings(m, data, otherModel),
+          "cross-model warning, preserve settings");
+    auto path = dir / "multi.fiasco";
+    saveNew(path, merged);
+    auto sha = hash(merged);
+    auto selected = dir / "selected.fls";
+    run(parse({"assemble", "--model", "8210", "-o", pathText(selected), "--pack", "b",
+               pathText(path)}),
+        {});
+    identical(readFile(selected), alternative);
+    check(sha == hash(readFile(path)), "preserve FIASCO source");
+    auto package = parse(
+        {"plan", "--model", "8210", "--base", pathText(selected), "--pack", "B", pathText(path)});
+    auto exact = review(package, {}, false);
+    check(exact.desired == alternative, "apply selected records, never record headers");
+    package.target.scope = Scope::Range;
+    package.target.start = Base;
+    reject([&] { (void)review(package, {}, false); },
+           "selected FIASCO cannot turn into raw record headers");
+    reject(
+        [&] {
+          (void)parse({"plan", "--model", "8210", "--base", pathText(selected), "--scope", "raw",
+                       "--pack", "B", pathText(path)});
+        },
+        "CLI raw placement and FIASCO selection");
+    auto splitDir = dir / "release";
+    fs::create_directories(splitDir);
+    saveNew(splitDir / "untrusted.name", pack);
+    saveNew(splitDir / "a.fiasco", pack2);
+    saveNew(splitDir / "b.fiasco", pack3);
+    saveNew(splitDir / "broken.fiasco", damaged);
+    auto release = readFiascoFolder(splitDir, &m);
+    check(release.packages.size() == 2 && release.select("b").files.size() == 2 &&
+              release.warnings.size() == 1,
+          "split release checked independently");
+    reject([&] { (void)release.select(""); }, "ambiguous release");
+    using namespace dct3::ui;
+    Desktop ui(parse({"gui", "--port", "emu:8210", "--model", "8210"}));
+    auto wait = [&] {
+      auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+      while (ui.busy && std::chrono::steady_clock::now() < limit) {
+        ui.tick();
+        std::this_thread::yield();
+      }
+      check(!ui.busy && ui.lastResult != "Error", "desktop FIASCO selection");
+    };
+    ui.drop({path});
+    wait();
+    check(ui.modal == Modal::Popup && ui.owner == Package && ui.items.size() == 2,
+          "language popup");
+    ui.key(Key::Down);
+    ui.key(Key::Enter);
+    wait();
+    check(ui.options.packageCode == "B" && ui.summary.find("Pack B") != std::string::npos &&
+              ui.options.target.scope == Scope::Program,
+          "embedded pack selection");
+    ui.drop({splitDir});
+    wait();
+    check(ui.modal == Modal::Popup && ui.items.size() == 2, "release directory menu");
+    ui.key(Key::Enter);
+    wait();
+    check(ui.options.files.size() == 2 && ui.options.packageCode.empty(), "no stale pack code");
+    ui.perform(ClearFiles);
+    check(ui.options.files.empty(), "clear package");
+  }
+  reject([&] { (void)assemble(m, {pack, pack}); }, "record overlap");
+  auto bad = pack;
+  bad[8] ^= 1;
+  reject([&] { (void)unpack(bad); }, "header checksum");
+  bad = pack;
+  bad.back() ^= 1;
+  reject([&] { (void)unpack(bad); }, "body checksum");
+  bad = pack;
+  bad.pop_back();
+  reject([&] { (void)unpack(bad); }, "truncation");
+  split(m, data, dir / "parts");
+  auto joined = dir / "joined.fls";
+  run(parse({"join", "--model", "8210", "-o", pathText(joined),
+             pathText(dir / "parts/mcu-200000.bin"), pathText(dir / "parts/ppm-34D358.bin"),
+             pathText(dir / "parts/settings-3D0000.bin")}),
+      {});
+  identical(data, readFile(joined));
+  reject([&] { saveNew(joined, program); }, "do not clobber");
+  identical(data, readFile(joined));
+}
+void geometry() {
+  const auto& b3 = chipOf("00898896");
+  check(norTested(modelOf("6210"), b3) && !norTested(modelOf("5210"), b3) &&
+            !norTested(modelOf("6210"), chipOf("00898897")) &&
+            norBenchModels(b3).find("6210") != std::string::npos,
+        "Write evidence is specific to the board and full chip ID");
+  for (const auto& c : chips)
+    if (c.family == Family::B3)
+      check(c.stationWritable() && !c.standaloneWritable(), "B3 requires the RS01 station");
+  check(b3.sectorSize(0x3effff) == Main && b3.sectorSize(0x3f0000) == Param &&
+            b3.sectorStart(0x3fffff) == 0x3fe000 && b3.sectorSize(0x400000) == Main &&
+            b3.sectorSize(0x5f0000) == Main && b3.sectorSize(0x5f0000, FlashMap::Linear) == Param,
+        "Direct and inverted A21 give distinct B3 top block addresses");
+  const auto& linear = modelOf("6210");
+  const auto& direct = modelOf("5210");
+  const auto blankB3 = Bytes(b3.size(), 0xff);
+  const auto b3Plan = fastPlan(linear, b3, blankB3, Scope::Full);
+  check(linear.invertedA21() && !direct.invertedA21() &&
+            b3.sectorSize(0x3f0000, linear.flashMap()) == Main &&
+            b3.sectorSize(0x5f0000, linear.flashMap()) == Param &&
+            b3.sectorSize(0x5f0000, direct.flashMap()) == Main &&
+            b3.sectorStart(0x5fffff, linear.flashMap()) == 0x5fe000,
+        "Same B3 chip respects receiving board address wiring");
+  const auto single = fastPlan(linear, b3, blankB3, Scope::Range, 0x3f0000, 0x3f2000, true);
+  const auto other = fastPlan(direct, b3, blankB3, Scope::Range, 0x3f0000, 0x3f2000, true);
+  check(single.sectors.size() == 1 && single.sectors[0].size == Main &&
+            other.sectors.size() == 1 && other.sectors[0].size == Param,
+        "Fast partial restore covers the full physical erase block");
+  reject([&] { fastPlan(linear, b3, blankB3, Scope::Range, 0x3f0000, 0x3f2000); },
+         "6210 partial erase needs the adjacent data");
+  auto before = blankB3;
+  before[0x1f0000] = before[0x3fc000] = 0;
+  const auto changed = plan(b3, before, blankB3, linear.settings, 0, linear.flashMap());
+  check(changed.eraseCount == 2 && changed.sectors[0].size == Main &&
+            changed.sectors[1].size == Param, "6210 incremental sectors straddle A21");
+  for (auto& s : changed.sectors)
+    for (auto& batch : s.batches) executeOffline(before, b3, batch, linear.flashMap());
+  identical(before, blankB3);
+  check(b3Plan.eraseCount == 71 && b3Plan.sectors.back().start == Base &&
+            std::count_if(b3Plan.sectors.begin(), b3Plan.sectors.end(),
+                          [](const auto& s) { return s.size == Param; }) == 8,
+        "B3 full restore covers 63 main and eight parameter blocks, vectors last");
+  {
+    std::vector<uint32_t> expected;
+    for (uint32_t a = 0x590000; a >= 0x210000; a -= Main) expected.push_back(a);
+    for (uint32_t a = 0x5fe000; a >= 0x5f0000; a -= Param) expected.push_back(a);
+    for (uint32_t a = 0x5e0000; a >= 0x5a0000; a -= Main) expected.push_back(a);
+    expected.push_back(Base);
+    // Touch the first and last page of every sector in both planners.
+    auto target = blankB3;
+    for (const auto a : expected) {
+      target[a - Base] = 0x12;
+      target[a - Base + b3.sectorSize(a, linear.flashMap()) - 1] = 0x34;
+    }
+    auto checkOrder = [&](const Plan& p) {
+      std::vector<uint32_t> order;
+      bool pages = true;
+      for (const auto& sector : p.sectors) {
+        order.push_back(sector.start);
+        std::vector<uint32_t> programmed;
+        for (const auto& batch : sector.batches)
+          for (const auto& job : batch.jobs)
+            if (job.op == Op::Program) programmed.push_back(job.address);
+        pages &= programmed == std::vector<uint32_t>{sector.start, sector.start + sector.size - Page};
+      }
+      check(order == expected && pages, "6210 sector schedule and ascending pages within each sector");
+    };
+    checkOrder(fastPlan(linear, b3, target, Scope::Full, 0, 0, true));
+    checkOrder(plan(b3, blankB3, target, linear.settings, 0, linear.flashMap()));
+  }
+  const auto& sharp = chipOf("00b00048");
+  check(sharp.stationWritable() && !sharp.bottom && sharp.size() == 2 * MiB &&
+            sharp.sectorSize(Base) == Main && sharp.sectorStart(0x202000) == Base &&
+            sharp.sectorSize(0x3effff) == Main && sharp.sectorSize(0x3f0000) == Param &&
+            sharp.sectorStart(0x3f2000) == 0x3f2000 && sharp.sectorStart(0x3fffff) == 0x3fe000,
+        "Sharp 0x48 has eight small sectors at the top of the array");
+  const auto sharpPlan = fastPlan(modelOf("8210"), sharp, Bytes(sharp.size(), 0xff),
+                                  Scope::Full, 0, 0, true);
+  check(sharpPlan.eraseCount == 39 && sharpPlan.sectors.back().start == Base &&
+            sharpPlan.sectors.back().size == Main,
+        "Sharp full restore erases the vector block once, last");
+  {
+    auto& c = chipOf("008988C2");
+    constexpr uint32_t block = 0x340000, settings = 0x3d0000;
+    Bytes a(c.size(), 0xff), b = a;
+    reject([&] { plan(c, a, a, settings, block); }, "no blank exercise");
+    for (auto page : {0, 1, 2, 13, 14, 15}) a[block - Base + page * Page] = 0xa5;
+    reject([&] { plan(c, a, b, settings, block); }, "no changed exercise");
+    for (auto address : {Base, block + Page, settings, c.end() - Param, c.end()})
+      reject([&] { plan(c, a, a, settings, address); }, "unsafe exercise range");
+    reject([&] { plan(c, a, a, 0, block); }, "unknown settings map");
+    check(plan(c, a, a, settings).sectors.empty(), "no implicit refresh");
+    auto exercise = plan(c, a, a, settings, block);
+    check(exercise.changes == 0 && exercise.eraseCount == 1 && exercise.programCount == 6 &&
+              exercise.sectors.size() == 1 && exercise.sectors.front().batches.size() == 2,
+          "exercise rebuilds just one block");
+    b = a;
+    for (auto& batch : exercise.sectors.front().batches) executeOffline(b, c, batch);
+    identical(a, b);
+  }
+  for (auto& c : chips) {
+    if (c.family == Family::Array && !c.stationWritable()) continue;
+    unsigned sectors = 0;
+    for (unsigned a = Base; a < c.end(); a += c.sectorSize(a)) {
+      check(c.sectorStart(a) == a && c.sectorStart(a + c.sectorSize(a) - 1) == a,
+            "sector endpoints");
+      ++sectors;
+    }
+    check(sectors == c.size() / Main + 7, "parameter blocks");
+    if (c.size() == 4 * MiB) {
+      const uint32_t physicalParam = c.bottom ? 0x400000u : 0x3f0000u;
+      const uint32_t linearParam = c.bottom ? Base : 0x5f0000u;
+      check(c.sectorSize(physicalParam) == Param && c.sectorSize(linearParam, FlashMap::Linear) == Param &&
+                c.sectorSize(linearParam) == Main && c.sectorSize(physicalParam, FlashMap::Linear) == Main,
+            "4 MiB physical A21 wrap and linear emulator geometry");
+    }
+    Bytes base(c.size(), 0x55), dest = base;
+    // Change both the first and last sectors, including a 0 to 1
+    // transition. The rest of each erased sector has to be put back.
+    dest.front() = 255;
+    dest.back() = 255;
+    dest[2 * Main + 3] = 0x11;
+    auto result = plan(c, base, dest);
+    check(result.eraseCount == 2 && result.sectors.size() == 3 && result.changes == 3,
+          "minimal erases");
+    check(result.sectors.back().start == Base, "reset vectors last");
+    std::vector<Batch> batches;
+    for (auto& section : result.sectors)
+      for (auto& b : section.batches) {
+        check(b.encode().size() == 16 + 4128 * b.jobs.size(), "wire size");
+        batches.push_back(b);
+        executeOffline(base, c, b);
+      }
+    identical(base, dest);
+    auto chain1 = chain(batches);
+    std::reverse(batches.begin(), batches.end());
+    check(chain1.front() != chain(batches).front() && chain1.back() == Digest{}, "chain order");
+    auto probe = probeBatch(base, Base, 1);
+    auto& j = probe.jobs[0];
+    Bytes answer = bytes("C3R1");
+    add32(answer, be(probe.encode(), 12));
+    add32(answer, Base);
+    add32(answer, 0);
+    add32(answer, j.after);
+    add32(answer, crc(answer));
+    probe.validate(answer);
+    for (uint32_t status : {0x1a8u, 0x198u, 0x1a2u, 0x192u}) {
+      auto refusal = answer;
+      writeWord(refusal, 12, status);
+      writeWord(refusal, 16, 0x2103de);
+      writeWord(refusal, 20, crc(View(refusal).first(20)));
+      bool stopped = false;
+      try {
+        probe.validate(refusal);
+      } catch (const FlashRefusal& e) {
+        const auto cause = (status & 8) ? "VPP latch/input/direction 2103DE" : "block protected";
+        stopped = std::string_view(e.what()).find(cause) != std::string_view::npos;
+      }
+      check(stopped, "A checked supply or protection fault cannot trigger erase retries");
+    }
+    answer[12] ^= 1;
+    reject([&] { probe.validate(answer); }, "corrupt result");
+    base[14] ^= 1;
+    reject([&] { executeOffline(base, c, probe); }, "stale source");
+  }
+}
+
+Bytes bt2(std::string_view tag = {}) {
+  Bytes f(46 + tag.size());
+  f[0] = 0x90;
+  f[1] = 0xa1;
+  f[2] = 0x20;
+  f[3] = 0x65;
+  copyAt(f, 36, tag);
+  writeWord(f, 37 + tag.size(), 0x008988c2);
+  f.back() = 255;
+  for (size_t i = 1; i + 1 < f.size(); ++i) f.back() -= f[i];
+  return f;
+}
+// The native emulator integration tests exercise the real guest. Here
+// the link deliberately sends bad replies that should never reach LOAD.
+struct ScriptedGuest : Link {
+  std::string hello = "D3FP/1 8210 A1 008988C2 2097152 parked";
+  Bytes incoming;
+  uint32_t accepted = 220;
+  bool echo = false, badChecksum = false, badPage = false;
+  unsigned resets = 0, loads = 0;
+  bool emulated() const override { return true; }
+  void pause(unsigned) override {}
+  void write(View packet) override {
+    require(incoming.empty() && packet.size() >= 16 && be(packet) == 0x44334650 &&
+                be(packet, 8) == packet.size() - 16,
+            "Bad request shape");
+    Bytes body;
+    switch (be(packet, 4)) {
+      case 1:
+        body = bytes(hello);
+        break;
+      case 2: {
+        ++resets;
+        require(packet.size() == 974 && be(packet, 16, 2) == 956 &&
+                    be(packet, 20) == 0x44435433 &&
+                    std::equal(guestSecondary, guestSecondary + sizeof guestSecondary, packet.begin() + 18),
+                "Wrong guest BT2");
+        for (auto stamp : {113u, accepted, 45000u, 48059u}) add32(body, stamp);
+        auto id = bt2();
+        if (badChecksum) id.back() ^= 1;
+        append(body, id);
+        break;
+      }
+      case 3: {
+        ++loads;
+        require(
+            be(packet, 12) == 4108 && be(packet, 30) == 0x44523334 && be(packet, 34) == 0x01006401,
+            "Expected single page DR34 request");
+        for (auto n : {100000u, 2000000u, 0u, 0u, 0x44523334u, Base}) add32(body, n);
+        Bytes page(Page, 0x42);
+        append(body, page);
+        add32(body, crc(page) ^ unsigned(badPage));
+        break;
+      }
+      case 4:
+        break;
+      default:
+        throw Error("Unexpected guest request");
+    }
+    incoming = bytes(echo ? "D3FP" : "D3FR");
+    add32(incoming, 0);
+    add32(incoming, uint32_t(body.size()));
+    add32(incoming, 1);
+    append(incoming, body);
+  }
+  Bytes read(size_t count, unsigned) override {
+    require(count <= incoming.size(), "Short emulator reply");
+    Bytes data(incoming.begin(), incoming.begin() + count);
+    incoming.erase(incoming.begin(), incoming.begin() + count);
+    return data;
+  }
+};
+void guestReplies() {
+  ScriptedGuest g;
+  {
+    Session s(g, {}, {});
+    check(s.request.model == &modelOf("8210") && g.resets == 0, "detect without a start");
+    check(s.capture(Base + 3, Base + 12) == Bytes(9, 0x42), "unaligned guest DR34 read");
+    s.resume();
+    check(g.resets == 2 && g.loads == 1, "one reset per ARM upload");
+  }
+  g = {};
+  g.echo = true;
+  reject([&] { Session s(g, {}, {}); }, "request echo as a greeting");
+  g = {};
+  g.hello = "D3FP/1 8210 A1 008988C2 4194304 parked";
+  reject([&] { Session s(g, {}, {}); }, "wrong emulator profile size");
+  g = {};
+  g.hello = "D3FP/1 8210 A1 00898890 2097152 running";
+  reject(
+      [&] {
+        Session s(g, {}, {});
+        s.capture(Base, Base + 1);
+      },
+      "BT2 chip differs from HELLO");
+  check(g.loads == 0, "reject a conflicting board before LOAD");
+  g = {};
+  g.accepted = 113;
+  reject(
+      [&] {
+        Session s(g, {}, {});
+        s.identify();
+      },
+      "guest cycle stamps overlap");
+  g = {};
+  g.badChecksum = true;
+  reject(
+      [&] {
+        Session s(g, {}, {});
+        s.identify();
+      },
+      "BT2 checksum over D3FP");
+  g = {};
+  g.badPage = true;
+  reject(
+      [&] {
+        Session s(g, {}, {});
+        s.capture(Base, Base + 1);
+      },
+      "D3FP page CRC");
+}
+struct Bridge : Link {
+  Bytes data = testImage(), frame = bt2(), in;
+  std::string timing = "ack=46001 length=46900 received=210000 ready=213000 errors=0";
+  size_t pos = 0;
+  bool legacy = false, broken = false, dirty = false, failResident = false;
+  std::vector<std::string> commands;
+  void pause(unsigned) override {}
+  void line(const std::string& s) { append(in, bytes(s + "\r\n")); }
+  void write(View payload) override {
+    std::string cmd(payload.begin(), payload.end());
+    if (cmd.ends_with('\n')) cmd.pop_back();
+    commands.push_back(cmd);
+    if (cmd == "off") {
+      in.clear();
+      pos = 0;
+      return;
+    }
+    check(pos == in.size(), "consume previous response");
+    in.clear();
+    pos = 0;
+    if (cmd == "status") {
+      line("STATE status ms=116 gpio21=0 mbus=0 white=0 blue=0");
+      return;
+    }
+    if (cmd == "caps") {
+      if (failResident) {
+        line("CAPS DCT3/2 DR33 charger button chain DR34F RS01");
+        return;
+      }
+      line(legacy ? "ERR use: status | pulse 100..10000 | off | probe | map | read"
+                  : "CAPS DCT3/2 DR33 charger button reader DR34");
+      return;
+    }
+    const std::string done = dirty ? "DONE gpio21=0 rest=2" : "DONE gpio21=0 rest=0";
+    if (cmd == "bt2 default") {
+      line("BT2 DEFAULT 956");
+      return;
+    }
+    if (cmd == "probe 7 956 13 6 3") {
+      line("RESULT mode=7 ack=46001 accept=46900 overflow=0 edges=1");
+      line("BODY sent=7648 left=0 errors=0 dummy=00ff00");
+      line("INFO n=" + std::to_string(frame.size()) + " hex=" + encode(frame));
+      line("T 50000 2");
+      line(done);
+      return;
+    }
+    if (cmd.find("button") != std::string::npos) {
+      line("WAIT off");
+      line("ARMED button");
+    }
+    line("BOOT " + timing + " id=" + encode(frame));
+    if (failResident) {
+      line("FAIL rs_command seq=0 time=272885 errors=0");
+      return;
+    }
+    if (cmd.starts_with("v2 id ")) {
+      line(done);
+      return;
+    }
+    std::istringstream s(cmd);
+    std::string token, lcd;
+    s >> token;
+    if (token == "v2") {
+      s >> token;
+      check(token == "read", "script contains only reads");
+      s >> token >> token >> token;
+    }
+    unsigned a, count, half, gap;
+    check(bool(s >> std::hex >> a >> std::dec >> count >> half >> gap), "read command");
+    s >> lcd;
+    if (!lcd.empty()) check((number(lcd, 16) & 255) == count, "LCD page count");
+    line(std::string("ALGO magic=") +
+         (legacy        ? "44523332"
+          : lcd.empty() ? "44523333"
+                        : "44523334") +
+         " errors=0 time=600000");
+    for (unsigned i = 0; i < count; ++i, a += Page) {
+      auto page = View(data).subspan(a - Base, Page);
+      line("PAGE " + hex(a) + " " + hex(crc(page) ^ unsigned(broken), 8) + " " +
+           std::to_string(1200000 + i * 800000));
+      append(in, page);
+    }
+    line(done);
+  }
+  Bytes read(size_t n, unsigned) override {
+    require(n <= in.size() - pos, "Unexpected bridge read");
+    pos += n;
+    return Bytes(in.begin() + pos - n, in.begin() + pos);
+  }
+};
+void sessions(const fs::path& dir) {
+  auto frame = bt2();
+  auto id = decodeId(frame);
+  check(id.chip == 0x008988c2 && id.asic == 0xa1 && id.product.empty(), "BT2 ASIC and chip");
+  auto withTag = bt2("V  5.21\n03-05-00\nNSM-3\n(c) NMP.");
+  const auto tagged = decodeId(withTag);
+  check(withTag.size() == 77 && tagged.product == "NSM-3" && tagged.version == "5.21" &&
+            tagged.chip == id.chip && !tagged.second,
+        "BT2 variable-length MCU tag preserves the trailing IDs");
+  auto prefixed = decodeId(bt2("V P5.23\n12-12-00\nNSM-1\n(c) NMP."));
+  check(prefixed.product == "NSM-1" && prefixed.version == "P5.23" &&
+            prefixed.summary().find("NSM-1 vP5.23") != std::string::npos,
+        "Preserve the version prefix on early product records");
+  for (const char* bad : {"P.23", "P5.2", "PP5.23", "X5.23", "P5.23x"})
+    check(decodeId(bt2(std::string("V ") + bad + "\n12-12-00\nNSM-1\n")).product.empty(),
+          "Reject malformed prefixed records");
+  withTag[39] ^= 1;
+  reject([&] { (void)decodeId(withTag); }, "BT2 checksum includes the product text");
+  check(decodeId(bt2("V corrupt")).product.empty(), "ignore malformed product text");
+  frame[3] = 0x73;
+  reject([&] { (void)decodeId(frame); }, "ID CRC");
+  frame = bt2();
+  frame[2] = 0;
+  frame.back() += 0x20;
+  check(decodeId(frame).config == 0x65, "arbitrary first word");
+  reject([&] { (void)decodeId(View(frame).first(10)); }, "short frame");
+  auto opts = parse({"read", "--model", "8210", "--power", "button", "--port", "COM8", "--lcd"});
+  auto failedBoot = [&](const std::string& timing, const std::string& expected) {
+    Bridge bad;
+    bad.timing = timing;
+    bad.frame.clear();
+    Session session(bad, opts.request, {});
+    try {
+      (void)session.identify();
+    } catch (const Error& e) {
+      check(std::string(e.what()).find(expected) != std::string::npos, expected);
+      return;
+    }
+    throw Error("Accepted an incomplete bootstrap");
+  };
+  failedBoot("ack=0 length=0 received=0 ready=0 errors=0", "No ROM acknowledgement");
+  failedBoot("ack=29117 length=29319 received=29959 ready=0 errors=8", "bus errors=8");
+  failedBoot("ack=99970 length=100510 received=273000 ready=0 errors=0", "BT2 sync");
+  Bridge cable;
+  std::vector<std::string> seen;
+  Observer obs{[&](const std::string& s) { seen.push_back(s); }, {}, {}};
+  {
+    Bridge wrong;
+    wrong.frame = bt2("V 05.48\n12-12-00\nNSE-3\n(c) NMP.");
+    wrong.failResident = true;
+    Session s(wrong, opts.request, obs);
+    check(std::find(seen.begin(), seen.end(), "DCT3 station") != seen.end(), "Station label");
+    reject([&] { (void)s.identify(); }, "wrong board rejected the resident");
+    check(seen.back().find("Selected 8210 (NSM-3). Firmware NSE-3 (6110)") != std::string::npos,
+          "Report both profiles before the resident handshake fails");
+    seen.clear();
+  }
+  {
+    Session s(cable, opts.request, obs);
+    check(std::find(seen.begin(), seen.end(), "DCT3 reader (read only)") != seen.end(),
+          "Reader label");
+    reject([&] { s.capture(Base + 33, Base + Page + 8); }, "multi-press legacy read");
+    check(cable.commands.back() == "caps", "refused before prompting");
+    check(s.identify().chip == 0x008988c2, "single press ID");
+    check(std::count_if(seen.begin(), seen.end(),
+                        [](const auto& line) { return line.starts_with("ARMED"); }) == 1,
+          "manual prompts");
+  }
+  check(cable.commands.back() == "off", "release physical cable");
+  opts.request.power = Power::Charger;
+  opts.request.lcd.reset();
+  {
+    Session s(cable, opts.request, {});
+    auto payload = s.capture(Base + 33, Base + Page + 8);
+    identical(payload, View(cable.data).subspan(33, Page - 25));
+    check(cable.commands.back() == "v2 read 8210 charger 008988C2 200000 2 10 20 01006402",
+          "older LCD reader");
+    identical(s.capture(Base, Base + 7), View(cable.data).first(7));
+    check(cable.commands.back() == "v2 read 8210 charger 008988C2 200000 1 10 20 01006401",
+          "physical DR34 enables LCD by default");
+  }
+  cable.legacy = true;
+  {
+    Session s(cable, opts.request, {});
+    identical(s.capture(Base, Base + 7), View(cable.data).first(7));
+    check(cable.commands.back() == "read 200000 1 10 20", "legacy DR32 compatibility");
+  }
+  cable.legacy = false;
+  cable.broken = true;
+  reject(
+      [&] {
+        Session s(cable, opts.request, {});
+        s.capture(Base, Base + 4);
+      },
+      "bad page CRC");
+  cable.broken = false;
+  cable.dirty = true;
+  reject(
+      [&] {
+        Session s(cable, opts.request, {});
+        s.capture(Base, Base + 4);
+      },
+      "line not at rest");
+  cable.dirty = false;
+  opts.request.directory = dir / "pair";
+  {
+    Session s(cable, opts.request, {});
+    s.backup();
+  }
+  auto pair = readPair(opts.request.directory);
+  check(!pair.emulated && pair.data == cable.data, "independent full backup pair");
+  auto folder = pathText(opts.request.directory);
+  seen.clear();
+  run(parse({"layout", "--base", folder}), obs);
+  check(!seen.empty() && seen[0].find("008988C2") != std::string::npos &&
+            seen.back().find("39 sectors") != std::string::npos, "Geometry from audited backup");
+  const auto restored = dir / "readback.fls";
+  const auto evidence = dir / "readback.fls.audit";
+  const auto auditRestored = parse({"audit", "--base", folder, pathText(restored)});
+  fs::copy_file(opts.request.directory / "B.fls", restored);
+  reject([&] { run(auditRestored, {}); }, "Missing full readback evidence");
+  fs::copy_file(opts.request.directory / "A.audit", evidence);
+  reject([&] { run(auditRestored, {}); }, "Readback evidence in the wrong direction");
+  fs::copy_file(opts.request.directory / "B.audit", evidence, fs::copy_options::overwrite_existing);
+  run(auditRestored, obs);
+  check(seen.back().find("A, B and readback") != std::string::npos, "Readback and both backups");
+  reject([&] {
+    run(parse({"audit", "--base", folder, pathText(opts.request.directory / "B.fls")}), {});
+  }, "Backup presented as a separate readback");
+  {
+    std::fstream bad(restored, std::ios::in | std::ios::out | std::ios::binary);
+    bad.seekp(cable.data.size() - 1);
+    bad.put(char(cable.data.back() ^ 1));
+  }
+  reject([&] { run(auditRestored, {}); }, "Damaged last page in a restored image");
+  auto command = parse({"write", "--model", "8210", "--base", folder, "--scope", "raw", "--start",
+                        "3d0000", "-o", pathText(dir / "target.fls"), pathText(dir / "small.fls")});
+  saveNew(dir / "small.fls", {cable.data.data() + 4, 12});
+  reject([&] { (void)review(command, {}, true); }, "refuse settings without opt-in");
+  command.request.overwrite = true;
+  auto review1 = review(command, {}, true);
+  check(review1.changes.changes > 0, "explicit settings opt-in");
+  command.request.port = "emu:8210";
+  reject([&] { (void)review(command, {}, true); }, "mixed physical and emulator evidence");
+  auto audit = opts.request.directory / "A.audit";
+  fs::rename(audit, dir / "untouched.audit");
+  saveText(audit, "DCT3-READ/2 8210 008988C2 charger 0\nEND " + hash(cable.data) + "\n");
+  reject([&] { (void)readPair(opts.request.directory); }, "omitted page records");
+  fs::remove(audit);
+  fs::rename(dir / "untouched.audit", audit);
+  auto second = opts.request.directory / "B.fls";
+  fs::remove(second);
+  fs::create_hard_link(opts.request.directory / "A.fls", second);
+  reject([&] { (void)readPair(opts.request.directory); }, "same file for two passes");
+}
+void gui() {
+  using namespace dct3::ui;
+  Desktop a(parse({"gui", "--port", "emu:8210"}));
+  check(a.emulated() && a.lcd(), "emulator default LCD");
+  a.perform(Lcd);
+  check(!a.lcd(), "honour checkbox");
+  a.perform(Region, 3);
+  check(a.first == "3D0000" && a.last == "3FFFFF", "EEPROM preset");
+  a.perform(Region, 0);
+  check(a.first == "200000" && a.last == "3FFFFF", "all preset");
+  a.key(Key::F1);
+  check(a.modal == Modal::Info, "quick help");
+  a.key(Key::Escape);
+  check(a.modal == Modal::Closed, "close help");
+  a.modal = Modal::Question;
+  a.approved.approval = "test";
+  a.key(Key::Enter);
+  check(a.modal == Modal::Closed && a.approved.approval.empty() && !a.busy, "Enter cancels writes");
+  a.perform(Button);
+  check(!a.emulated() && a.options.request.power == Power::Button && !a.lcd(),
+        "retain LCD override on power change");
+  a.perform(Emulator);
+  check(a.port == "emu:8210" && !a.lcd(), "explicit virtual transport keeps LCD preference");
+  a.perform(Lcd);
+  for (auto& m : models) {
+    Desktop physical(parse({"gui", "--model", m.name}));
+    check(physical.lcd() == bool(m.config), "profile LCD default");
+  }
+}
+void provisioning(const fs::path& dir) {
+  // Synthetic model-specific examples are shared with the virtual phones.
+  auto& m8210 = modelOf("8210");
+  auto id = buildIdentity(m8210, "490154208210015", decode("00821042"), {}, {}, false);
+  check(encode(View(id.msid.data(), id.msid.size())) == "83aae4bc2ab135c7ce2b60f3b6",
+        "8210 MSID");
+  check(encode(View(id.faid.data(), id.faid.size())) == "ed6fa0112428df9b3eb3d243",
+        "8210 FAID");
+  check(encode(View(id.lock1.data(), id.lock1.size())) == "2c8477897bd64c9854913e9b",
+        "8210 SIMlock1");
+  check(encode(View(id.lock2.data(), id.lock2.size())) == "3f4df8e14900c6c383f0c318",
+        "8210 generic SIMlock2");
+  check(encode(View(id.imei.data(), id.imei.size())) == "107e899e5b36ec1153db1cf8",
+        "8210 IMEI record");
+  auto canonical = buildIdentity(m8210, id.imei15, id.cobba);
+  std::array<uint8_t, 4> crc{}, cobba{}, hash{};
+  decodeMsid(View(id.msid), crc, cobba, hash);
+  check(cobba == id.cobba, "MSID round trip with synthetic COBBA");
+  for (auto [mode, record] : {std::pair{1, id.faid}, std::pair{2, id.lock1},
+                              std::pair{2, id.lock2}, std::pair{3, id.imei}}) {
+    const auto decoded = decodeRecord(View(record), id.algo, mode, View(id.cobba));
+    const auto encoded = encodeRecord(View(decoded), id.algo, mode, View(id.cobba));
+    check(encode(encoded) == encode(record), "Synthetic service record round trip");
+  }
+  check(id.imei14 == "49015420821001" && id.imei15 == "490154208210015", "IMEI Luhn");
+  {
+    std::string a, b;
+    check(!parseImei("490154208210014", a, b), "bad IMEI check digit");
+  }
+
+  check(encode(mbusAck(0x10, 0x00, 0x01)) == "1f10007f0171", "MBUS ACK vector");
+  auto b4 = mbusSecurity(0xB4, {}, 0x00);
+  auto p4 = parseMbusFrame(View(b4));
+  check(p4 && p4->dst == 0 && p4->src == 0x10 && p4->type == 0x40 && p4->seq == 0 &&
+            encode(View(p4->payload)) == "0001b44f03",
+        "MBUS B4 read MSID");
+  auto b4e = mbusSecurity(0xB4, {}, 0x00, 0x57);
+  auto p4e = parseMbusFrame(View(b4e));
+  check(p4e && encode(View(p4e->payload)) == "0001b4570b", "EepromTools MBUS B4/57");
+  {
+    auto expected = [](uint8_t cmd, View record) {
+      unsigned sum = cmd + 0x57;
+      for (auto v : record) sum += v;
+      Bytes result{0x00, 0x01, cmd, 0x57};
+      append(result, record);
+      result.push_back(uint8_t(sum));
+      return result;
+    };
+    std::array<uint8_t, 20> d{};
+    std::copy(canonical.imei.begin(), canonical.imei.end(), d.begin());
+    std::copy(canonical.imeiBcd.begin(), canonical.imeiBcd.end(), d.begin() + 12);
+    d[19] = 0x73;
+    auto b6 = mbusSecurity(0xB6, View(d), 0x00, 0x57);
+    auto p6 = parseMbusFrame(View(b6));
+    check(p6 && p6->payload == expected(0xb6, d),
+          "EepromTools MBUS B6/57");
+    auto b8 = mbusSecurity(0xB8, View(canonical.faid), 0x00, 0x57);
+    auto p8 = parseMbusFrame(View(b8));
+    check(p8 && p8->payload == expected(0xb8, canonical.faid),
+          "EepromTools MBUS B8/57");
+    std::array<uint8_t, 24> pair{};
+    std::copy(id.lock1.begin(), id.lock1.end(), pair.begin());
+    std::copy(canonical.lock2.begin(), canonical.lock2.end(), pair.begin() + 12);
+    const std::array<uint8_t, 2> suffix = {0xFF, 0x01};
+    auto ba = mbusSecurity(0xBA, View(pair), 0x00, 0x57, View(suffix));
+    auto pa = parseMbusFrame(View(ba));
+    auto slots = expected(0xba, pair);
+    append(slots, suffix);
+    check(pa && pa->payload == slots,
+          "EepromTools MBUS BA/57");
+  }
+  auto prologue = mbusPrologue(0, 0x01);
+  auto pp = parseMbusFrame(View(prologue));
+  check(pp && encode(View(pp->payload)) == "00016402", "MBUS prologue 64/02");
+  auto verify = mbusCommand(0x66, 0x00, true, {}, 0x02);
+  auto pv = parseMbusFrame(View(verify));
+  check(pv && encode(View(pv->payload)) == "00016600", "MBUS get IMEI");
+  auto bad = b4;
+  bad.back() ^= 1;
+  check(!parseMbusFrame(View(bad)), "MBUS bad XOR rejected");
+
+  Bytes eeprom(0x30000, 0xFF);
+  const std::array<uint8_t, 6> prefix = {0xF0, 0xF0, 0xFF, 0xF8, 0x00, 0x01};
+  const std::array<uint8_t, 6> magic = {'E', 'E', 'P', 'R', 'O', 'M'};
+  std::copy(prefix.begin(), prefix.end(), eeprom.begin() + 0x10000);
+  std::copy(magic.begin(), magic.end(), eeprom.begin() + 0x10006);
+  uint32_t payload = 0;
+  check(locateRom6Identity(View(eeprom), payload) && payload == 0x10026,
+        "ROM6 EEPROM block locate");
+  const std::array<uint8_t, 8> nsmSkel = {0x00, 0x00, 0x01, 0x00,
+                                          0x00, 0x01, 0x18, 0x00};
+  const std::array<uint8_t, 3> nsmTail = {0x01, 0x01, 0x00};
+  std::copy(nsmSkel.begin(), nsmSkel.end(), eeprom.begin() + payload + 0x570);
+  std::copy(nsmTail.begin(), nsmTail.end(), eeprom.begin() + payload + 0x58C);
+  eeprom[payload + 0x58F] = 0x11;
+  auto bakedId = buildIdentity(m8210, "490154208210015", decode("00821042"));
+  const uint32_t calibOff = m8210.calibCksum - m8210.settings;
+  eeprom[calibOff] = 0x7B;
+  eeprom[calibOff + 1] = 0x26;
+  bakeRom6Identity(eeprom, m8210, bakedId, "12345");
+  const auto* base = eeprom.data() + payload;
+  check(std::equal(bakedId.imei.begin(), bakedId.imei.end(), base) &&
+            std::equal(bakedId.faid.begin(), bakedId.faid.end(), base + 0x14) &&
+            std::equal(bakedId.lock1.begin(), bakedId.lock1.end(), base + 0x20) &&
+            std::equal(bakedId.lock2.begin(), bakedId.lock2.end(), base + 0x2C) &&
+            base[0x13] == 0xFF && base[0x110] == 0x12 && base[0x111] == 0x34 &&
+            base[0x112] == 0x50,
+        "ROM6 identity bake");
+  uint32_t sum = 0;
+  for (uint32_t i = 0; i < Rom6IdentitySecCsumOff; ++i) sum += base[i];
+  check((uint32_t(base[0x11C]) << 24 | uint32_t(base[0x11D]) << 16 |
+         uint32_t(base[0x11E]) << 8 | base[0x11F]) == (sum & 0xFFFFu),
+        "ROM6 security checksum");
+  {
+    Bytes serialEe = eeprom;
+    bakeRom6Identity(serialEe, m8210, bakedId, "12345", "TEST00001");
+    const uint8_t serial[] = "TEST00001";
+    check(std::equal(serial, serial + 9,
+                     serialEe.begin() + payload + 0x128),
+          "separate EEPROM device serial baked");
+    reject(
+        [&] { bakeRom6Identity(serialEe, m8210, bakedId, "12345", "bad"); },
+        "device serial must be 9 uppercase alphanumerics");
+  }
+  uint32_t blockSum = 0;
+  for (char c : bakedId.imei15) blockSum += uint8_t(c);
+  const uint32_t faidExpected = (blockSum + 0x11) & 0xFFFFu;
+  check(((uint32_t(base[0x56E]) << 8) | base[0x56F]) == faidExpected,
+        "ROM6 FAID completeness");
+  auto decodedImei = decodeRecord(View(base, 12), bakedId.algo, 3, View(bakedId.cobba));
+  check(decodedImei[0] == 0x79 && decodedImei[1] == 0x29 && decodedImei[9] == 0x00 &&
+            decodedImei[2] == 0x49 && decodedImei[3] == 0x01,
+        "ROM6 IMEI decodes");
+
+  auto mcu = Bytes(0x1C0000, 0xFF);
+  auto ppm = Bytes(0x10000, 0xFF);
+  saveNew(dir / "mcu.bin", mcu);
+  saveNew(dir / "ppm.bin", ppm);
+  saveNew(dir / "eeprom.bin", eeprom);
+  auto out = dir / "provisioned.fls";
+  run(parse({"provision", "--model", "8210", "--mcu", pathText(dir / "mcu.bin"), "--ppm",
+             pathText(dir / "ppm.bin"), "--eeprom", pathText(dir / "eeprom.bin"), "--imei",
+             "490154208210015", "--cobba", "00821042", "-o", pathText(out)}),
+      {});
+  auto image = readFile(out, m8210.size());
+  check(image[0x1d0000 + 0x10026] == bakedId.imei[0], "CLI provision writes identity");
+  {
+    auto outSerial = dir / "provisioned-serial.fls";
+    run(parse({"provision", "--model", "8210", "--mcu", pathText(dir / "mcu.bin"), "--ppm",
+               pathText(dir / "ppm.bin"), "--eeprom", pathText(dir / "eeprom.bin"), "--imei",
+               "490154208210015", "--cobba", "00821042", "--serial", "TEST00001", "-o",
+               pathText(outSerial)}),
+        {});
+    auto imgSerial = readFile(outSerial, m8210.size());
+    const uint8_t serial[] = "TEST00001";
+    check(std::equal(serial, serial + 9,
+                     imgSerial.begin() + 0x1e0026 + 0x128),
+          "CLI provision writes separate EEPROM device serial");
+  }
+  check(image[0x1e866c] == 0x77 && image[0x1e866d] == 0xE2,
+        "CLI provision repairs stale 8210 calibration checksum");
+  {
+    Bytes calibImage(m8210.size(), 0xFF);
+    calibImage[0x1E866C] = 0x12;
+    calibImage[0x1E866D] = 0x34;
+    check(!repairCalibration(calibImage, m8210) && calibImage[0x1E866C] == 0x12 &&
+              calibImage[0x1E866D] == 0x34,
+          "calibration repair leaves a non-stale checksum untouched");
+    calibImage[0x1E866C] = 0x7B;
+    calibImage[0x1E866D] = 0x26;
+    check(repairCalibration(calibImage, m8210) && calibImage[0x1E866C] == 0x77 &&
+              calibImage[0x1E866D] == 0xE2,
+          "calibration repair replaces the known stale checksum");
+  }
+  {
+    saveNew(dir / "base.fls", image);
+    auto reident = dir / "reident.fls";
+    run(parse({"provision", "--model", "8210", "--base", pathText(dir / "base.fls"),
+               "--imei", "490154203310018", "--cobba", "00821042", "-o",
+               pathText(reident)}),
+        {});
+    auto img2 = readFile(reident, m8210.size());
+    check(std::equal(image.begin(), image.begin() + 0x1d0000, img2.begin()),
+          "provision --base preserves the program area");
+    auto newId = buildIdentity(m8210, "490154203310018", decode("00821042"));
+    const auto* nb = img2.data() + 0x1d0000 + 0x10026;
+    check(std::equal(newId.imei.begin(), newId.imei.end(), nb) &&
+              std::equal(newId.imeiBcd.begin(), newId.imeiBcd.end(), nb + 0x0C) &&
+              std::equal(newId.faid.begin(), newId.faid.end(), nb + 0x14),
+          "provision --base updates identity records");
+  }
+  reject(
+      [&] {
+        run(parse({"provision", "--model", "8210", "--mcu", pathText(dir / "mcu.bin"),
+                   "--ppm", pathText(dir / "ppm.bin"), "--eeprom", pathText(dir / "eeprom.bin"),
+                   "--imei", "490154208210015", "-o", pathText(dir / "missing.fls")}),
+            {});
+      },
+      "provision requires COBBA or MSID");
+
+  // Compact NVRAM blocks (64 KiB) belong at the model's active EEPROM offset,
+  // not at the start of a larger settings partition.
+  {
+    auto& m3330 = modelOf("3330");
+    Bytes ee3330(0x10000, 0xFF);
+    std::copy(prefix.begin(), prefix.end(), ee3330.begin());
+    std::copy(magic.begin(), magic.end(), ee3330.begin() + 6);
+    saveNew(dir / "ee3330.bin", ee3330);
+    Bytes mcu3330(m3330.preserve() - Base - 0x1000, 0xFF);
+    Bytes ppm3330(0x1000, 0xFF);
+    saveNew(dir / "mcu3330.bin", mcu3330);
+    saveNew(dir / "ppm3330.bin", ppm3330);
+    auto out3330 = dir / "provisioned-3330.fls";
+    run(parse({"provision", "--model", "3330", "--mcu", pathText(dir / "mcu3330.bin"),
+               "--ppm", pathText(dir / "ppm3330.bin"), "--eeprom", pathText(dir / "ee3330.bin"),
+               "--imei", "490154203330016", "--cobba", "00333042", "-o",
+               pathText(out3330)}),
+        {});
+    auto img3330 = readFile(out3330, m3330.size());
+    auto id3330 = buildIdentity(m3330, "490154203330016", decode("00333042"));
+    check(img3330[0x3f0000 + 0x26] == id3330.imei[0],
+          "compact EEPROM placed at top of 3330 partition");
+  }
+  {
+    auto& m5210 = modelOf("5210");
+    Bytes ee5210(0x10000, 0xFF);
+    std::copy(prefix.begin(), prefix.end(), ee5210.begin());
+    std::copy(magic.begin(), magic.end(), ee5210.begin() + 6);
+    saveNew(dir / "ee5210.bin", ee5210);
+    Bytes mcu5210(m5210.preserve() - Base - 0x1000, 0xFF);
+    Bytes ppm5210(0x1000, 0xFF);
+    saveNew(dir / "mcu5210.bin", mcu5210);
+    saveNew(dir / "ppm5210.bin", ppm5210);
+    auto out5210 = dir / "provisioned-5210.fls";
+    run(parse({"provision", "--model", "5210", "--mcu", pathText(dir / "mcu5210.bin"),
+               "--ppm", pathText(dir / "ppm5210.bin"), "--eeprom", pathText(dir / "ee5210.bin"),
+               "--imei", "490154205210018", "--cobba", "00521042", "-o",
+               pathText(out5210)}),
+        {});
+    auto img5210 = readFile(out5210, m5210.size());
+    auto id5210 = buildIdentity(m5210, "490154205210018", decode("00521042"));
+    check(img5210[0x3e0000 + 0x26] == id5210.imei[0],
+          "compact EEPROM placed below 5210 FFS tail");
+  }
+  // 5210/8855 store their identity, calibration and FAID checksums in a
+  // Store-A journal: flat writes are shadowed by valid journal records.
+  {
+    auto& m5210 = modelOf("5210");
+    Bytes ee(0x10000, 0xFF);
+    static constexpr std::array<uint8_t, 6> storePrefix = {0xF0, 0xF0, 0xFF, 0xF8, 0x00, 0x01};
+    std::copy(storePrefix.begin(), storePrefix.end(), ee.begin());
+    std::copy(magic.begin(), magic.end(), ee.begin() + 6);
+    ee[0x22] = 0x80;
+    ee[0x23] = 0x00;
+    auto flat = [&](size_t off) { return ee.begin() + ptrdiff_t(0x26 + off); };
+    for (size_t i = 0; i < 0x8000; ++i) flat(i)[0] = 0xFF;
+    flat(0x110)[0] = 0x12;
+    flat(0x110)[1] = 0x34;
+    flat(0x110)[2] = 0x50;
+    for (size_t i = 0x122; i < 0x274; ++i) flat(i)[0] = uint8_t((i * 7 + 3) & 0xFF);
+    flat(0x154)[0] = 0xFF;
+    flat(0x154)[1] = 0xFF;
+    uint32_t tune = 0;
+    for (size_t i = 0x122; i < 0x274; ++i) tune += flat(i)[0];
+    tune &= 0xFFFFu;
+    flat(0x274)[0] = uint8_t(tune >> 8);
+    flat(0x274)[1] = uint8_t(tune);
+    flat(0x686)[0] = 0x03;
+    flat(0x686)[1] = 0x0B;
+    flat(0x699)[0] = 0x00;
+    const std::array<uint8_t, 8> ck = {0x10, 0xB0, 0x01, 0x1C, 0x00, 0x00, 0x12, 0x34};
+    std::copy(ck.begin(), ck.end(), flat(0x700));
+    size_t jp = 0x8026;
+    auto append = [&](uint16_t off, const uint8_t* d, size_t n) {
+      uint8_t chk = uint8_t((off >> 8) + (off & 0xFFu));
+      for (size_t i = 0; i < n; ++i) chk = uint8_t(chk + d[i]);
+      ee[jp] = uint8_t(n << 2);
+      ee[jp + 1] = chk;
+      ee[jp + 2] = uint8_t(off >> 8);
+      ee[jp + 3] = uint8_t(off);
+      std::copy(d, d + n, ee.begin() + ptrdiff_t(jp + 4));
+      jp += 4 + n + (n & 1u);
+    };
+    const std::array<uint8_t, 3> oldCode = {0x12, 0x34, 0x50};
+    append(0x110, oldCode.data(), oldCode.size());
+    const uint8_t oldTune[2] = {uint8_t(tune >> 8), uint8_t(tune)};
+    append(0x274, oldTune, 2);
+    const uint8_t oldFaid[2] = {0x03, 0x0B};
+    append(0x686, oldFaid, 2);
+    auto id = buildIdentity(m5210, "490154205210026", decode("00521042"));
+    bakeRom6Identity(ee, m5210, id, "54321", "TEST05210");
+    auto field = [&](uint16_t off, size_t len) {
+      Bytes out(len);
+      check(resolveRom6Field(View(ee), 0x26, off, out.data(), len),
+            "Store-A field resolves");
+      return out;
+    };
+    auto sc = field(0x110, 3);
+    check(sc == Bytes({0x54, 0x32, 0x10}), "Store-A security code updated");
+    auto sr = field(0x128, 9);
+    check(std::string(sr.begin(), sr.end()) == "TEST05210",
+          "Store-A device serial updated");
+    uint32_t expectTune = 0;
+    auto region = field(0x122, 0x152);
+    for (uint8_t b : region) expectTune += b;
+    expectTune &= 0xFFFFu;
+    auto tv = field(0x274, 2);
+    check(uint32_t((tv[0] << 8) | tv[1]) == expectTune,
+          "Store-A tune checksum follows serial");
+    auto fv = field(0x686, 2);
+    check(fv[0] == 0x03 && fv[1] == 0x0A, "Store-A FAID expected follows IMEI");
+    uint32_t expectSec = 0;
+    auto secRegion = field(0, 0x11C);
+    for (uint8_t b : secRegion) expectSec += b;
+    expectSec &= 0xFFFFu;
+    auto sv = field(0x11C, 4);
+    check(sv == Bytes({0x00, 0x00, uint8_t(expectSec >> 8), uint8_t(expectSec)}),
+          "Store-A security checksum updated");
+    auto dv = field(0x706, 2);
+    check(dv == Bytes({uint8_t(expectSec >> 8), uint8_t(expectSec)}),
+          "Store-A checksum directory updated");
+  }
+  {
+    auto& m3310 = modelOf("3310");
+    Bytes ee(0x10000, 0xFF);
+    static constexpr std::array<uint8_t, 6> storePrefix = {0xF0, 0xF0, 0xFF, 0xF8, 0x00, 0x01};
+    std::copy(storePrefix.begin(), storePrefix.end(), ee.begin());
+    std::copy(magic.begin(), magic.end(), ee.begin() + 6);
+    ee[0x22] = 0x80;
+    ee[0x23] = 0x00;
+    auto flat = [&](size_t off) { return ee.begin() + ptrdiff_t(0x26 + off); };
+    for (size_t i = 0; i < 0x8000; ++i) flat(i)[0] = 0xFF;
+    flat(0x110)[0] = 0x12;
+    flat(0x110)[1] = 0x34;
+    flat(0x110)[2] = 0x50;
+    for (size_t i = 0x122; i < 0x256; ++i) flat(i)[0] = uint8_t((i * 11 + 5) & 0xFF);
+    flat(0x154)[0] = 0xFF;
+    flat(0x154)[1] = 0xFF;
+    uint32_t oldCsum = 0;
+    for (size_t i = 0x120; i < 0x256; ++i) oldCsum += flat(i)[0];
+    oldCsum = (oldCsum - 0xFFu - 0xFFu) & 0xFFFFu;
+    flat(0x256)[0] = uint8_t(oldCsum >> 8);
+    flat(0x256)[1] = uint8_t(oldCsum);
+    auto id = buildIdentity(m3310, "49015420331001", decode("00331042"));
+    bakeRom6Identity(ee, m3310, id, "12345", "MP3310A01");
+    auto field = [&](uint16_t off, size_t len) {
+      Bytes out(len);
+      check(resolveRom6Field(View(ee), 0x26, off, out.data(), len),
+            "Store-A 3310 field resolves");
+      return out;
+    };
+    auto win = field(0x120, 0x136);
+    auto exp = field(0x154, 2);
+    uint32_t sum = 0;
+    for (uint8_t b : win) sum += b;
+    sum = (sum - exp[0] - exp[1]) & 0xFFFFu;
+    auto stored = field(0x256, 2);
+    check(uint32_t((stored[0] << 8) | stored[1]) == sum,
+          "Store-A 0x256 checksum follows serial");
+    check(((stored[0] << 8) | stored[1]) != int(oldCsum),
+          "Store-A 0x256 checksum changed with serial");
+  }
+}
+class FakeServicePhone final : public ServiceLink {
+ public:
+  explicit FakeServicePhone(std::array<uint8_t, 13> msid, uint8_t selector = 0x4F)
+      : msid_(msid), selector_(selector) {}
+  void write(View data) override {
+    auto parsed = parseMbusFrame(data);
+    if (!parsed || parsed->type == 0x7F) return;
+    out_.insert(out_.end(), data.begin(), data.end());  // single-wire echo
+    const auto ack = mbusAck(0x10, 0x00, parsed->seq);
+    out_.insert(out_.end(), ack.begin(), ack.end());
+    Bytes reply;
+    uint8_t type = 0x40;
+    if (parsed->type == 0xD1) {
+      type = 0xD2;
+      reply = {0x00, 0x01, 0x00, 0x03, 0x00};
+    } else if (parsed->payload.size() >= 3) {
+      const uint8_t cmd = parsed->payload[2];
+      if (cmd == 0x64) {
+        reply = {0x01, 0x01, 0x64, 0x02, 0x01, selector_};
+      } else if (cmd == 0xC8) {
+        reply = {0x01, 0x01, 0xC8, 0x09, 0x00, 0x36, 0x00};
+      } else if (cmd == 0x66) {
+        reply = {0x01, 0x01, 0x66, 0x01};
+        reply.insert(reply.end(), imei15.begin(), imei15.end());
+        reply.push_back(0x00);
+      } else if (cmd == 0xCC) {
+        reply = {0x01, 0x01, 0xCC, 0x01, 0x00};
+      } else if (cmd == 0xCA) {
+        reply = {0x01, 0x01, 0xCA, 0x01, 0x00};
+      } else if (cmd == 0x6E) {
+        reply = {0x01, 0x01, 0x6E, 0x01, 0x00};
+      } else if (cmd == 0xB4) {
+        if (parsed->payload.size() < 4 || parsed->payload[3] != selector_) {
+          reply = {0x01, 0x01, 0xB5, 0x00, 0x00};
+        } else {
+          reply = {0x01, 0x01, 0xB5, 0x01, selector_};
+          reply.insert(reply.end(), msid_.begin(), msid_.end());
+          reply.push_back(0x00);
+        }
+      } else if (cmd == 0xB6) {
+        sawImei = true;
+        if (parsed->payload.size() >= 23 && parsed->payload[3] == selector_) {
+          lastImeiRecord.assign(parsed->payload.begin() + 4, parsed->payload.begin() + 16);
+          std::string digits;
+          for (size_t i = 0; i < 7; ++i) {
+            const uint8_t b = parsed->payload[16 + i];
+            digits.push_back(char('0' + (b >> 4)));
+            digits.push_back(char('0' + (b & 0x0F)));
+          }
+          imei15 = digits + char('0' + luhnDigit(digits));
+          reply = {0x01, 0x01, 0xB7, 0x01, selector_, 0x00};
+        } else {
+          reply = {0x01, 0x01, 0xB7, 0x00, 0x00};
+        }
+      } else if (cmd == 0xB8) {
+        sawFaid = true;
+        if (parsed->payload.size() >= 4 + 12 + 1 && parsed->payload[3] == selector_) {
+          lastFaid.assign(parsed->payload.begin() + 4, parsed->payload.begin() + 16);
+          reply = {0x01, 0x01, 0xB9, 0x01, selector_, 0x00};
+        } else {
+          reply = {0x01, 0x01, 0xB9, 0x00, 0x00};
+        }
+      } else if (cmd == 0xBA) {
+        sawSimlock = true;
+        if (selector_ == 0x57 || selector_ == 0x7E) {
+          if (parsed->payload.size() == 31 && parsed->payload[3] == selector_ &&
+              parsed->payload[29] == 0xFF) {
+            lastSimlock.assign(parsed->payload.begin() + 4, parsed->payload.begin() + 28);
+            lastSimlockSlot = parsed->payload[30];
+            ++simlockSlots;
+            reply = {0x01, 0x01, 0xBB, 0x01, selector_, 0x00};
+          } else {
+            reply = {0x01, 0x01, 0xBB, 0x00, 0x00};
+          }
+        } else if (parsed->payload.size() == 29 && parsed->payload[3] == selector_) {
+          lastSimlock.assign(parsed->payload.begin() + 4, parsed->payload.begin() + 28);
+          ++simlockSlots;
+          reply = {0x01, 0x01, 0xBB, 0x01, selector_, 0x00};
+        } else {
+          reply = {0x01, 0x01, 0xBB, 0x00, 0x00};
+        }
+      } else if (cmd == 0x65) {
+        sawReset = true;
+        return;
+      }
+    }
+    if (reply.empty()) return;
+    const auto frame = mbusFrame(0x10, 0x00, type, View(reply), uint8_t(parsed->seq + 1));
+    out_.insert(out_.end(), frame.begin(), frame.end());
+  }
+  Bytes read(unsigned timeoutMs) override {
+    if (!out_.empty()) {
+      Bytes result;
+      result.swap(out_);
+      return result;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(std::min(timeoutMs, 1u)));
+    return {};
+  }
+  bool sawImei = false, sawFaid = false, sawSimlock = false, sawReset = false;
+  std::string imei15;
+  std::vector<uint8_t> lastImeiRecord, lastFaid, lastSimlock;
+  unsigned simlockSlots = 0;
+  uint8_t lastSimlockSlot = 0;
+
+ private:
+  std::array<uint8_t, 13> msid_{};
+  uint8_t selector_ = 0x4F;
+  Bytes out_;
+};
+void serviceProvisioning() {
+  auto fb = parse({"service", "--port", "/dev/null", "--model", "8210", "--read", "--bus",
+                   "fbus"});
+  check(fb.bus == "fbus" && fb.readService, "service --bus fbus parse");
+  auto mb = parse({"service", "--port", "/dev/null", "--model", "8210", "--read"});
+  check(mb.bus == "mbus", "service defaults to MBUS");
+  reject([] { (void)parse({"service", "--bus", "can", "--read"}); }, "invalid service bus");
+  auto& m = modelOf("8210");
+  auto id = buildIdentity(m, "490154208210015", decode("00821042"));
+  FakeServicePhone phone(id.msid);
+  phone.imei15 = "000000000000000";
+  ServiceOptions options;
+  options.writeSimlock = true;
+  options.settleMs = 0;
+  auto result = runServiceProvision(phone, id, options);
+  check(result.msidMatched && result.verified && result.resetSent, "service provisioning result");
+  check(result.romver == "6", "service DSP ROM version");
+  check(phone.sawImei && phone.sawFaid && phone.sawSimlock && phone.sawReset,
+        "service writes IMEI, FAID, SIMlock and reset");
+  check(phone.imei15 == id.imei15, "service IMEI readback");
+
+  FakeServicePhone verify(id.msid);
+  verify.imei15 = id.imei15;
+  ServiceOptions verifyOnly;
+  verifyOnly.verifyOnly = true;
+  verifyOnly.settleMs = 0;
+  auto verified = runServiceProvision(verify, id, verifyOnly);
+  check(verified.verified && !verified.resetSent && !verify.sawImei && !verify.sawFaid &&
+            !verify.sawSimlock && !verify.sawReset,
+        "service verify-only");
+
+  // Selector 0x57 uses ten slots and an explicit suffix per slot.
+  auto serviceId = buildIdentity(m, id.imei15, id.cobba, {}, {}, false);
+  FakeServicePhone eeprom(serviceId.msid, 0x57);
+  eeprom.imei15 = "000000000000000";
+  ServiceOptions slotOptions;
+  slotOptions.writeSimlock = true;
+  slotOptions.settleMs = 0;
+  auto result57 = runServiceProvision(eeprom, serviceId, slotOptions);
+  check(result57.msidMatched && result57.verified && result57.resetSent,
+        "Selector 0x57 service result");
+  check(eeprom.imei15 == serviceId.imei15, "Selector 0x57 IMEI readback");
+  check(encode(eeprom.lastImeiRecord) == encode(id.imei), "Service B6 record");
+  check(encode(eeprom.lastFaid) == encode(id.faid), "Service B8 record");
+  check(encode(eeprom.lastSimlock) == encode(id.lock1) + encode(id.lock2),
+        "Service BA writes the ROM6 pair");
+  check(eeprom.simlockSlots == 10 && eeprom.lastSimlockSlot == 0x0A,
+        "Service BA writes all ten 0x57 slots");
+
+  // Selector 0x7E (5210 v5.40) uses the same ten-slot BA form; the generic
+  // single BA frame is physically rejected by the handset with status 0.
+  auto& m5210 = modelOf("5210");
+  auto id5210 = buildIdentity(m5210, "490154205210026", decode("00521042"));
+  FakeServicePhone eeprom5210(id5210.msid, 0x7E);
+  eeprom5210.imei15 = "000000000000000";
+  auto result5210 = runServiceProvision(eeprom5210, id5210, slotOptions);
+  check(result5210.msidMatched && result5210.verified && result5210.resetSent,
+        "5210 selector 0x7E provisioning result");
+  check(eeprom5210.simlockSlots == 10 && eeprom5210.lastSimlockSlot == 0x0A,
+        "service BA writes all ten 0x7E slots");
+  check(encode(eeprom5210.lastSimlock) == encode(id5210.lock1) + encode(id5210.lock2),
+        "service BA/7E writes canonical ROM6 pair");
+
+  // Online service auto-derives COBBA and flash seed from the full B4 MSID
+  // without the user supplying --cobba or --flash-crc.
+  FakeServicePhone autoPhone(serviceId.msid, 0x57);
+  autoPhone.imei15 = "000000000000000";
+  auto autoResult = runServiceProvision(autoPhone, m, id.imei15, std::nullopt,
+                                        std::nullopt, std::nullopt, slotOptions);
+  check(autoResult.haveMsid && autoResult.verified && autoPhone.imei15 == id.imei15,
+        "Service derives COBBA and flash seed from B4 MSID");
+  check(autoPhone.lastImeiRecord == eeprom.lastImeiRecord && autoPhone.lastFaid == eeprom.lastFaid,
+        "Service auto-derived records match the explicit synthetic identity");
+}
+}  // namespace
+int main() {
+  try {
+    fs::path dir = fs::path("build/native") /
+                   ("test-" + now() + "-" +
+                    std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    require(fs::create_directories(dir), "Cannot create test directory");
+    basics();
+    surveyTables(dir / "survey");
+    externalEeprom(dir / "serial");
+    images(dir);
+    geometry();
+    fastWrite();
+    compressedTransfers();
+    guestReplies();
+    sessions(dir);
+    gui();
+    provisioning(dir);
+    serviceProvisioning();
+    fs::remove_all(dir);
+    std::cout << tests << " native checks passed\n";
+  } catch (const std::exception& e) {
+    std::cerr << e.what() << "\n";
+    return 1;
+  }
+}

@@ -1,0 +1,227 @@
+# External I²C EEPROM
+
+The boards in this table store settings on an external I²C EEPROM.
+A NOR dump omits that chip. Back up both memories before replacing
+a board or changing its settings.
+
+Select the board fitted to the phone. The board supplies the capacity,
+clock pin and record layout. A bus probe distinguishes banked addressing
+from a two-byte address. It cannot distinguish all capacities that use the
+same addressing scheme. The 5510 uses settings in NOR and has no external
+EEPROM profile here.
+
+| Phone | Bytes | Address | Record map |
+| --- | ---: | --- | --- |
+| 5110, 5130 | 2,048 | Bank and one byte | NSE-1 |
+| 5110i | 4,096 | Two bytes | NSE-2 |
+| 5190 | 4,096 | Two bytes | NSB |
+| 6110, 6130 | 8,192 | Two bytes | NSE-3 |
+| 6190 | 8,192 | Two bytes | NSB |
+| 6150 | 16,384 | Two bytes | NSM-1 |
+| 3210 | 16,384 | Two bytes | NSE-8 |
+| 8810 | 32,768 | Two bytes | NSE-3 |
+
+On the desktop, choose **Phone > External EEPROM**. Choose the model
+before opening the menu. The first entry shows its expected capacity.
+When the file picker opens, choose the backup folder or `pair.txt` to
+retain the handset association. The menu uses the same engine as the
+commands below.
+
+## Back up and check
+
+Use a matching ESP32 family reader or station. Start with the handset off.
+These examples use the relay on the charger lead. For manual start use
+`--power button` and press the phone's power key when prompted.
+
+```sh
+dct3 eeprom backup --model 5110 --port /dev/ttyUSB0 --power charger -o dct3-output/5110-original
+dct3 eeprom check --model 5110 dct3-output/5110-original
+dct3 eeprom verify --model 5110 --port /dev/ttyUSB0 --power charger dct3-output/5110-original
+```
+
+`backup` reads the entire chip twice, saves `A.bin` and `B.bin`, compares
+the reads and writes `pair.txt` only after a match. That manifest records
+the model, byte count, image SHA-256 and a digest of the COBBA ID during
+normal operation. Internal RAM backups use `unbound` in the last field. Keep
+the directory together and private. A single `read -o FILE` produces an
+unwrapped image without the second pass or handset binding.
+
+`check` validates the known records offline. `verify` compares every byte
+on the handset with the supplied file or matching pair. A successful
+comparison can include a record whose checksum was already wrong.
+
+## Repair a copy
+
+```sh
+dct3 eeprom repair --model 5110 dct3-output/5110-original -o dct3-output/5110-repaired.bin
+dct3 eeprom check --model 5110 dct3-output/5110-repaired.bin
+```
+
+Repair only recalculates known checksum fields. If a calibration value
+or identity record is damaged, recalculating its checksum will preserve
+the bad value. Restore a known good backup when the data itself is wrong.
+The tool rejects uniform images and checks the image size against the
+board profile. It writes a separate, full-size file and checks it again.
+This step runs offline.
+
+## Restore the whole chip
+
+Prefer the original paired directory. Check the digest printed when
+loading the image. Substitute the full 64 hexadecimal characters for
+`DIGEST` and choose a new directory for the phone's current contents.
+
+```sh
+dct3 eeprom restore --model 5110 --port /dev/ttyUSB0 --power charger \
+  --overwrite-eeprom --confirm DIGEST -o dct3-output/5110-before-restore \
+  dct3-output/5110-original
+```
+
+A directory restore checks the manifest, both images and the handset's
+COBBA digest. A raw file has no handset binding. Check its origin before
+selecting it. Restore accepts only an exact-size image and preserves its
+contents byte for byte, including any existing checksum faults.
+
+When restoring a repaired file, use the original paired directory as
+`--base` and confirm the digest of the **repaired** file. The CLI checks
+the handset against the original backup and compares both live reads
+with the original bytes. A different phone or even one changed byte
+stops the restore before programming. This option requires a backup
+made with a COBBA read.
+
+```sh
+dct3 eeprom restore --model 5110 --port /dev/ttyUSB0 --power charger \
+  --base dct3-output/5110-original --overwrite-eeprom --confirm DIGEST \
+  -o dct3-output/5110-before-repair dct3-output/5110-repaired.bin
+```
+
+A complete 128-byte read with a failed transfer CRC can be read again
+twice. The station requests the same offset and the host checks the
+command count. A mismatch between live reads stops the operation.
+The station never automatically repeats a page program on a link error.
+
+The station requires two matching live reads before accepting an image.
+The host saves that pair in the new directory. The station then checks
+the length and SHA-256 of the whole replacement before the first write.
+The handset skips equal 16-byte pages, polls for an acknowledgement after
+each changed page and reads it back. The host reads the entire chip again,
+saves `readback.bin` and checks it against the requested image. If the
+whole image already matches, it skips programming and still verifies it.
+
+Keep power connected until verification finishes. A power loss can leave
+the chip partly updated. Use the saved pre-restore pair to recover.
+
+### Rewrite identical bytes
+
+`eeprom refresh` is a bench test. It consumes a write cycle on every page.
+Use `restore` for routine work. A refresh requires the paired directory
+from the same handset, the matching SHA-256 and two identical live reads.
+
+```sh
+dct3 eeprom refresh --model 5110 --port /dev/ttyUSB0 --power charger \
+  --overwrite-eeprom --confirm DIGEST -o dct3-output/5110-before-refresh \
+  dct3-output/5110-original
+```
+
+The station sends a CRC for each 128-byte chunk. The handset reads that
+chunk, checks its CRC and compares each page again before writing back
+the same bytes. It reports how many pages went busy during ACK polling.
+The host saves and compares a full readback. A matching read alone cannot
+prove that the chip entered a write cycle.
+
+### Internal RAM refresh
+
+If a handset fails the [external SRAM check](resident.md#internal-ram-recovery),
+start with a paired `eeprom backup --internal-ram` and check it offline.
+The CLI requires a matching product string. Without a COBBA ID the pair
+cannot establish which handset produced it. Keep it with the original phone.
+Restoring the pair or sending a different image is disabled in this mode.
+
+A same-byte refresh is a programming test. It consumes EEPROM write
+cycles and a power failure can damage a page. To run it on a 6150, set
+`DIGEST` to the SHA-256 from the checked backup and use a new output
+directory. Leave the handset connected until readback finishes.
+
+```sh
+dct3 eeprom refresh --model 6150 --port /dev/ttyUSB0 --internal-ram \
+  --overwrite-eeprom --confirm "$DIGEST" -o dct3-output/6150-before-refresh \
+  dct3-output/6150-ee
+dct3 eeprom verify --model 6150 --port /dev/ttyUSB0 --internal-ram dct3-output/6150-ee
+```
+
+The station compares two fresh reads and checks the approved SHA-256.
+The handset checks each 128-byte chunk and reads each 16-byte page
+again immediately before sending those bytes back to the chip. The
+internal RAM service has no command for accepting replacement data.
+A failed check stops the operation. Verify the entire chip after a
+power cycle.
+
+## Record checks
+
+Offsets are hexadecimal byte offsets. Ranges below include both ends.
+The [native checker](../native/eeprom.cpp) adds bytes and stores the low
+16 bits in big-endian order unless the table specifies a 32-bit field.
+A complemented sum inverts all 32 bits. Fields that cover earlier
+checksums use the corrected values during repair.
+
+| Layout | Input bytes | Stored at | Rule |
+| --- | --- | --- | --- |
+| NSE-1, NSE-2, NSE-3, NSB, NSM-1 | 0000–003D | 003E | Sum |
+| NSE-1, NSE-3 | 0040–011D | 011E | Omit 0074–0075 |
+| NSM-1 | 0040–0163 | 0164 | Omit 0074–0075 |
+| NSB, NSE-8 | 0000–011B | 011C | Low 16 bits in a 32-bit field |
+| NSB | 0120–01FD | 01FE | Omit 0154–0155 |
+| NSE-8 | 0120–0243 | 0244 | Omit 0154–0155 |
+| NSE-2 | 0000–0013, 0018–0023, 0028–003F, 0044–0223, 0228–023B | 0014, 0024, 0040, 0224, 023C | Separate 32-bit complemented sums |
+| NSE-2 | 0240–031D | 031E | Omit 0274–0275 |
+
+The 6110 v5.48, 6130 v5.61 and 8810 v6.02 sum 222 bytes from
+`0040`. The 6150 v5.23 sums 292 bytes from the same address. In each
+case the handset subtracts the two individual bytes at `0074` and
+`0075`. Repair preserves both bytes, including nonzero values.
+
+## Bus and test coverage
+
+The [RAM driver](../firmware/handset/serial_eeprom.c) uses GENIO data
+at `0x20020` and direction at `0x20024`. SDA is bit 0. SCL is bit 2
+except on the 3210, where it is bit 3. On the 6110 and 6150, D230 pin 7
+connects to MCUGenIO3. See [UP8T sheet 5](https://archive.org/download/nokia-b78577/sysa3.pdf#page=5),
+[UG3 sheet 5](https://archive.org/download/nokia-1318af/ug3a3.pdf#page=5)
+and [UG3MA sheet 5](https://archive.org/download/nokia-1318af/ug3maa3.pdf#page=5).
+The driver checks the page first, drives pin 7 low through the write STOP
+edge and restores the pin before polling for completion. Protection varies
+by part. See [Atmel WP](https://ww1.microchip.com/downloads/en/DeviceDoc/AT24C64B-Data-Sheet-20006188A.pdf#page=6)
+and [ST WC](https://datasheet.lcsc.com/lcsc/1809051918_STMicroelectronics-M24C32-WMN6TP_C7998.pdf#page=8).
+
+The driver probes control bytes
+`A0` and `A2` before sending an address. A second address byte sent to a
+banked chip could be taken as the first byte of a write. See the
+[24LC16B address format](https://ww1.microchip.com/downloads/aemDocuments/documents/OTH/ProductDocuments/DataSheets/20002213B.pdf#page=7)
+and [24LC64 random read sequence](https://ww1.microchip.com/downloads/aemDocuments/documents/MPD/ProductDocuments/DataSheets/24AA64-24FC64-24LC64-64-Kbit-I2C-Serial-EEPROM-DS20001189.pdf#page=11).
+
+`make check-lcd` exercises the compiled ARM code against a simulated I²C
+bus for every profile. `make check-eeprom` exercises the host protocol
+over a pseudo-terminal. The [physical results](../README.md#physical-handset-tests)
+are listed by board and observed NOR ID.
+
+The 5110 NSE-1 v5.04 returned eight distinct 256-byte banks. Both reads
+in the backup and an independent read after cycling the charger matched
+over all 2,048 bytes. A subsequent same-data refresh acknowledged 128
+page writes and reported a busy cycle on every page. The immediate
+readback and a fresh read after a power cycle matched the original.
+Checks at `003E` and `011E` passed. This test did not change the stored
+data or exercise a repair with different bytes.
+
+On the 6110 NSE-3 v5.48, the two backups and an independent cold read
+matched across 8,192 bytes. The original tuning checksum at `011E` was
+`7F71`. The calculated value was `7F63`. The first restore stopped at a
+read CRC error before programming. A fresh start checked the COBBA
+binding and both original images. The driver programmed the one
+16-byte page containing `011F`. Only that byte changed. The complete
+readback and a second read after cycling the charger matched the repaired
+file, and both record checks passed.
+
+On a 6150 NSM-1 with faulty external SRAM, the internal service first
+received an ACK for every page but saw no busy cycles. With write control
+on GENIO3, all 1,024 transfers of 16 bytes produced a busy cycle. All
+16,384 bytes matched both backups immediately and after a power cycle.
+Checks at `003E` and `0164` passed. This test rewrote the original data.

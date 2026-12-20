@@ -1,0 +1,89 @@
+Nokia DCT3 service tool 0.2
+==========================
+
+An ESP32 over USB connects the desktop or command-line tool to the
+phone's FBUS and MBUS pins. See PINS.md and service-wiring.svg before
+connecting a phone. Direct 3.3 V wiring can damage either device.
+Use level translation and check the cable pinout.
+
+Start the program
+-----------------
+Linux      Run ./dct3 for the desktop or ./dct3 --help for the CLI.
+           The desktop uses X11 or XWayland.
+Windows    Open dct3-gui.exe or run dct3.exe --help in a console.
+           We tested the Windows executables only under Wine 10.0 on
+           Ubuntu 26.04.1 LTS. Native Windows and its USB serial drivers
+           remain untested.
+
+Install one image from dct3-esp32.zip on a classic 4 MiB ESP32. Follow
+ESP32.txt in that archive. The family image has read-only flash and
+EEPROM services. The station adds programming. In the desktop, select
+the ESP32 port and click Check. Look for DCT3 reader (read only) or
+DCT3 station and confirm that the bridge reports RS01.
+
+Back up a phone
+---------------
+1. Select the physical handset model and the correct port. The model
+   controls the loader, SRAM layout and power supply. If the firmware
+   code differs, check the board and selection before a read or write.
+
+2. Choose how to start the handset. Start with it switched off.
+
+   Charger relay    Remove the battery. GPIO21 must control a relay
+                    board switching the charger's positive lead. This
+                    mode supports automatic retries after a lost link.
+   Power button     Disconnect the charger. Fit a charged battery.
+                    At WAIT, switch off or reseat the battery. Press
+                    power briefly each time ARMED appears.
+
+3. Press F2 for ID. Check the product and flash chip. Press F4 for
+   Backup. This reads the entire NOR twice. Keep the whole directory.
+   The progress bar on supported handset LCDs shows the current pass.
+   Wait for the final verification result on the computer.
+
+4. On phones with a separate I2C EEPROM, open Phone > External EEPROM
+   and select the two-read backup once. It saves A.bin, B.bin and
+   pair.txt together. Check and Repair a copy run offline. Keep all
+   backups, identifiers and service logs private.
+
+Use the command-line --internal-ram option to recover data on supported
+early MAD2 phones if the loader reports a RAM readback failure. There is
+no COBBA ID in this mode. See the source guide in docs/resident.md.
+
+Write and verify
+----------------
+Use the station firmware. Keep the verified original backup and review
+the plan. MCU + PPM preserves the settings area. A full write can change
+identity, calibration and user data. Leave power and the cable connected
+until the operation and verification finish. During a NOR write, Stop
+waits for the current erase block to be rebuilt and checked.
+
+Normal writes compare the live phone with the backup first. Fast skips
+that check and the initial backup. The loader still checks each block.
+Select Verify to add a full readback to a fast write.
+
+External EEPROM > Restore saves the existing data, writes the requested
+image and checks every byte. Select the backup directory to retain its
+handset check. A raw file has no handset association.
+
+Other operations
+----------------
+For live MBUS or FBUS service, power up the phone normally and choose
+Phone > Service / identity. For offline provisioning, use Flash >
+Provision image with the original handset identity. File > FIASCO
+package opens a DCT3 release file or component directory. Select one
+language and check the receiving board.
+
+To use an emulator running with FLASHPORT=8210, choose Emulator, enter
+emu:8210 and click Detect. See docs/native.md in the source release
+for setup, recovery and the full command reference.
+
+To copy messages, drag over the text or double-click a line. Ctrl+A
+selects the log and Ctrl+C copies the selection. Click a status field
+to copy its full text with Ctrl+C. End resumes following new messages.
+Remove handset identifiers before sharing output.
+
+F1 Help   F2 ID   F3 Read   F4 Backup   F5 Plan   F6 Simulate   F7 Verify
+
+GPL-2.0-or-later. See LICENSE for the licence and warranty terms.
+THIRD-PARTY.txt lists the runtime and library notices for this build.

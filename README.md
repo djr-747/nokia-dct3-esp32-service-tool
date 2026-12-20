@@ -1,0 +1,290 @@
+# Nokia DCT3 ESP32 service tool
+
+Use an ESP32 over USB as an FBUS and MBUS service cable for Nokia DCT3 phones. The desktop and command-line tool read handset information, back up and restore NOR flash, and check and repair external I²C EEPROMs.
+
+Connect the ESP32 to the [handset service pins](#esp32-wiring). Choose how to start the phone for flash and I²C operations.
+
+- **Charger mode** (default) requires a relay board. GPIO21 controls the relay on the charger’s positive lead. Remove the battery. This is the preferred setup for automatic retries and recovery.
+- **Power button mode** needs no relay. Fit a charged battery, disconnect the charger and switch the phone off. Select **Power button** or pass `--power button`. Press power briefly when the tool shows `ARMED`. If it shows `WAIT`, switch the phone off or reseat the battery, then wait for `ARMED` again.
+
+> **Risk of device damage and data loss.** Direct 3.3 V wiring can damage the phone or the ESP32. A wrong board profile, an incorrect image or a power interruption can destroy settings and leave the handset unable to start. Use a level-shifted interface, check the pinout and save verified backups before writing. Use this tool at your own risk.
+
+During a normal start, BT2 identifies the flash chip and loads the service into handset RAM. The service reads the COBBA ID through HPI before it accepts a command. The host receives both IDs in the same start. The build assembles BT2 and the handset services from source in this repository.
+
+## Get started
+
+Use the [0.2 release files](docs/release-0.2.md) for **Linux x86-64** or **Windows x64** and the [ESP32 bridge](#install-the-esp32-bridge) from the same release. Start with the read-only `family.bin` image for backups.
+
+**Windows testing was limited to Wine 10.0 on Ubuntu 26.04.1 LTS.** The Windows desktop identified and programmed a physical 6110 through the ESP32. Native Windows and its USB serial drivers remain untested.
+
+Select the ESP32 port and click **Check**. The role is **DCT3 reader (read only)** or **DCT3 station**. Select the actual board under **Phone** before clicking **ID**. The selection sets the bootstrap, SRAM layout and power controls. If a 6110 reports `NSE-3` while the selector shows **8210**, choose **6110** and start again. The 6110 profile uses raw transfers in 64 KiB of SRAM.
+
+## LCD progress
+
+![The emulator on the left and the desktop flasher on the right both show the 8210 write at 53 percent](docs/images/desktop-emulator.png)
+
+**LCD progress is on by default** for NOR transfers on supported panels. The older flashers we used left the handset dark throughout a write. A working phone looked dead. The RAM loader displays the operation and a progress bar on the phone. On supported boards the lights come on for the first transfer, then the LCD continues without the backlight. The desktop shows the current sector and the result of each check.
+
+Clear **LCD + lights** or use `--no-lcd` to leave the display and lights off. Use `--lcd` to require display support. The screenshot shows the desktop writing an emulated 8210. Both displays show 53%. The [bench ledger](#physical-handset-tests) records which panels and LEDs we have checked on real phones.
+
+## First backup
+
+Check the [cable and logic levels](#esp32-wiring) before connecting a phone. This example uses a 6210, an ESP32 running the [family reader or station](#install-the-esp32-bridge) and a relay on the charger lead. Start with the handset off and the battery removed. Choose the actual board and a new output directory.
+
+```sh
+dct3 id --model 6210 --port /dev/ttyUSB0 --power charger
+dct3 backup --model 6210 --port /dev/ttyUSB0 --power charger --compress-read -o dct3-output/6210-original
+dct3 audit --base dct3-output/6210-original
+```
+
+The second command reads the entire chip twice. The last command checks both images and their page records offline. Keep the whole directory. On phones with a [separate I²C EEPROM](#external-i²c-eeprom), back up that chip as well.
+
+### Backup without a relay
+
+Fit the battery and leave the charger disconnected. Start with the phone off.
+
+```sh
+dct3 backup --model 6210 --port /dev/ttyUSB0 --power button -o dct3-output/6210-button
+dct3 audit --base dct3-output/6210-button
+```
+
+One press at `ARMED` normally covers both reads. Keep the same phone connected throughout. If a transfer fails, wait for the tool to release the bus. At `WAIT`, switch the phone off or reseat the battery if it stays on. Press power briefly at the next `ARMED`. The tool checks the flash and COBBA IDs again before it resumes. See [recovery](docs/native.md#power-and-recovery) for retry limits and write behaviour.
+
+### Backup with faulty SRAM
+
+If BT2 identifies the chip but reports that handset RAM did not retain the service, some early MAD2 phones can still run a small reader in the processor’s internal RAM. The [recovery commands](docs/resident.md#internal-ram-recovery) use `--internal-ram`. They leave the DSP in reset, so there is no COBBA ID, LCD progress or compression. Keep the handset and its backups together. This mode cannot program NOR or restore a different EEPROM image.
+
+## Hardware support
+
+Choose the board for its wiring, memory window, BusC settings, display, power sequence and EEPROM layout. The station selects the NOR algorithm from the ID returned by BT2. RS01 is the service running on the handset. D3FP is the emulator interface. Boards with the same memory window can use the same part. The selected phone name never substitutes for a chip ID.
+
+The [board profiles](firmware/dct3_service/boards.inc) and [flash parts](firmware/dct3_service/flash_chips.inc) are independent build inputs. The [bench ledger](native/bench.hpp) records completed tests. Run `make ledger` after changing either catalogue or recording a test. `make check-ledger` checks this page against the source.
+
+<!-- BEGIN generated ledger -->
+### Flash catalogue
+
+The catalogue recognises 45 manufacturer and device IDs. Each ID contains two big-endian 16-bit words. The last two columns show which writers are compiled for the physical station and the emulator.
+
+| Maker | Part family | 1 MiB | 2 MiB | 4 MiB | RS01 write | D3FP write |
+| --- | --- | --- | --- | --- | --- | --- |
+| AMD | Array only | `000122DA` `0001225B` | `000122C4` | — | No | No |
+| Atmel | Array only | `001F00A0` `001F00A3` | `001F00C0` `001F00C2` | `001F00C8` `001F00C9` | No | No |
+| Fujitsu | Array only | `000422DA` `0004225B` | — | — | No | No |
+| Intel | Array only | `0089889C` `008900A2` `00890098` `00890099` | `008988F3` `008988F4` | `80898896` | No | No |
+| Intel | B3 bottom | `00898893` | `00898891` | `00898897` | Yes | No |
+| Intel | B3 top | `00898892` | `00898890` | `00898896` | Yes | Yes |
+| Intel | C3 bottom | `008988C1` | `008988C3` | `008988C5` | Yes | No |
+| Intel | C3 top | `008988C0` | `008988C2` | `008988C4` | Yes | Yes |
+| Micron | Array only | — | `002C4492` | — | No | No |
+| ST | Array only | `00208892` | `002088CE` `00200091` | `002088BA` `002088BC` | No | No |
+| ST | M28W160T top | — | `00200090` | — | Yes | No |
+| Sharp | Array only | `00B0004A` `00B00060` `00B00061` | `00B00068` `00B000D0` `00B000E8` `00B000EA` | — | No | No |
+| Sharp | LH28F160BVE top | — | `00B00048` | — | Yes | No |
+
+### Physical handset tests
+
+| Phone | Board or unit | Flash ID | Completed on the bench | Observations |
+| --- | --- | --- | --- | --- |
+| 3310 | NHM-5 | `00200090` | BT2, HPI, two matching reads and 88 write batches. Compressed 2 MiB readback matched. | LCD and LEDs observed. No post-write boot check. |
+| 5110 | NSE-1 | `00898892` | BT2 and HPI on ASIC 23, v5.04. Restored all 23 sectors in 52 batches without retries. The 1 MiB readback matched both backups. All 128 I²C pages went busy on rewrite. All 2 KiB matched after a power cycle. Both record checks passed. | LCD and LEDs observed. I²C rewrite used the original bytes. |
+| 5210 | NSM-5 | `008988C4` | BT2, HPI and 169 batches of a provisioned v5.40 image. Booted. Program area matched. | Read after boot. First difference at 0x599BC1 in settings. |
+| 6110 | NSE-3 | `00898892` | BT2 and HPI on ASIC 23, v5.48. Restored all 23 sectors in 52 batches without write retries. The 1 MiB readback matched both backups. Repaired one checksum byte in the 8 KiB I²C EEPROM. All bytes matched the repaired file after a power cycle. Both record checks passed. | LEDs observed. Cracked LCD prevented a visual check. No post-write boot check. |
+| 6150 | NSM-1 | `00B00048` | ASIC 24, P5.23. Two matching 2 MiB NOR reads in internal RAM mode. All 1,024 I²C pages went busy on rewrite. The 16 KiB readback matched after a power cycle. Both record checks passed. | External SRAM failed readback. No COBBA ID, NOR write or display test. I²C rewrite used the original bytes. |
+| 6210 | NPE-3 | `00898896` | BT2 and HPI. All 71 sectors restored in 188 batches without retries. 4 MiB matched both backups. | LCD and LEDs observed. Cold ID returned v5.56. |
+| 8210 | #1, NSM-3 | `00B00048` | BT2 and HPI with erased vectors. Restored 94 batches. All 2 MiB matched both backups. | Cold ID recovered v5.21. Booted. |
+| 8210 | #2, NSM-3 | `008988C2` | Full restore and matching 2 MiB readback. | LCD and LEDs observed. Booted. |
+<!-- END generated ledger -->
+
+In a separate **6110 test under Wine**, the Windows GUI completed a fast write. The loader confirmed all 53 batches by CRC. This run omitted full NOR readback. The subsequent 8 KiB I²C read matched the repaired EEPROM file byte for byte. The 52-batch restore in the table used Linux and included full NOR readback.
+
+Array-only entries supply a name and capacity when the handset returns the ID. Some parts may need a different ID command. Recognition alone provides no evidence of a successful hardware read or write. The station also checks ASIC support, capacity, bank count and board power control. The 7110 needs a confirmed bank map. The 6090 has no qualified bootstrap configuration.
+
+> **Nokia 3210** — You can read and back up the NOR flash. Erasing and programming the NOR require an external programming voltage (VPP). We haven’t built the VPP circuit or added support for it to the tool. The charger relay only switches handset power.
+
+On the 6150, the NOR programming supply passes through the [UI board](docs/resident.md#vpp-and-ccont-supply). Identification and backups can work on a bare board.
+
+Run `dct3 chips` to see which writers are built and which handsets have a recorded write for each ID. A new combination can use the matching writer. The tool reports when that combination has no bench result.
+
+Run `dct3 layout --model 6210 --chip 00898896` or `dct3 layout --base BACKUP_DIR` to compare CPU addresses, file offsets and chip offsets. Add `--detail` to list each sector.
+
+See the [4 MiB sector maps](docs/flash-catalogue.md#four-mib-address-maps) for the 3330, 3350, 3410, 5210, 6210 and 6250. The [firmware survey](docs/flash-catalogue.md#evidence-from-firmware) lists IDs found in stock driver tables. The physical tests above apply to those individual handsets. An emulator run or a compiled writer is a separate result.
+
+## Offline provisioning
+
+On models that store settings in NOR, `provision` can prepare a complete image on disk. Use a verified backup and the receiving handset's original IMEI and COBBA ID. For an 8210, set `IMEI` and `COBBA` to the values recorded for that phone and run
+
+```sh
+dct3 provision --model 8210 --base dct3-output/8210-original \
+  --imei "$IMEI" --cobba "$COBBA" -o dct3-output/8210-prepared.fls
+dct3 inspect dct3-output/8210-prepared.fls
+```
+
+The command works offline and leaves the input unchanged. Review the new file before writing. The [provisioning guide](docs/native.md) also covers separate MCU, PPM and EEPROM inputs and reading COBBA during bootstrap. For phones with a separate serial EEPROM, use the commands below.
+
+## External I²C EEPROM
+
+These boards hold settings in a separate chip. A NOR dump leaves that memory out. Select the receiving board so the tool uses the right capacity, addressing and checksum layout.
+
+<!-- BEGIN serial capacities -->
+| EEPROM size | Handsets |
+| --- | --- |
+| 2 KiB | 5110, 5130 |
+| 4 KiB | 5110i, 5190 |
+| 8 KiB | 6110, 6130, 6190 |
+| 16 KiB | 3210, 6150 |
+| 32 KiB | 8810 |
+<!-- END serial capacities -->
+
+In the desktop, choose **Phone → External EEPROM…**. The menu shows the chip size. Use **Back up** to save two reads. Select the backup folder or its `pair.txt` when restoring so the tool checks the handset identity. **Repair a copy** works offline.
+
+To back up a 6110 and check its records offline, run
+
+```sh
+dct3 eeprom backup --model 6110 --port /dev/ttyUSB0 --power charger -o dct3-output/6110-original
+dct3 eeprom check --model 6110 dct3-output/6110-original
+```
+
+Backup compares two complete reads. Repair updates known checksum fields in a separate file. Restore saves the current chip first, skips matching pages and verifies every byte. For a repair, pass the original backup directory to `eeprom restore --base` to check the phone and its starting contents. See [EEPROM sizes, record checks and recovery](docs/eeprom.md) for supported boards and test coverage.
+
+## Legacy service tools under Wine
+
+With the handset powered up, the Linux host can present the ESP32 as a serial port. Choose an unused COM number in an existing Wine prefix. For example, with `WINEPREFIX` set to that prefix, run
+
+```sh
+dct3 bridge --port /dev/ttyUSB0 --bus mbus --link "$WINEPREFIX/dosdevices/com3"
+```
+
+Select COM3 in the Windows tool. Close the tool and press Ctrl+C in the bridge terminal before starting the flasher. See [Wine setup, FBUS, MBUS echo and troubleshooting](docs/wine.md).
+
+## Install the ESP32 bridge
+
+Use a classic ESP32 Dev Module with 4 MiB flash for the supplied images. Disconnect the phone and charger before programming the ESP32. The merged image replaces the entire contents of the ESP32 flash, including saved data.
+
+Extract `dct3-esp32.zip` and follow [ESP32.txt](docs/ESP32.txt). Choose `family.bin` for read-only flash and EEPROM access or `station.bin` for programming as well. With [esptool 5](https://docs.espressif.com/projects/esptool/en/latest/esp32/esptool/basic-commands.html) on Linux, install the reader and check it with the host tool from the same release.
+
+```sh
+sha256sum -c SHA256SUMS
+esptool --chip esp32 --port /dev/ttyUSB0 write-flash 0x0 family.bin
+dct3 status --port /dev/ttyUSB0
+```
+
+In the desktop, select the USB port and click **Check**. Confirm the bridge role and RS01 before connecting the handset. To install the station instead, use `station.bin` in the command above.
+
+## Build and check
+
+If the ESP32 is already programmed, `make cli` builds the Linux USB and offline tool in `dist/cli/dct3`. It needs GNU Make and a C++20 toolchain with static libraries. `make windows-cli` uses MinGW-w64.
+
+For a desktop build, install the Arm GNU Toolchain with binutils and either the X11 development libraries on Linux or MinGW-w64 for Windows. Bridge builds use Arduino CLI and [Espressif’s Arduino core](https://docs.espressif.com/projects/arduino-esp32/en/latest/installing.html). The release build uses version 3.3.8 of the core.
+
+```sh
+make check
+make desktop
+make station
+```
+
+The build leaves the USB port alone. To install the station you just built, disconnect the phone and charger and run
+
+```sh
+arduino-cli upload --port /dev/ttyUSB0 --fqbn esp32:esp32:esp32 --input-dir build/station firmware/dct3_service
+./dist/linux/dct3 status --port /dev/ttyUSB0
+```
+
+For a read-only bridge, run `make family` and use `--input-dir build/family` in the upload command.
+
+`make check` runs native tests and checks the generated tables in this README. `make check-desktop` checks text selection, the LCD defaults, external EEPROM menu, offline repair and restore confirmation. `make reader` builds the older DR32 reader. `make check-lcd check-bridges check-eeprom check-maps` exercises the ARM payloads, checks the ESP32 builds and runs EEPROM and NOR sessions over private pseudo-terminals. The [native guide](docs/native.md) lists the toolchain and optional emulator tests.
+
+The native packer builds the built-in BT2 images from
+[`firmware/handset/bt2.S`](firmware/handset/bt2.S). It pads each big-endian
+ARM image to 956 bytes and adds a big-endian word-sum trailer.
+The handset profile supplies the initial BusC byte (`0x61` or `0x65`) and
+the full BusC word. The header shown by `id` is the actual flash content,
+including `FFFF` when erased. BT2 follows the [MCU version pointer](docs/protocol.md#mcu-version-string)
+at `0x20003C` and reads up to 64 bytes including the terminator. If the
+field is missing or malformed, chip and COBBA identification can still run.
+Physical hardware commands also accept `--bt2 FILE` to load a caller-supplied
+956-byte loader into station RAM for that run. The file is not copied into the
+repository or bundled in releases.
+
+```sh
+dct3 id --model 8210 --port /dev/ttyUSB0 --bt2 ./BT2.bin
+```
+
+To connect the desktop to a local development emulator, run the following commands.
+
+```sh
+make desktop
+tools/start-emulator /path/to/full-flash-image.fls
+```
+
+Use `dist/linux/dct3 --help` for the CLI. The emulator runs separately. The flasher keeps loopback and USB sessions separate.
+
+## ESP32 wiring
+
+The diagram shows the bench cable on the left and a proposed level-shifted interface on the right. Flash mode uses open-drain GPIO18 with an internal 3.3 V pull-up during transfers. In FBUS service mode the UART actively drives GPIO18 high and low. The direct setup worked on the bench. Its signal level exceeds the 8210 service connector's published 2.85 V maximum. The phone's FBUS_TX high level is specified from 2.0 V, while a classic 3.3 V ESP32 guarantees a logic high only from 2.475 V. A working sample does not establish margin across phones, cables or temperature.
+
+![Direct bench wiring and proposed level-shifted wiring](docs/images/service-wiring.svg)
+
+The proposed cable has not been built or tested. For an open-drain flash-mode experiment on GPIO18, 2.7 kΩ from 3.3 V to the WHITE/FBUS_RX node and 10 kΩ from that node to ground gives about 2.60 V. The ESP32's nominal 45 kΩ internal pull-up raises this to about 2.63 V. These values apply only while GPIO18 is released. The pull-up network cannot limit the push-pull high level in FBUS mode. Use level translation for FBUS. The divider has not been tested with this timing, cable capacitance or phone input. It can also feed an unpowered phone, so it is not a complete permanent solution and must be switched off when the phone is off.
+
+For a permanent cable, use level translation with a handset-side logic rail limited to the measured phone domain, 3.3 V on the ESP32 side, and power-off isolation. Use an open-drain-compatible path for MBUS and ESP-to-phone FBUS_RX. Use a buffer for phone-to-ESP FBUS_TX whose specified input-high threshold is no higher than 2.0 V. Keep the charger relay on the charger lead only. Never connect charger voltage to a service pin. Measure voltage and rise time at the phone connector before treating a new interface as qualified.
+
+The Nokia NSM-3 service connector table is in the [8210 system module](https://electronicsandbooks.com/edt/manual/Hardware/N/Nokia/Phone/8210/03SYS%20%5B54%5D.pdf#page=10). The ESP32 input thresholds and typical internal pull-up value are in the [Espressif ESP32 datasheet](https://documentation.espressif.com/ESP32_datasheet_en.pdf#page=52).
+
+## Write safeguards
+
+Inspect the plan and keep the phone and cable powered until the operation finishes. The default path checks the live source and verifies the result. Fast write skips the pre-read. Add `--verify` for a complete readback in fast mode.
+
+The host writes program sectors from high to low, then settings, then the reset vectors at `0x200000`. Pages within each sector go from low to high. This [write order](docs/native.md#sector-order) keeps the old 8210 settings journal until its replacement is in place. The board's A21 wiring determines where erase boundaries fall. It does not change the byte order in the dump.
+
+- A normal physical write requires a verified source pair and a live comparison before programming.
+- The plan identifies changed bytes, erase blocks and target SHA-256. The writer binds requests to that plan.
+- EEPROM changes require explicit approval because they can change identity and calibration data.
+- The station firmware accepts only supported flash IDs and geometry. The reader build does not contain the normal write algorithms.
+- Stop requests take effect after the active erase block has been rebuilt and checked. Do not unplug during an erase or write.
+- After restoring a backup, `dct3 audit --base BACKUP_DIR READBACK.fls` checks all three images and their page records offline.
+- Keep two matching reads, their acquisition logs and all handset images private. They may contain IMEI, contacts, messages, calibration and SIM-lock data.
+
+See [native usage and recovery](docs/native.md), [the measured protocol](docs/protocol.md), [resident operation](docs/resident.md), and [the pin map](PINS.md) for details.
+
+## Contributing
+
+Contributions are welcome, especially **bench results for new handset and flash ID combinations**. A read-only report is useful. There is no need to write a phone to submit a result.
+
+Open an issue or send a pull request with the following details.
+
+- Handset model, product code, firmware version, ASIC and eight-digit flash ID from `dct3 id`.
+- Tool revision, ESP32 firmware build, power mode and cable type.
+- What you tried and what you saw. For example, did the two reads match, did the LCD and LEDs work, and did the phone boot after a restore? For a failure, include the step, address and exact error.
+- For I²C tests, include the EEPROM size and the results of any checksum or readback checks.
+
+Remove IMEI, COBBA ID, serial numbers and personal data. Keep dumps, raw logs and backups private. To add a verified result, update [the bench ledger](native/bench.hpp), run `make ledger` and include the README change in the same pull request.
+
+## Source and releases
+
+Keep phone images, device identifiers, EEPROM backups and acquisition logs outside Git. The build writes generated files to `build/` and local packages to `dist/`. Run `make source` to archive the committed source at HEAD. From a clean checkout, `make release` builds and checks the source archive, both desktop packages, the ESP32 images and `dist/SHA256SUMS`. Use `make check-release` to verify the existing packages against that checkout. See the [release notes](docs/release-0.2.md) and [build guide](docs/native.md#release-files).
+
+## Credits
+
+**Dario Budimir** supplied the flash clips and JAF replicas used for bench testing.
+
+The following service tools helped establish how DCT3 phones behave on the cable.
+
+- **Rolis** provided a reference for selecting a flash algorithm from the reported device ID and for the older MBUS service exchange.
+- **EepromTool** provided a reference for the 8210 service sequence, record writes and readback after a restart.
+- **kNok** provided a reference for the bootstrap acknowledgement, clock timing and variable-length ID reply.
+
+The project also draws on the DCT3 community's technical work.
+
+- **[Project Blacksphere](https://laforge.gnumonks.org/blog/20091203-rediscovering_blacksphere_mados_dct3/)** documented early DCT3 hardware, debug interfaces and communication between the ARM and DSP.
+- **g3gg0** (Georg Hofstetter) and the **MADos** contributors documented handset hardware through their alternative firmware.
+- **AlexD** contributed to the understanding of the 5110 DSP and the ROM4 generation.
+- **[NokiX](https://sourceforge.net/projects/nokix/)**, started by Vitaly Nevzorov and continued by **[Yak]** and its script authors, helped document how DCT3 firmware varies across products and software releases.
+- **gnokii** and **Gammu** contributors documented MBUS and FBUS. **nokia-dct3-emu** provides the virtual handset used for regression tests.
+
+The flasher implements its own bootstrap, bus transactions and flash algorithms. The release contains no Nokia firmware or third-party loader code.
+
+## Licence
+
+The original source in this project is licensed under the [GNU General Public License, version 2 or any later version](LICENSE) (`GPL-2.0-or-later`). It comes without warranty. The licence does not cover handset firmware or other files you supply.
+
+Nokia and the handset names identify compatible equipment. This is an independent project.

@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nokia 8210 · Measured ROM handshake</title>
+<style>
+* {box-sizing:border-box}
+body{margin:24px auto;padding:0 24px;max-width:1230px;background:#f2f5f8;color:#132a43;font:16px/1.45 system-ui,sans-serif}
+h1{font-size:clamp(23px,3vw,33px);margin:0 0 4px;letter-spacing:-.6px}
+p{margin:5px 0 12px;color:#41536b}section{margin:12px 0;border:1px solid #d6dee8;background:white;border-radius:12px;padding:12px 18px}
+h2{margin:0;font-size:18px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px}
+h2 span{font-size:16px;color:#00674f;font-weight:600}svg{display:block;width:100%;cursor:crosshair}
+svg text{font:16px system-ui,sans-serif;fill:#39516c}output{font:14px ui-monospace,monospace;color:#733900}
+label{display:flex;gap:12px;align-items:center;font-weight:600}input{flex:1;accent-color:#ac4f00;min-width:70px}
+#time{min-width:80px;text-align:right}footer{font-size:14px;color:#4d617a}
+@media(max-width:750px){body{padding:0 10px}section{overflow:auto;padding:10px}svg{min-width:820px}output{font-size:12px}}
+@media print{body{background:white}label,.cursor,output{display:none}section{break-inside:avoid}}
+</style></head>
+<body><h1>Nokia 8210 · ROM handshake</h1>
+<p>Two charger starts aligned to the falling ACK on GPIO19. The dots show GPIO18 at the 16 falling clock edges.
+Read each byte least significant bit first. Only the 956-byte request made the phone raise TX.</p>
+<label>Time from ACK <input type="range" min="-40" max="620" step="1" value="590" aria-label="Microseconds from ACK"><output id="time"></output></label>
+<section><h2>0 bytes · 00 00<span>Phone TX stayed low</span></h2>
+<svg viewBox="0 0 1200 252" role="img" aria-label="Measured clock and data signals for 0 bytes · 00 00">
+<rect x="180" y="4" width="990" height="214" fill="#f7f9fc"/>
+<path d="M240.0 4V218" stroke="#d7dfeb"/>
+<text x="240.0" y="241" text-anchor="middle">0</text>
+<path d="M315.0 4V218" stroke="#d7dfeb"/>
+<path d="M390.0 4V218" stroke="#d7dfeb"/>
+<text x="390.0" y="241" text-anchor="middle">100</text>
+<path d="M465.0 4V218" stroke="#d7dfeb"/>
+<path d="M540.0 4V218" stroke="#d7dfeb"/>
+<text x="540.0" y="241" text-anchor="middle">200</text>
+<path d="M615.0 4V218" stroke="#d7dfeb"/>
+<path d="M690.0 4V218" stroke="#d7dfeb"/>
+<text x="690.0" y="241" text-anchor="middle">300</text>
+<path d="M765.0 4V218" stroke="#d7dfeb"/>
+<path d="M840.0 4V218" stroke="#d7dfeb"/>
+<text x="840.0" y="241" text-anchor="middle">400</text>
+<path d="M915.0 4V218" stroke="#d7dfeb"/>
+<path d="M990.0 4V218" stroke="#d7dfeb"/>
+<text x="990.0" y="241" text-anchor="middle">500</text>
+<path d="M1065.0 4V218" stroke="#d7dfeb"/>
+<path d="M1140.0 4V218" stroke="#d7dfeb"/>
+<text x="1140.0" y="241" text-anchor="middle">600</text>
+<text x="12" y="241">µs from ACK</text>
+<text x="12" y="62" style="fill:#244eb7;font-weight:650">MBUS clock · 27</text>
+<path d="M180 72 H313.5 V43 H361.5 V72 H411 V43 H535.5 V72 H544.5 V43 H570 V72 H580.5 V43 H603 V72 H613.5 V43 H637.5 V72 H646.5 V43 H670.5 V72 H681 V43 H703.5 V72 H714 V43 H738 V72 H747 V43 H771 V72 H781.5 V43 H805.5 V72 H814.5 V43 H838.5 V72 H849 V43 H873 V72 H882 V43 H906 V72 H916.5 V43 H940.5 V72 H949.5 V43 H973.5 V72 H984 V43 H1008 V72 H1017 V43 H1041 V72 H1051.5 V43 H1170.0" fill="none" stroke="#244eb7" stroke-width="2.6" stroke-linejoin="round"/>
+<text x="12" y="120" style="fill:#873ca1;font-weight:650">Phone RX · 18</text>
+<path d="M180 130 H1170.0" fill="none" stroke="#873ca1" stroke-width="2.6" stroke-linejoin="round"/>
+<text x="12" y="178" style="fill:#00775b;font-weight:650">Phone TX · 19</text>
+<path d="M180 159 H240 V188 H1170.0" fill="none" stroke="#00775b" stroke-width="2.6" stroke-linejoin="round"/>
+<circle cx="535.5" cy="130" r="4" fill="#873ca1" stroke="white"/>
+<text x="535.5" y="24" text-anchor="middle" style="font-weight:650">0</text>
+<circle cx="570.0" cy="130" r="4" fill="#873ca1" stroke="white"/>
+<text x="570.0" y="24" text-anchor="middle" style="font-weight:650">0</text>
+<circle cx="603.0" cy="130" r="4" fill="#873ca1" stroke="white"/>
+<text x="603.0" y="24" text-anchor="middle" style="font-weight:650">0</text>
+<circle cx="637.5" cy="130" r="4" fill="#873ca1" stroke="white"/>
+<text x="637.5" y="24" text-anchor="middle" style="font-weight:650">0</text>
+<circle cx="670.5" cy="130" r="4" fill="#873ca1" stroke="white"/>
+<text x="670.5" y="24" text-anchor="middle" style="font-weight:650">0</text>
+<circle cx="703.5" cy="130" r="4" fill="#873ca1" stroke="white"/>
+<text x="703.5" y="24" text-anchor="middle" style="font-weight:650">0</text>
+<circle cx="738.0" cy="130" r="4" fill="#873ca1" stroke="white"/>
+<text x="738.0" y="24" text-anchor="middle" style="font-weight:650">0</text>
+<circle cx="771.0" cy="130" r="4" fill="#873ca1" stroke="white"/>
+<text x="771.0" y="24" text-anchor="middle" style="font-weight:650">0</text>
+<path d="M788.25 6v20" stroke="#8090a7"/>
+<circle cx="805.5" cy="130" r="4" fill="#873ca1" stroke="white"/>
+<text x="805.5" y="24" text-anchor="middle" style="font-weight:650">0</text>
+<circle cx="838.5" cy="130" r="4" fill="#873ca1" stroke="white"/>
+<text x="838.5" y="24" text-anchor="middle" style="font-weight:650">0</text>
+<circle cx="873.0" cy="130" r="4" fill="#873ca1" stroke="white"/>
+<text x="873.0" y="24" text-anchor="middle" style="font-weight:650">0</text>
+<circle cx="906.0" cy="130" r="4" fill="#873ca1" stroke="white"/>
+<text x="906.0" y="24" text-anchor="middle" style="font-weight:650">0</text>
+<circle cx="940.5" cy="130" r="4" fill="#873ca1" stroke="white"/>
+<text x="940.5" y="24" text-anchor="middle" style="font-weight:650">0</text>
+<circle cx="973.5" cy="130" r="4" fill="#873ca1" stroke="white"/>
+<text x="973.5" y="24" text-anchor="middle" style="font-weight:650">0</text>
+<circle cx="1008.0" cy="130" r="4" fill="#873ca1" stroke="white"/>
+<text x="1008.0" y="24" text-anchor="middle" style="font-weight:650">0</text>
+<circle cx="1041.0" cy="130" r="4" fill="#873ca1" stroke="white"/>
+<text x="1041.0" y="24" text-anchor="middle" style="font-weight:650">0</text>
+<path d="M240.0 4V218" stroke="#49576b" stroke-dasharray="5 5"/>
+<text x="247.0" y="209">ACK</text>
+<path class="cursor" d="M0 4V218" stroke="#bf5900" stroke-width="2" pointer-events="none"/></svg>
+<output></output></section>
+<section><h2>956 bytes · 03 BC<span>Phone TX rose at +529 µs</span></h2>
+<svg viewBox="0 0 1200 252" role="img" aria-label="Measured clock and data signals for 956 bytes · 03 BC">
+<rect x="180" y="4" width="990" height="214" fill="#f7f9fc"/>
+<path d="M240.0 4V218" stroke="#d7dfeb"/>
+<text x="240.0" y="241" text-anchor="middle">0</text>
+<path d="M315.0 4V218" stroke="#d7dfeb"/>
+<path d="M390.0 4V218" stroke="#d7dfeb"/>
+<text x="390.0" y="241" text-anchor="middle">100</text>
+<path d="M465.0 4V218" stroke="#d7dfeb"/>
+<path d="M540.0 4V218" stroke="#d7dfeb"/>
+<text x="540.0" y="241" text-anchor="middle">200</text>
+<path d="M615.0 4V218" stroke="#d7dfeb"/>
+<path d="M690.0 4V218" stroke="#d7dfeb"/>
+<text x="690.0" y="241" text-anchor="middle">300</text>
+<path d="M765.0 4V218" stroke="#d7dfeb"/>
+<path d="M840.0 4V218" stroke="#d7dfeb"/>
+<text x="840.0" y="241" text-anchor="middle">400</text>
+<path d="M915.0 4V218" stroke="#d7dfeb"/>
+<path d="M990.0 4V218" stroke="#d7dfeb"/>
+<text x="990.0" y="241" text-anchor="middle">500</text>
+<path d="M1065.0 4V218" stroke="#d7dfeb"/>
+<path d="M1140.0 4V218" stroke="#d7dfeb"/>
+<text x="1140.0" y="241" text-anchor="middle">600</text>
+<text x="12" y="241">µs from ACK</text>
+<text x="12" y="62" style="fill:#244eb7;font-weight:650">MBUS clock · 27</text>
+<path d="M180 72 H288 V43 H336 V72 H385.5 V43 H502.5 V72 H511.5 V43 H534 V72 H544.5 V43 H570 V72 H580.5 V43 H604.5 V72 H613.5 V43 H637.5 V72 H648 V43 H672 V72 H681 V43 H705 V72 H721.5 V43 H747 V72 H756 V43 H780 V72 H790.5 V43 H814.5 V72 H823.5 V43 H847.5 V72 H858 V43 H880.5 V72 H889.5 V43 H915 V72 H924 V43 H949.5 V72 H958.5 V43 H982.5 V72 H993 V43 H1015.5 V72 H1026 V43 H1170.0" fill="none" stroke="#244eb7" stroke-width="2.6" stroke-linejoin="round"/>
+<text x="12" y="120" style="fill:#873ca1;font-weight:650">Phone RX · 18</text>
+<path d="M180 130 H492 V101 H550.5 V130 H835.5 V101 H963 V130 H1005 V101 H1030.5 V130 H1170.0" fill="none" stroke="#873ca1" stroke-width="2.6" stroke-linejoin="round"/>
+<text x="12" y="178" style="fill:#00775b;font-weight:650">Phone TX · 19</text>
+<path d="M180 159 H240 V188 H1033.5 V159 H1170.0" fill="none" stroke="#00775b" stroke-width="2.6" stroke-linejoin="round"/>
+<circle cx="502.5" cy="101" r="4" fill="#873ca1" stroke="white"/>
+<text x="502.5" y="24" text-anchor="middle" style="font-weight:650">1</text>
+<circle cx="534.0" cy="101" r="4" fill="#873ca1" stroke="white"/>
+<text x="534.0" y="24" text-anchor="middle" style="font-weight:650">1</text>
+<circle cx="570.0" cy="130" r="4" fill="#873ca1" stroke="white"/>
+<text x="570.0" y="24" text-anchor="middle" style="font-weight:650">0</text>
+<circle cx="604.5" cy="130" r="4" fill="#873ca1" stroke="white"/>
+<text x="604.5" y="24" text-anchor="middle" style="font-weight:650">0</text>
+<circle cx="637.5" cy="130" r="4" fill="#873ca1" stroke="white"/>
+<text x="637.5" y="24" text-anchor="middle" style="font-weight:650">0</text>
+<circle cx="672.0" cy="130" r="4" fill="#873ca1" stroke="white"/>
+<text x="672.0" y="24" text-anchor="middle" style="font-weight:650">0</text>
+<circle cx="705.0" cy="130" r="4" fill="#873ca1" stroke="white"/>
+<text x="705.0" y="24" text-anchor="middle" style="font-weight:650">0</text>
+<circle cx="747.0" cy="130" r="4" fill="#873ca1" stroke="white"/>
+<text x="747.0" y="24" text-anchor="middle" style="font-weight:650">0</text>
+<path d="M763.5 6v20" stroke="#8090a7"/>
+<circle cx="780.0" cy="130" r="4" fill="#873ca1" stroke="white"/>
+<text x="780.0" y="24" text-anchor="middle" style="font-weight:650">0</text>
+<circle cx="814.5" cy="130" r="4" fill="#873ca1" stroke="white"/>
+<text x="814.5" y="24" text-anchor="middle" style="font-weight:650">0</text>
+<circle cx="847.5" cy="101" r="4" fill="#873ca1" stroke="white"/>
+<text x="847.5" y="24" text-anchor="middle" style="font-weight:650">1</text>
+<circle cx="880.5" cy="101" r="4" fill="#873ca1" stroke="white"/>
+<text x="880.5" y="24" text-anchor="middle" style="font-weight:650">1</text>
+<circle cx="915.0" cy="101" r="4" fill="#873ca1" stroke="white"/>
+<text x="915.0" y="24" text-anchor="middle" style="font-weight:650">1</text>
+<circle cx="949.5" cy="101" r="4" fill="#873ca1" stroke="white"/>
+<text x="949.5" y="24" text-anchor="middle" style="font-weight:650">1</text>
+<circle cx="982.5" cy="130" r="4" fill="#873ca1" stroke="white"/>
+<text x="982.5" y="24" text-anchor="middle" style="font-weight:650">0</text>
+<circle cx="1015.5" cy="101" r="4" fill="#873ca1" stroke="white"/>
+<text x="1015.5" y="24" text-anchor="middle" style="font-weight:650">1</text>
+<path d="M240.0 4V218" stroke="#49576b" stroke-dasharray="5 5"/>
+<text x="247.0" y="209">ACK</text>
+<path d="M1033.5 157V214" stroke="#00775b" stroke-dasharray="4 4"/>
+<text x="1039.5" y="209" style="fill:#00775b">+529 µs</text>
+<path class="cursor" d="M0 4V218" stroke="#bf5900" stroke-width="2" pointer-events="none"/></svg>
+<output></output></section>
+<footer>Measured on 17 December 2026. Move over either capture or use the slider and arrow keys to inspect both.
+The vertical scale shows logic states. The zero-length control starts its clock sequence slightly later.
+The ESP32 recorded the TX edge at +529 µs and marked acceptance at +530 µs.</footer>
+<script>
+const captures=[[[-100019, 0], [-91882, 2], [0, 0], [49, 4], [81, 0], [114, 4], [197, 0], [203, 4], [220, 0], [227, 4], [242, 0], [249, 4], [265, 0], [271, 4], [287, 0], [294, 4], [309, 0], [316, 4], [332, 0], [338, 4], [354, 0], [361, 4], [377, 0], [383, 4], [399, 0], [406, 4], [422, 0], [428, 4], [444, 0], [451, 4], [467, 0], [473, 4], [489, 0], [496, 4], [512, 0], [518, 4], [534, 0], [541, 4]], [[-99670, 0], [-92039, 2], [0, 0], [32, 4], [64, 0], [97, 4], [168, 5], [175, 1], [181, 5], [196, 1], [203, 5], [207, 4], [220, 0], [227, 4], [243, 0], [249, 4], [265, 0], [272, 4], [288, 0], [294, 4], [310, 0], [321, 4], [338, 0], [344, 4], [360, 0], [367, 4], [383, 0], [389, 4], [397, 5], [405, 1], [412, 5], [427, 1], [433, 5], [450, 1], [456, 5], [473, 1], [479, 5], [482, 4], [495, 0], [502, 4], [510, 5], [517, 1], [524, 5], [527, 4], [529, 6]]];
+const slider=document.querySelector("input");
+function setCursor(t){
+  slider.value=Math.round(t);
+  const us=Number(slider.value);
+  document.querySelector("#time").textContent=(us>0?"+":"")+us+" µs";
+  document.querySelectorAll("section").forEach((s,i)=>{
+    s.querySelector(".cursor").setAttribute("transform","translate("+(180+1.5*(us+40))+" 0)");
+    const level=captures[i].filter(([a])=>a<=us).at(-1)[1];
+    s.querySelector("output").textContent=["Clock","Phone RX","Phone TX"].map((name,j)=>name+" "+(level&[4,1,2][j]?"HIGH":"LOW")).join("  ·  ");
+  });
+}
+for(const svg of document.querySelectorAll("svg")){
+  svg.addEventListener("pointermove",e=>{
+    const p=new DOMPoint(e.clientX,e.clientY).matrixTransform(svg.getScreenCTM().inverse());
+    if(p.x>=180 && p.x<=1170)setCursor((p.x-180)/1.5-40);
+  });
+}
+slider.addEventListener("input",()=>setCursor(slider.value));
+setCursor(slider.value);
+</script></body></html>

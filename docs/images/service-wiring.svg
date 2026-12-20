@@ -1,0 +1,129 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1400 930" role="img" aria-labelledby="title desc">
+  <title id="title">DCT3 service cable: demonstrated direct wiring and proposed level translation</title>
+  <desc id="desc">The left panel shows direct ESP32 wiring that works on the tested bench but can put 3.3 volts on a Nokia input rated to 2.85 volts. The right panel shows a proposed power-off-isolated translator and a resistor divider prototype for GPIO18 only.</desc>
+  <defs>
+    <style>
+      text { font-family: sans-serif; fill: #17212b; }
+      .title { font-size: 25px; font-weight: 700; }
+      .head { font-size: 19px; font-weight: 700; }
+      .label { font-size: 16px; }
+      .small { font-size: 14px; }
+      .tiny { font-size: 12px; }
+      .box { fill: #f7f9fb; stroke: #506273; stroke-width: 2; rx: 10; }
+      .chip { fill: #e8eef4; stroke: #405466; stroke-width: 2; rx: 8; }
+      .warn { fill: #fff1d8; stroke: #a56b00; stroke-width: 2; rx: 8; }
+      .good { fill: #e5f4ea; stroke: #267343; stroke-width: 2; rx: 8; }
+      .wire { fill: none; stroke-width: 4; stroke-linecap: round; }
+      .black { stroke: #222; }
+      .red { stroke: #c23737; }
+      .blue { stroke: #2773bd; }
+      .white { stroke: #737b82; }
+      .green { stroke: #31845a; }
+      .dot { fill: #222; }
+    </style>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto" markerUnits="strokeWidth">
+      <path d="M0,0 L0,6 L9,3 z" fill="#33495c" />
+    </marker>
+  </defs>
+  <rect width="1400" height="930" fill="#fff" />
+  <text x="32" y="42" class="title">ESP32 ↔ Nokia DCT3 service wiring</text>
+
+  <!-- Demonstrated direct harness -->
+  <rect x="25" y="65" width="650" height="835" class="box" />
+  <text x="48" y="103" class="head">1. Direct harness — works on the tested bench</text>
+  <text x="48" y="128" class="small">Measured on specific phones and cable. The voltage limits are still exceeded.</text>
+
+  <rect x="55" y="160" width="225" height="330" class="chip" />
+  <text x="78" y="193" class="head">Classic ESP32</text>
+  <text x="78" y="238" class="label">GPIO25 · open-drain</text>
+  <text x="78" y="278" class="label">GPIO27 · input</text>
+  <text x="78" y="338" class="label">GPIO18 · flash OD</text>
+  <text x="78" y="398" class="label">GPIO19 · input</text>
+  <text x="78" y="458" class="label">GND</text>
+
+  <rect x="410" y="160" width="225" height="330" class="chip" />
+  <text x="433" y="193" class="head">Nokia service pins</text>
+  <text x="433" y="248" class="label">MBUS / FCLK</text>
+  <text x="433" y="338" class="label">FBUS_RX</text>
+  <text x="433" y="398" class="label">FBUS_TX</text>
+  <text x="433" y="458" class="label">GND</text>
+
+  <path d="M280 234 H343 V248 H410" class="wire red" />
+  <path d="M280 274 H343 V248" class="wire red" />
+  <circle cx="343" cy="248" r="6" class="dot" />
+  <path d="M280 334 H410" class="wire white" marker-end="url(#arrow)" />
+  <path d="M410 394 H280" class="wire blue" marker-end="url(#arrow)" />
+  <path d="M280 454 H410" class="wire black" />
+  <text x="293" y="222" class="tiny">red</text>
+  <text x="308" y="322" class="tiny">white</text>
+  <text x="324" y="382" class="tiny">blue</text>
+
+  <rect x="55" y="515" width="580" height="160" class="warn" />
+  <text x="78" y="548" class="head">What the bench showed</text>
+  <text x="78" y="578" class="label">GPIO18 uses a 3.3 V pull-up for flash and push-pull output for FBUS.</text>
+  <text x="78" y="606" class="label">Nokia 8210 FBUS_RX/MBUS maximum: 2.85 V. The direct setup works,</text>
+  <text x="78" y="634" class="label">but it is outside that published limit. FBUS_TX high may be only 2.0 V.</text>
+
+  <rect x="55" y="700" width="580" height="160" class="box" />
+  <text x="78" y="733" class="head">Power and relay</text>
+  <text x="78" y="763" class="label">GPIO21 → relay driver / IN2. Relay COM/NO switches charger positive only.</text>
+  <text x="78" y="791" class="label">Keep phone GND and ESP32 GND common. GPIO22 is unused.</text>
+  <text x="78" y="819" class="label">Do not connect charger voltage to a service pin.</text>
+
+  <!-- Safer proposal -->
+  <rect x="700" y="65" width="675" height="835" class="box" />
+  <text x="723" y="103" class="head">2. Proposed interface — not yet built or validated</text>
+  <text x="723" y="128" class="small">Use separate logic domains and isolate signals when either side is unpowered.</text>
+
+  <rect x="730" y="160" width="175" height="255" class="chip" />
+  <text x="752" y="193" class="head">ESP32 side</text>
+  <text x="752" y="245" class="label">3.3 V GPIO</text>
+  <text x="752" y="290" class="small">GPIO18 · data out</text>
+  <text x="752" y="325" class="small">GPIO19: receive</text>
+  <text x="752" y="360" class="small">GPIO25/27: MBUS</text>
+  <text x="752" y="395" class="small">3.3 V domain</text>
+
+  <rect x="970" y="160" width="180" height="255" class="good" />
+  <text x="992" y="193" class="head">U1 · translate</text>
+  <text x="992" y="238" class="small">Open-drain path</text>
+  <text x="992" y="263" class="small">for MBUS and</text>
+  <text x="992" y="288" class="small">ESP → FBUS_RX</text>
+  <text x="992" y="323" class="small">FBUS_TX buffer</text>
+  <text x="992" y="348" class="small">VIH ≤ 2.0 V</text>
+  <text x="992" y="383" class="small">Ioff / power-off safe</text>
+
+  <rect x="1215" y="160" width="135" height="255" class="chip" />
+  <text x="1231" y="193" class="head">Phone</text>
+  <text x="1231" y="245" class="small">2.0–2.85 V</text>
+  <text x="1231" y="290" class="small">FBUS_RX</text>
+  <text x="1231" y="325" class="small">FBUS_TX</text>
+  <text x="1231" y="360" class="small">MBUS</text>
+  <text x="1231" y="395" class="small">GND</text>
+
+  <path d="M905 270 H970" class="wire white" marker-end="url(#arrow)" />
+  <path d="M1150 270 H1215" class="wire white" marker-end="url(#arrow)" />
+  <path d="M1215 325 H1150" class="wire blue" />
+  <path d="M970 325 H905" class="wire blue" marker-end="url(#arrow)" />
+  <path d="M905 360 H970" class="wire red" />
+  <path d="M970 360 H1150" class="wire red" />
+  <path d="M1150 360 H1215" class="wire red" marker-end="url(#arrow)" />
+  <path d="M905 395 H970 V430 H1150 V395" class="wire black" />
+  <text x="918" y="254" class="tiny">ESP → phone</text>
+  <text x="1154" y="309" class="tiny">phone → ESP</text>
+  <text x="1017" y="435" class="tiny">shared GND</text>
+  <text x="983" y="462" class="tiny">Switched 2.5 V phone-side rail; 3.3 V ESP-side rail.</text>
+
+  <rect x="730" y="485" width="620" height="210" class="box" />
+  <text x="753" y="518" class="head">GPIO18 divider test · open-drain flash mode only</text>
+  <text x="770" y="558" class="label">3.3 V ── R1 2.7 kΩ ──┬── GPIO18 / WHITE / FBUS_RX</text>
+  <text x="1006" y="593" class="label">│</text>
+  <text x="1006" y="620" class="label">R2 10 kΩ</text>
+  <text x="1006" y="652" class="label">│</text>
+  <text x="770" y="674" class="label">GND ──────────────────┴</text>
+  <text x="753" y="716" class="small">About 2.60 V nominal; about 2.63 V with the ESP32's typical 45 kΩ pull-up.</text>
+  <text x="753" y="741" class="small">No FBUS clamp. Isolate when off to avoid back-feeding the phone.</text>
+  <text x="753" y="766" class="small">Unvalidated. Use a powered, power-off-safe translator for a permanent cable.</text>
+
+  <rect x="730" y="800" width="620" height="60" class="warn" />
+  <text x="753" y="837" class="label">Measure connector voltage and rise time before using the proposed circuit.</text>
+</svg>

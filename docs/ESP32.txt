@@ -1,0 +1,59 @@
+DCT3 service bridge for the classic 4 MiB ESP32
+===============================================
+
+Choose ONE image for a dedicated ESP32 Dev Module. These images target
+the original ESP32 with a 4 MiB flash, DIO mode and an 80 MHz flash clock.
+Other ESP32 variants, including C3, S2 and S3, need their own builds and
+wiring checks.
+
+  family.bin    Read flash and external EEPROM. No erase or program
+                services are linked into this build.
+  station.bin   Read and write flash and external EEPROM. Includes
+                the matching-page EEPROM refresh service.
+
+Both images cover the ESP32's full 4 MiB address range. Installing one
+overwrites the ESP32's previous application, partitions and saved data.
+Disconnect the phone and charger first. These are ESP32 bridge images.
+Do not open them as handset images in the flasher.
+
+1. Verify the extracted images against SHA256SUMS. On Linux use
+   sha256sum -c SHA256SUMS
+   In PowerShell use Get-FileHash .\family.bin, .\station.bin
+
+2. Connect the ESP32 over USB. Use Espressif esptool 5 and substitute
+   your port. The merged image starts at address zero. For example,
+
+   esptool --chip esp32 --port /dev/ttyUSB0 write-flash 0x0 family.bin
+
+   To install the station on a Windows PC, for example,
+
+   esptool --chip esp32 --port COM3 write-flash 0x0 station.bin
+
+3. Wait for verification and reset. Use the host program from the same
+   release and check the role and RS01 support with the phone disconnected.
+   The host displays DCT3 reader (read only) or DCT3 station.
+
+   dct3 status --port /dev/ttyUSB0
+
+   On Windows use dct3.exe status --port COM3. Close other programs
+   that have the port open. A status check does not pulse the relay.
+
+4. See PINS.md and service-wiring.svg before connecting a phone. Direct
+   3.3 V wiring exceeds the published limits of the 8210 service port.
+   Use level translation. A charger relay is required for automatic
+   power cycling. A charged battery and the power button also work with
+   the manual start procedure in START-HERE.txt in the host archive.
+
+The station and reader build from the same source. Use make station
+or make family and the Arduino CLI instructions in the source README
+to build from source or upload the separate components.
+
+Espressif esptool
+https://docs.espressif.com/projects/esptool/en/latest/esp32/esptool/basic-commands.html
+
+The DCT3 project code is GPL-2.0-or-later. See LICENSE. The ESP32 build
+uses Arduino-ESP32 3.3.8 (LGPL-2.1-or-later) and ESP-IDF 5.5.4
+(Apache-2.0). See THIRD-PARTY.txt for licence texts and the following
+source trees for component notices.
+https://github.com/espressif/arduino-esp32/tree/3.3.8
+https://github.com/espressif/esp-idf/tree/v5.5.4

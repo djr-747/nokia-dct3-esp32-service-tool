@@ -1,0 +1,1083 @@
+// Linux developer check. Talks to the compiled CLI through a fresh PTY.
+// Compile the actual DCT3/2 command parser with simulated pins and an in-memory
+// NOR. The test never takes a device path or enumerates the USB bus.
+#include "core.hpp"
+#include <family_images.h>
+#include <station_images.h>
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <cstring>
+#include <fcntl.h>
+#include <iostream>
+#include <fstream>
+#include <cstdio>
+#include <poll.h>
+#include <pty.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+namespace {
+using namespace dct3;
+using std::string;
+using std::to_string;
+using esp_timer_handle_t = int;
+constexpr unsigned ESP_OK = 0, CHARGER = 21, WHITE = 18;
+constexpr size_t PAGE = Page, JOB_BYTES = 4128;
+uint8_t request[16 + 6 * JOB_BYTES + 32], bootConfig = 0x65;
+uint32_t t0 = 0;
+bool manualStart = false, batchSucceeded = false, powered = false, timer = false, locked = false;
+int master = -1;
+Bytes image(2 * MiB);
+const Model* eeBoard = nullptr;
+const Model* norBoard = &modelOf("8210");
+const Chip* norChip = &chipOf("008988c2");
+bool omitWiring = false;
+uint32_t injectedStatus = 0;
+Bytes serialImage;
+unsigned eeWrites = 0;
+bool badEeHash = false, badEeRead = false;
+unsigned transientEeErrors = 0, failedEeReads = 0;
+std::vector<Batch> expected;
+unsigned sent = 0, reads = 0, starts = 0, keys = 0;
+bool corrupt = false, legacy = false;
+bool loseReply = false;
+unsigned offsToContinue = 0, missedStarts = 0, busyPins = 0, suppliedStarts = 0;
+bool rejectedStart = false, expectDark = false, staleCobba = false;
+bool busyAfterOff = false;
+pid_t cancelAtArm = -1;
+bool holdKey = false;
+Bytes suppliedBt2;
+void ready(short events) {
+  pollfd target{master, events, 0};
+  require(poll(&target, 1, 12000) > 0 && (target.revents & events),
+          "Virtual UART disconnected or timed out");
+}
+struct {
+  void send(View data) {
+    while (!data.empty()) {
+      ready(POLLOUT);
+      auto n = ::write(master, data.data(), std::min<size_t>(data.size(), 307));
+      require(n > 0, "PTY write failed");
+      data = data.subspan(size_t(n));
+    }
+  }
+  void write(const uint8_t* data, size_t size) { send(View(data, size)); }
+  void println(const string& text = {}) {
+    string line = text + "\r\n";
+    send(View(reinterpret_cast<const uint8_t*>(line.data()), line.size()));
+    if (text == "ARMED button" && cancelAtArm > 0) {
+      usleep(80000);
+      require(kill(cancelAtArm, SIGINT) == 0, "Cannot cancel manual prompt");
+      cancelAtArm = -1;
+    }
+  }
+  template <typename... Args>
+  void printf(string fmt, Args... args) {
+    // Arduino's unsigned long is the same width as its uint32_t.
+    for (auto s : {"lu", "lx"}) {
+      size_t at = 0;
+      while ((at = fmt.find(s, at)) != string::npos) fmt.erase(at, 1);
+    }
+    if (omitWiring && fmt.starts_with("RESIDENT ")) {
+      const auto pos = fmt.find(" a21inv=");
+      if (pos != string::npos) fmt.replace(pos, string::npos, "\n");
+    }
+    char line[512];
+    int n = std::snprintf(line, sizeof line, fmt.c_str(), args...);
+    require(n >= 0 && size_t(n) < sizeof line, "PTY output overflow");
+    write(reinterpret_cast<const uint8_t*>(line), size_t(n));
+  }
+  int available() {
+    int n = 0;
+    require(ioctl(master, FIONREAD, &n) == 0, "PTY status failed");
+    return n;
+  }
+  size_t read(uint8_t* dest, size_t count) {
+    ready(POLLIN);
+    auto n = ::read(master, dest, std::min<size_t>(count, 113));
+    require(n > 0, "PTY read failed");
+    return size_t(n);
+  }
+  string command() {
+    string text;
+    while (text.size() < 144) {
+      uint8_t c;
+      read(&c, 1);
+      if (c == '\n') return text;
+      text += char(c);
+    }
+    throw Error("Overlong serial command");
+  }
+} Serial;
+
+uint32_t millis() {
+  using namespace std::chrono;
+  return uint32_t(duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
+}
+uint32_t micros() {
+  static uint32_t t;
+  return t += 1000;
+}
+void delay(unsigned n) {
+  if (n == 1 && !timer) usleep(1000);
+}
+uint32_t pins() {
+  if (!busyPins) return 0;
+  --busyPins;
+  return 6;
+}
+void clearTrace() {}
+void clk(bool high) { locked = !high; }
+void releaseBus() { locked = false; }
+bool tx() {
+  if (timer || holdKey) return false;
+  ++keys;
+  return true;
+}
+bool gpio_get_level(int pin) {
+  require(pin == CHARGER, "Relay pin");
+  return powered;
+}
+void gpio_set_level(int pin, int value) {
+  require(pin == CHARGER, "Relay pin");
+  if (value) {
+    require(!manualStart && timer && locked, "Unsafe automatic start");
+    ++starts;
+  }
+  powered = value;
+}
+void gpio_pullup_dis(int pin) { require(pin == WHITE, "Unexpected pin"); }
+int esp_timer_start_once(int, uint32_t limit) {
+  require(!timer && limit == 26000000, "Invalid timer");
+  timer = true;
+  return ESP_OK;
+}
+void esp_timer_stop(int) { timer = false; }
+uint32_t bigEndian(const uint8_t* p) { return be(View(p, 4)); }
+int mbedtls_sha256(const uint8_t* p, size_t n, uint8_t* out, int mode) {
+  auto digest = sha(View(p, n));
+  if (eeBoard && badEeHash) digest[0] ^= 1;
+  std::copy(digest.begin(), digest.end(), out);
+  return mode;
+}
+
+void readPages(uint32_t start, unsigned pages, unsigned half, unsigned gap, uint32_t id,
+               const uint8_t* code, size_t size, uint32_t lcd) {
+  require(locked && timer && powered != manualStart && bootConfig == (eeBoard ? eeBoard->config : norBoard->config), "Boot sequencing");
+  rejectedStart = missedStarts != 0;
+  if (rejectedStart) {
+    --missedStarts;
+    Serial.println("BOOT ack=0 length=0 received=0 ready=0 errors=0 id=");
+    return;
+  }
+  Bytes bt(46);
+  bt[0] = 0x90;
+  bt[1] = (eeBoard ? eeBoard : norBoard)->board.earlyHpi ? 0x23 : 0xa1;
+  bt[2] = image[0];
+  bt[3] = eeBoard ? eeBoard->config : image[1];
+  for (unsigned i = 0; i < 4; ++i) bt[37 + i] = uint8_t(norChip->id >> (24 - 8 * i));
+  if (eeBoard) {
+    // A NOR without any writer mapping must not prevent serial access.
+    bt[38] = 0x1f;
+    bt[39] = 0x00;
+    bt[40] = 0xa0;
+  }
+  bt.back() = 255;
+  if (eeBoard) {
+    auto tag = string("V P5.23\n12-12-00\n") + eeBoard->product + "\n(c) NMP.";
+    bt.insert(bt.begin() + 36, tag.begin(), tag.end());
+  }
+  for (size_t i = 1; i + 1 < bt.size(); ++i) bt.back() -= bt[i];
+  Serial.println("BOOT ack=46001 length=46900 received=210000 ready=213000 errors=0 id=" +
+                 encode(bt));
+  if (!id) return;
+  require(id == 0x008988c2 && lcd && code == lcdClassic2 && size == sizeof lcdClassic2,
+          "Expected 8210 LCD loader");
+  require((half == 10 && gap == 20) || (half == 9 && gap == 18), "Unexpected timing");
+  ++reads;
+  Serial.println("ALGO magic=44523334 errors=0 time=600000");
+  for (unsigned i = 0; i < pages; ++i) {
+    const uint32_t a = start + i * Page;
+    auto part = View(image).subspan(a - Base, Page);
+    Serial.println("PAGE " + hex(a) + " " + hex(crc(part) ^ unsigned(corrupt), 8) + " " +
+                   to_string(1200000 + i * 800000));
+    Serial.send(part);
+  }
+}
+void handleBatch(size_t count, const uint8_t* code, uint32_t id, uint32_t lcd) {
+  require(id == 0x008988c2 && lcd && code == lcdClassic008988C2 && sent < expected.size(),
+          "Unexpected writer upload");
+  const auto& batch = expected.at(sent++);
+  identical(batch.encode(), View(request, count));
+  Serial.println("ACCEPTED ack=46001 ready=213000");
+  executeOffline(image, chipOf("008988C2"), batch);
+  // The RAM loader finished its first erase and page rebuild, but the
+  // bridge did not receive the reply. The host must not assume success.
+  if (loseReply && sent == 3) {
+    require(batch.jobs.front().op == Op::Erase || batch.jobs.front().op == Op::EraseBlind,
+            "Expected erase before lost reply");
+    batchSucceeded = false;
+    Serial.println("FAIL reply sent=700000 finished=1200000");
+    return;
+  }
+  Bytes reply;
+  for (auto n : {0x43335231u, bigEndian(request + 12), batch.jobs.back().address, 0u,
+                 batch.jobs.back().after})
+    add32(reply, n);
+  add32(reply, crc(reply));
+  Serial.println("C3 sent=700000 finished=1200000 result=" + encode(reply));
+  batchSucceeded = true;
+}
+#define DCT3_STATION 1
+#include "family_protocol.h"
+#include "resident_stub.hpp"
+#include "resident_protocol.h"
+#undef DCT3_STATION
+
+void serve(pid_t child, int stopAtBatch) {
+  for (;;) {
+    auto line = Serial.command();
+    if (stopAtBatch >= 0 && sent == unsigned(stopAtBatch) &&
+        (line.starts_with("v3 job ") || line.starts_with("v3 jobz "))) {
+      require(kill(child, SIGINT) == 0, "Cannot signal the private test process");
+      stopAtBatch = -1;
+    }
+    if (line == "status")
+      Serial.println("STATE status ms=116 gpio21=0 mbus=0 white=0 blue=0");
+    else if (line == "caps")
+      Serial.println(string("CAPS DCT3/2 DR33 charger button chain DR34F") +
+                     (legacy ? "" : " RS01"));
+    else if (!legacy && line == "bt2 default")
+      Serial.println("BT2 DEFAULT 956");
+    else if (line.starts_with("bt2 load ")) {
+      require(line.substr(9) == hex(crc(suppliedBt2), 8) && suppliedBt2.size() == 956 &&
+                  !timer && !locked && !powered, "Invalid supplied loader request");
+      Serial.println("BT2 READY 956");
+      Bytes bytes(suppliedBt2.size());
+      for (size_t at = 0; at < bytes.size();)
+        at += Serial.read(bytes.data() + at, bytes.size() - at);
+      identical(suppliedBt2, bytes);
+      ++suppliedStarts;
+      Serial.println("BT2 LOADED 956");
+    } else if (line.starts_with("pup timing ")) {
+      unsigned setup = 0, low = 0, high = 0;
+      char extra = 0;
+      require(sscanf(line.c_str() + 11, "%u %u %u %c", &setup, &low, &high, &extra) == 3 &&
+                  setup >= 1 && setup <= 40 && low >= 1 && low <= 40 && high >= 1 && high <= 40,
+              "Bad resident payload timing");
+      pupPaySetup = uint8_t(setup);
+      pupPayLow = uint8_t(low);
+      pupPayHigh = uint8_t(high);
+      Serial.println("PUP timing " + std::to_string(setup) + " " + std::to_string(low) + " " +
+                     std::to_string(high));
+      require(timer && locked && powered != manualStart, "Timing changed outside resident");
+      continue;
+    }
+    else if (line.starts_with("pup read ")) {
+      unsigned low = 0, high = 0, gap = 0;
+      char extra = 0;
+      require(sscanf(line.c_str() + 9, "%u %u %u %c", &low, &high, &gap, &extra) == 3 &&
+                  low >= 1 && low <= 24 && high >= 1 && high <= 24 && gap <= 40,
+              "Bad resident read timing");
+      pupReadLow = uint8_t(low);
+      pupReadHigh = uint8_t(high);
+      pupReadGap = uint8_t(gap);
+      Serial.println("PUP read " + std::to_string(low) + " " + std::to_string(high) + " " +
+                     std::to_string(gap));
+      require(timer && locked && powered != manualStart, "Read timing changed outside resident");
+      continue;
+    }
+    else if (line == "off") {
+      abortResident(0);
+      clearPlan();
+      require(!powered && !timer && !manualStart && !locked, "Pins active after OFF");
+      Serial.println("STATE off ms=0 gpio21=0 mbus=0 white=0 blue=0");
+      if (offsToContinue) {
+        --offsToContinue;
+        if (busyAfterOff) busyPins = 3;
+        continue;
+      }
+      return;
+    } else if (!legacy && line.starts_with("v3 ")) {
+      runResident(line.c_str() + 3, 0);
+      if (residentActive()) {
+        require(timer && locked && powered != manualStart, "Lost power during operation");
+        continue;
+      }
+    } else if (line.starts_with("v2 "))
+      runFamily(line.c_str() + 3, 0);
+    else
+      throw Error("Unexpected PTY request " + line);
+    require(!powered && !timer && !manualStart && !locked,
+            "Pins still active at a command boundary");
+  }
+}
+// Optional Win64 check. Use an explicitly selected, disposable test
+// prefix. Refuse an existing port mapping and clean up only our symlink.
+fs::path winePrefix;
+bool usbOnly = false;
+struct GuestPort {
+  fs::path mapping;
+  string tty;
+  explicit GuestPort(const char* path) : tty(path) {
+    if (winePrefix.empty()) return;
+    mapping = winePrefix / "dosdevices/com247";
+    fs::create_symlink(tty, mapping);
+  }
+  ~GuestPort() {
+    std::error_code ec;
+    if (!mapping.empty() && fs::read_symlink(mapping, ec) == tty && !ec) fs::remove(mapping, ec);
+  }
+};
+void invoke(const fs::path& dir, const string& name, std::vector<string> args, bool success,
+            int stopAtBatch = -1) {
+  int slave = -1;
+  char tty[128] = {};
+  require(
+      openpty(&master, &slave, tty, nullptr, nullptr) == 0 && string(tty).starts_with("/dev/pts/"),
+      "Cannot allocate private PTY");
+  GuestPort port(tty);
+  if (winePrefix.empty())
+    args.insert(args.begin(), usbOnly ? "dist/cli/dct3" : "dist/linux/dct3");
+  else
+    args.insert(args.begin(), {"wine64", usbOnly ? "dist/cli/dct3.exe" : "dist/windows/dct3.exe"});
+  args.insert(args.end(), {"--model", eeBoard ? eeBoard->name : norBoard->name, "--port",
+                           winePrefix.empty() ? tty : "COM247"});
+  std::vector<char*> argv;
+  for (auto& a : args) argv.push_back(a.data());
+  argv.push_back(nullptr);
+  const auto child = fork();
+  require(child >= 0, "Cannot create test process");
+  if (!child) {
+    close(master);
+    close(slave);
+    const int fd = open((dir / (name + ".log")).c_str(), O_CREAT | O_EXCL | O_WRONLY, 0600);
+    if (fd < 0 || dup2(fd, STDOUT_FILENO) < 0 || dup2(fd, STDERR_FILENO) < 0) _exit(126);
+    close(fd);
+    alarm(180);
+    execvp(argv[0], argv.data());
+    _exit(127);
+  }
+  try {
+    if (holdKey) cancelAtArm = child;
+    serve(child, stopAtBatch);
+  } catch (...) {
+    kill(child, SIGKILL);
+    waitpid(child, nullptr, 0);
+    close(slave);
+    close(master);
+    throw;
+  }
+  close(slave);
+  close(master);
+  int status = 0;
+  require(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+              WEXITSTATUS(status) == (stopAtBatch >= 0 || holdKey ? 130 : success ? 0 : 1),
+          "Unexpected CLI result. See " + pathText(dir / (name + ".log")));
+  std::cout << "PASS " << name << " on a private PTY" << std::endl;
+}
+// Wine helpers can inherit the console and append diagnostics after waitpid.
+// Read the bytes present when the CLI exited. Images and write journals still
+// go through readFile, which rejects any change during a read.
+string consoleOutput(const fs::path& path) {
+  const auto size = fs::file_size(path);
+  require(size && size <= 32 * MiB, "Invalid test log size");
+  string text(size, '\0');
+  std::ifstream in(path, std::ios::binary);
+  require(bool(in.read(text.data(), std::streamsize(size))), "Short test log " + pathText(path));
+  return text;
+}
+void runEepromTests(const fs::path& dir) {
+  image[0] = 0x20;
+  for (const auto& name : {"5110", "6110", "6150", "8810"}) {
+    eeBoard = &modelOf(name);
+    serialImage.resize(eeBoard->board.i2c.bytes());
+    for (unsigned i = 0; i < serialImage.size(); ++i) serialImage[i] = uint8_t(i * 17 + (i >> 7));
+    const auto original = serialImage;
+    const auto before = eeWrites;
+    const string prefix = string(name) + "-";
+    auto file = [&](const string& s) { return pathText(dir / (prefix + s)); };
+    if (eeBoard->board.earlyHpi) {
+      invoke(dir, prefix + "api-backup",
+             {"eeprom", "backup", "--internal-ram", "-o", file("api")}, true);
+      require(readFile(dir / (prefix + "api") / "A.bin") == original &&
+                  readFile(dir / (prefix + "api") / "B.bin") == original && eeWrites == before,
+              "Internal EEPROM reads changed the chip");
+      invoke(dir, prefix + "api-verify",
+             {"eeprom", "verify", "--internal-ram", file("api")}, true);
+    }
+    invoke(dir, prefix + "backup", {"eeprom", "backup", "-o", file("pair")}, true);
+    require(readFile(dir / (prefix + "pair") / "A.bin") == original &&
+                readFile(dir / (prefix + "pair") / "B.bin") == original, "Bad EEPROM pair");
+    if (name == std::string_view("6110")) {
+      transientEeErrors = 2;
+      const auto failures = failedEeReads;
+      invoke(dir, prefix + "retry-read", {"eeprom", "verify", file("pair")}, true);
+      require(!transientEeErrors && failedEeReads == failures + 2 && eeWrites == before &&
+                  serialImage == original, "Did not recover an EEPROM read in place");
+    }
+    invoke(dir, prefix + "verify", {"eeprom", "verify", file("pair")}, true);
+    serialImage.back() ^= 0x25;
+    const auto old = serialImage;
+    auto restore = [&](const string& s, bool success) {
+      invoke(dir, prefix + s, {"eeprom", "restore", file("pair"), "--confirm", hash(original),
+                              "--overwrite-eeprom", "-o", file(s)}, success);
+    };
+    auto refresh = [&](const string& s, bool success) {
+      invoke(dir, prefix + s, {"eeprom", "refresh", file("pair"), "--confirm", hash(original),
+                              "--overwrite-eeprom", "-o", file(s)}, success);
+    };
+    refresh("different", false);
+    auto apiRefreshPair = [&](const string& s, bool success) {
+      invoke(dir, prefix + s, {"eeprom", "refresh", "--internal-ram", file("api"),
+                               "--confirm", hash(original), "--overwrite-eeprom", "-o", file(s)}, success);
+    };
+    if (eeBoard->apiRecovery()) apiRefreshPair("api-different", false);
+    require(eeWrites == before && serialImage == old, "Refresh accepted different data");
+    if (name == std::string_view("5110")) {
+      badEeHash = true;
+      restore("bad-hash", false);
+      badEeHash = false;
+      badEeRead = true;
+      const auto failures = failedEeReads;
+      invoke(dir, prefix + "corrupt", {"eeprom", "read", "-o", file("bad.bin")}, false);
+      badEeRead = false;
+      require(failedEeReads == failures + 3, "Persistent read corruption exceeded the retry limit");
+      require(!fs::exists(file("bad.bin")) && eeWrites == before && serialImage == old,
+              "Failed EEPROM transfer wrote data");
+    }
+    restore("restore", true);
+    const auto saved = dir / (prefix + "restore");
+    require(serialImage == original && readFile(saved / "readback.bin") == original &&
+                readFile(saved / "A.bin") == old && readFile(saved / "B.bin") == old &&
+                eeWrites == before + original.size() / 128, "EEPROM preimages or readback differ");
+    refresh("refresh", true);
+    require(serialImage == original && readFile(dir / (prefix + "refresh") / "readback.bin") == original &&
+                eeWrites == before + 2 * original.size() / 128, "Incomplete EEPROM refresh");
+    if (eeBoard->apiRecovery()) {
+      apiRefreshPair("api-refresh", true);
+      const auto path = dir / (prefix + "api-refresh");
+      require(serialImage == original && readFile(path / "readback.bin") == original &&
+                  readFile(path / "A.bin") == original && readFile(path / "B.bin") == original &&
+                  eeWrites == before + 3 * original.size() / 128,
+              "Internal RAM refresh preimages, page count or readback differ");
+    }
+    if (name == std::string_view("6110")) {
+      auto repaired = original;
+      repaired[0x11f] ^= 0x12;
+      saveNew(file("repaired.bin"), repaired);
+      const auto written = eeWrites;
+      auto guarded = [&](const string& output, const string& source, bool success) {
+        invoke(dir, prefix + output,
+               {"eeprom", "restore", file("repaired.bin"), "--base", file(source),
+                "--confirm", hash(repaired), "--overwrite-eeprom", "-o", file(output)}, success);
+      };
+      staleCobba = true;
+      guarded("wrong-phone", "pair", false);
+      staleCobba = false;
+      guarded("stale-base", "restore", false);
+      require(eeWrites == written && serialImage == original && !fs::exists(file("wrong-phone")) &&
+                  readFile(dir / (prefix + "stale-base") / "B.bin") == original,
+              "Restore ignored a different phone or changed EEPROM contents");
+      guarded("bound-repair", "pair", true);
+      require(eeWrites == written + repaired.size() / 128 && serialImage == repaired &&
+                  readFile(dir / (prefix + "bound-repair") / "readback.bin") == repaired,
+              "Bound EEPROM repair failed");
+    }
+  }
+}
+void runMapTests(const fs::path& dir) {
+  // Same top-boot IC and address range, two different A21 connections.
+  // Exercise the real host, station packet checks and the simulated NOR.
+  struct Case {
+    const char* name;
+    uint32_t top;
+  };
+  const Case boards[] = {{"6210", 0x5f0000}, {"6250", 0x5f0000}, {"5210", 0x3f0000},
+                         {"3330", 0x3f0000}, {"3350", 0x3f0000}, {"3410", 0x5f0000},
+                         {"5110", 0x2f0000}};
+  for (auto [name, top] : boards) {
+    norBoard = &modelOf(name);
+    const auto& m = *norBoard;
+    norChip = &chipOf(m.mib == 1 ? "00898892" : "00898896");
+    const string prefix = string(name) + "-";
+    auto path = [&](const string& s) { return pathText(dir / (prefix + s)); };
+    image.assign(m.size(), 0xff);
+    for (uint32_t pos = 0; pos < image.size(); pos += Param) {
+      for (unsigned i = 0; i < 32; ++i) image[pos + i] = uint8_t((pos >> (13 + (i % 8))) + i);
+    }
+    image[0] = 0x20;
+    image[1] = m.config;
+    const auto original = image;
+    saveNew(dir / (prefix + "original.fls"), original);
+    auto target = image;
+    target[m.size() / 2 - 0xedcc] = 0x35;
+    target[m.size() - 0x2db8] = 0x2b;
+    saveNew(dir / (prefix + "full.fls"), target);
+    auto restore = [&](const string& label, bool success) {
+      sent = 0;
+      const unsigned previousStarts = starts;
+      std::vector<string> args{"write", "--fast", "--scope", "full", "--overwrite-eeprom", "--base",
+                               path("original.fls"), "--custom", "--verify", "--confirm",
+                               hash(target), "-o", path(label + ".fls"), path("full.fls")};
+      if (m.compressed()) args.insert(args.end(), {"--compress-write", "--compress-read"});
+      invoke(dir, prefix + label, args, success);
+      require(starts == previousStarts + 1, "Unexpected power cycle for " + label);
+      if (!success) {
+        identical(image, original);
+        require(!fs::exists(dir / (prefix + label + ".fls")), "Result saved after a refusal");
+      }
+    };
+    expected.clear();
+    const auto plan = fastPlan(m, *norChip, target, Scope::Full, 0, 0, true);
+    require(plan.sectors.size() == m.size() / Main + 7 && plan.sectors.back().start == Base,
+            "Full restore sector count or order");
+    for (const auto& s : plan.sectors) {
+      const bool small = s.start >= top && s.start < top + Main;
+      require(s.size == (small ? Param : Main), "Physical erase map differs from schematic");
+      for (const auto& batch : s.batches) expected.push_back(batch);
+    }
+    if (prefix == "6210-") {
+      omitWiring = true;
+      restore("old-station", false);
+      require(!sent, "Sent a packet to an older station with incompatible wiring");
+      omitWiring = false;
+      for (const auto status : {0x1a8u, 0x198u, 0x1a2u, 0x192u, 2u, 3u, 6u, 7u, 8u, 9u}) {
+        injectedStatus = status;
+        const auto cause = "refused-" + hex(status, 3);
+        restore(cause, false);
+        const auto report = consoleOutput(dir / (prefix + cause + ".log"));
+        require(sent == 1 && report.find("Handset status 0x" + hex(status, 3)) != string::npos &&
+                    report.find("retrying") == string::npos, "Repeated a rejected operation");
+      }
+      injectedStatus = 0;
+    }
+    const auto& counter = m.compressed() ? readzCalls : reads;
+    const auto pages = counter;
+    restore("restore", true);
+    require(sent == expected.size() && counter - pages == m.size() / Page, "Incomplete mapped restore");
+    identical(image, target);
+    identical(readFile(dir / (prefix + "restore.fls")), target);
+  }
+}
+
+void runButtonTests(const fs::path& dir) {
+  auto log = [&](const string& name) {
+    return consoleOutput(dir / (name + ".log"));
+  };
+  // A missed ROM handshake can leave a phone running from its battery.
+  // Releasing the bus must precede the next user prompt and boot attempt.
+  busyAfterOff = true;
+  missedStarts = offsToContinue = 1;
+  suppliedBt2.assign(956, 0x5a);
+  saveNew(dir / "test.bt2", suppliedBt2);
+  invoke(dir, "button-rearm", {"id", "--power", "button", "--bt2",
+                               pathText(dir / "test.bt2")}, true);
+  const auto messages = log("button-rearm");
+  const auto waiting = messages.find("WAIT - switch");
+  require(!starts && keys == 2 && !offsToContinue && !busyPins && suppliedStarts == 2 &&
+              messages.find("No ROM acknowledgement") < waiting && waiting != string::npos &&
+              messages.find("ARMED -", waiting) != string::npos, "Manual restart sequence");
+  keys = 0;
+  missedStarts = 3;
+  offsToContinue = 2;
+  invoke(dir, "button-limit", {"id", "--power", "button"}, false);
+  require(!starts && keys == 3 && !offsToContinue && !missedStarts,
+          "Manual start retries were not bounded");
+  keys = 0;
+  if (winePrefix.empty()) {
+    holdKey = true;
+    invoke(dir, "button-cancel", {"id", "--power", "button"}, false);
+    holdKey = false;
+    require(!starts && !keys && log("button-cancel").find("Stopped at a transaction boundary") !=
+                                  string::npos, "Cancellation did not disarm button mode");
+  }
+  auto slice = [&](const string& label, bool success) {
+    invoke(dir, label,
+           {"read", "--power", "button", "--start", "200000", "--end", "201fff",
+            "-o", pathText(dir / (label + ".fls"))}, success);
+  };
+  badReadAt = reads;
+  offsToContinue = 1;
+  slice("button-resume", true);
+  identical(readFile(dir / "button-resume.fls"), View(image).first(2 * Page));
+  require(!starts && keys == 2 && !offsToContinue && log("button-resume").find("WAIT - switch") !=
+                                                       string::npos, "Missing manual read retry");
+  keys = 0;
+  badReadAt = reads;
+  offsToContinue = 1;
+  staleCobba = true;
+  slice("button-swap", false);
+  require(!starts && keys == 2 && !offsToContinue && !fs::exists(dir / "button-swap.fls") &&
+              log("button-swap").find("COBBA identity changed") != string::npos,
+          "Manual recovery accepted a different phone");
+  staleCobba = busyAfterOff = false;
+  badReadAt = ~0u;
+  expectDark = true;
+  invoke(dir, "button-dark", {"read", "--power", "button", "--no-lcd", "--start", "200000",
+                              "--end", "200fff", "-o", pathText(dir / "dark.fls")}, true);
+  expectDark = false;
+  require(!starts && keys == 3, "Manual recovery energized a charger relay");
+  keys = reads = 0;
+}
+
+void runTests(const fs::path& dir, bool full, bool recovery) {
+  for (unsigned i = 0; i < image.size(); ++i) image[i] = uint8_t((i * 19u) ^ (i >> 11) ^ (i >> 19));
+  image[0] = 0x20;
+  image[1] = 0x65;
+  auto path = [&](const string& name) { return pathText(dir / name); };
+  legacy = true;
+  invoke(dir, "legacy-no-multiple-presses",
+         {"read", "--power", "button", "--start", "200000", "--end", "200fff", "-o",
+          path("older.fls")},
+         false);
+  require(!keys && !starts && !fs::exists(dir / "older.fls"),
+          "Old firmware started a multi-press read");
+  invoke(dir, "legacy-id", {"id", "--power", "button"}, true);
+  require(keys == 1 && !starts, "Old firmware single-press ID");
+  keys = 0;
+  legacy = false;
+  if (recovery || !full) runButtonTests(dir);
+  invoke(dir, "read",
+         {"read", "--power", "button", "--start", "200FF9", "--end", "201080", "-o",
+          path("slice.fls")},
+         true);
+  identical(View(image).subspan(0xff9, 0x88), readFile(dir / "slice.fls"));
+  require(keys == 1 && !starts && reads == 2, "Expected one button press for the entire read");
+  corrupt = true;
+  invoke(dir, "bad-crc", {"read", "--start", "200000", "--end", "200FFF", "-o", path("bad.fls")},
+         false);
+  require(!fs::exists(dir / "bad.fls") && starts == 1, "CRC rejection");
+  corrupt = false;
+  if (!full) return;
+  invoke(dir, "backup", {"backup", "--power", "button", "-o", path("before")}, true);
+  require(starts == 1 && keys == 2, "Manual backup start count");
+  identical(image, readFile(dir / "before/A.fls"));
+  identical(image, readFile(dir / "before/B.fls"));
+  if (recovery) {
+    // Reject a page partway through a later segment. The discarded attempt
+    // must leave no PAGE rows, and pass B continues the reopened session.
+    const auto before = starts;
+    badReadAt = reads + 28;
+    offsToContinue = 1;
+    invoke(dir, "backup-reopen", {"backup", "-o", path("reopened")}, true);
+    require(starts == before + 2 && !offsToContinue, "Backup did not restart exactly once");
+    identical(image, readFile(dir / "reopened/A.fls"));
+    identical(image, readFile(dir / "reopened/B.fls"));
+    const auto a = readFile(dir / "reopened/A.audit");
+    const auto log = string(a.begin(), a.end());
+    require(log.find("\nREOPEN 46001 213000 0\nSEG 218000 24 1 24\n") != string::npos,
+            "Missing evidence for restarted read segment");
+    starts = before;
+    badReadAt = ~0u;
+  }
+  Bytes patch(19, 255), target = image;
+  patch[10] = 0x42;
+  std::copy(patch.begin(), patch.end(), target.begin() + 0xfff9);
+  saveNew(dir / "patch.bin", patch);
+  expected = {probeBatch(image, Base, 1), probeBatch(image, Base, 6)};
+  auto changes = plan(chipOf("008988C2"), image, target, 0x3d0000);
+  require(changes.eraseCount == 2, "Expected both sides of the sector boundary to erase");
+  for (const auto& sector : changes.sectors)
+    for (const auto& batch : sector.batches) expected.push_back(batch);
+  auto write = [&](const string& label, const string& name, bool success) {
+    invoke(dir, label,
+           {"write", "--power", recovery ? "charger" : "button", "--base", path("before"),
+            "--scope", "raw", "--start", "20FFF9", "--confirm", hash(target), "-o", path(name),
+            path("patch.bin")},
+           success);
+  };
+  if (recovery) {
+    auto logged = [&](const string& file, const string& phrase) {
+      if (!file.ends_with(".write.log"))
+        return consoleOutput(dir / file).find(phrase) != string::npos;
+      const auto data = readFile(dir / file);
+      return string(data.begin(), data.end()).find(phrase) != string::npos;
+    };
+    Bytes partial = image;
+    executeOffline(partial, chipOf("008988C2"), expected.at(2));
+    loseReply = true;
+    write("lost-reply", "interrupted.fls", false);
+    loseReply = false;
+    require(sent == 3 && !fs::exists(dir / "interrupted.fls") &&
+                logged("lost-reply.log", "FAIL rs_command") &&
+                logged("interrupted.fls.write.log", "request 2 ") &&
+                !logged("interrupted.fls.write.log", "ok 2") &&
+                !logged("interrupted.fls.write.log", "complete "),
+            "Lost ACK was not recorded as an interrupted operation");
+    identical(partial, image);
+    sent = 0;
+    image[0x180000] ^= 1;
+    write("unrelated", "wrong.fls", false);
+    require(!sent && !fs::exists(dir / "wrong.fls") && !fs::exists(dir / "wrong.fls.write.log") &&
+                logged("unrelated.log",
+                       "Live flash differs from the backup and every known resume point"),
+            "Unrelated byte should prevent resume before any writer upload");
+    image[0x180000] ^= 1;
+    identical(partial, image);
+    // An exact prefix must be replayed only in memory. Expect both
+    // fresh probes, then the first outstanding batch without re-erasing.
+    expected.erase(expected.begin() + 2);
+    expected[0] = probeBatch(image, Base, 1);
+    expected[1] = probeBatch(image, Base, 6);
+  }
+  write("write", "result.fls", true);
+  require(keys == (recovery ? 2u : 3u) && starts == (recovery ? 4u : 1u),
+          "Each command must use exactly one start");
+  require(sent == expected.size(), "Missing writer jobs");
+  identical(target, image);
+  identical(target, readFile(dir / "result.fls"));
+  if (!recovery) {
+    Bytes fastTarget = image;
+    fastTarget[0x180000] ^= 0x5a;
+    fastTarget[0x1d0000] ^= 0x01;
+    saveNew(dir / "fast-target.fls", fastTarget);
+    expected.clear();
+    auto fastPlanData = fastPlan(modelOf("8210"), chipOf("008988C2"), fastTarget, Scope::Full);
+    for (const auto& sec : fastPlanData.sectors)
+      for (const auto& batch : sec.batches) expected.push_back(batch);
+    sent = 0;
+    const unsigned readsBefore = reads;
+    invoke(dir, "write-fast",
+           {"write", "--fast", "--custom", "--overwrite-eeprom", "--power", "button", "--scope",
+            "full", "--confirm", hash(fastTarget), "-o", pathText(dir / "fast-result.fls"),
+            pathText(dir / "fast-target.fls")},
+           true);
+    require(reads == readsBefore, "Fast write read flash back over the wire");
+    require(sent == expected.size(), "Fast write missed batches");
+    identical(fastTarget, image);
+    require(!fs::exists(dir / "fast-result.fls"),
+            "Fast write without --verify claimed a readback");
+    auto fastLog = readFile(dir / "fast-result.fls.write.log");
+    const std::string fastText(fastLog.begin(), fastLog.end());
+    require(fastText.find("mode fast") != std::string::npos &&
+                fastText.find("backup none") != std::string::npos &&
+                fastText.find("complete " + hash(fastTarget)) != std::string::npos,
+            "Fast write journal missing mode, backup marker or completion");
+
+    Bytes verifyTarget = fastTarget;
+    verifyTarget[0x190000] ^= 0x3c;
+    saveNew(dir / "fast-verify-target.fls", verifyTarget);
+    expected.clear();
+    auto verifyPlan = fastPlan(modelOf("8210"), chipOf("008988C2"), verifyTarget, Scope::Full);
+    for (const auto& sec : verifyPlan.sectors)
+      for (const auto& batch : sec.batches) expected.push_back(batch);
+    sent = 0;
+    invoke(dir, "write-fast-verify",
+           {"write", "--fast", "--verify", "--custom", "--overwrite-eeprom", "--power", "button",
+            "--scope", "full", "--confirm", hash(verifyTarget), "-o",
+            pathText(dir / "fast-verify-readback.fls"), pathText(dir / "fast-verify-target.fls")},
+           true);
+    require(sent == expected.size(), "Fast verify write missed batches");
+    identical(verifyTarget, image);
+    identical(verifyTarget, readFile(dir / "fast-verify-readback.fls"));
+    require(fs::exists(dir / "fast-verify-readback.fls.audit"), "Fast verify missing audit");
+
+    Bytes failTarget = verifyTarget;
+    failTarget[0x1a0000] ^= 0x11;
+    saveNew(dir / "fast-fail-target.fls", failTarget);
+    expected.clear();
+    auto failPlan = fastPlan(modelOf("8210"), chipOf("008988C2"), failTarget, Scope::Full);
+    for (const auto& sec : failPlan.sectors)
+      for (const auto& batch : sec.batches) expected.push_back(batch);
+    sent = 0;
+    loseReply = true;
+    invoke(dir, "write-fast-fail",
+           {"write", "--fast", "--custom", "--overwrite-eeprom", "--power", "button", "--scope",
+            "full", "--confirm", hash(failTarget), "-o", pathText(dir / "fast-fail.fls"),
+            pathText(dir / "fast-fail-target.fls")},
+           false);
+    loseReply = false;
+    auto failLog = readFile(dir / "fast-fail.fls.write.log");
+    const std::string failText(failLog.begin(), failLog.end());
+    require(failText.find("failed ") != std::string::npos &&
+                failText.find("recovery no-backup-image") != std::string::npos,
+            "Fast failure without backup must log a recovery marker");
+    auto failOut = consoleOutput(dir / "write-fast-fail.log");
+    require(failOut.find("fast write failed without a backup image") != std::string::npos,
+            "Fast failure without backup must report recovery guidance");
+
+    // A transient reply failure must drop the charger and resume from the
+    // failed sector's first batch after reopening the resident loader.
+    Bytes retryTarget = target;
+    retryTarget[0x170000] ^= 0x11;
+    saveNew(dir / "fast-retry-target.fls", retryTarget);
+    auto retryPlan = fastPlan(modelOf("8210"), chipOf("008988C2"), retryTarget, Scope::Full);
+    std::vector<Batch> all;
+    std::vector<size_t> resume;
+    for (const auto& sec : retryPlan.sectors) {
+      const size_t first = all.size();
+      for (const auto& batch : sec.batches) {
+        all.push_back(batch);
+        resume.push_back(first);
+      }
+    }
+    size_t failAt = 0;
+    for (size_t i = 0; i < all.size(); ++i)
+      if (resume[i] < i) {
+        failAt = i;
+        break;
+      }
+    require(failAt > 0, "Fast retry test needs a multi-batch sector");
+    expected = all;
+    if (winePrefix.empty()) {
+      // Send SIGINT while the first batch in a multi-batch sector is on
+      // the wire. Expect all bytes in that sector, then a clean stop.
+      const auto first = resume[failAt];
+      auto end = failAt + 1;
+      while (end < all.size() && resume[end] == first) ++end;
+      require(end < all.size(), "No sector after the stop test");
+      auto partial = image;
+      for (size_t i = 0; i < end; ++i) executeOffline(partial, *norChip, all[i]);
+      sent = 0;
+      invoke(dir, "write-fast-stop",
+             {"write", "--fast", "--custom", "--overwrite-eeprom", "--power", "button",
+              "--scope", "full", "--confirm", hash(retryTarget), "-o",
+              pathText(dir / "fast-stop.fls"), pathText(dir / "fast-retry-target.fls")},
+             false, int(first));
+      identical(partial, image);
+      const auto journal = readFile(dir / "fast-stop.fls.write.log");
+      const string text(journal.begin(), journal.end());
+      require(sent == end && text.find("retry ") == string::npos &&
+                  text.find("Stopped at a transaction boundary") != string::npos,
+              "Stop interrupted an erase unit or entered retry handling");
+    }
+    retryFromBatch = resume[failAt];
+    failAtBatch = int(failAt);
+    sent = 0;
+    offsToContinue = 1;
+    const unsigned beforeManual = keys, beforeRelay = starts;
+    busyAfterOff = true;
+    invoke(dir, "write-fast-retry",
+           {"write", "--fast", "--custom", "--overwrite-eeprom", "--power", "button", "--scope",
+            "full", "--confirm", hash(retryTarget), "-o", pathText(dir / "fast-retry.fls"),
+            pathText(dir / "fast-retry-target.fls")},
+           true);
+    busyAfterOff = false;
+    require(!offsToContinue && failAtBatch == -1 && keys == beforeManual + 2 &&
+                starts == beforeRelay && !busyPins, "Fast retry did not reopen on button power");
+    const auto report = consoleOutput(dir / "write-fast-retry.log");
+    require(report.find("WAIT - switch") != string::npos &&
+                report.find("dropping charger") == string::npos, "Wrong fast write power prompts");
+    identical(retryTarget, image);
+    auto retryLog = readFile(dir / "fast-retry.fls.write.log");
+    const std::string retryText(retryLog.begin(), retryLog.end());
+    require(retryText.find("retry 1 at ") != std::string::npos &&
+                retryText.find("complete " + hash(retryTarget)) != std::string::npos,
+            "Fast retry journal missing retry or completion");
+
+    // Each completed batch advances the progress point. Transient failures
+    // scattered across the operation must reset the per-point retry budget
+    // instead of exhausting one global budget before a long flash completes.
+    Bytes progressTarget = target;
+    progressTarget[0x150000] ^= 0x77;
+    saveNew(dir / "fast-retry-progress-target.fls", progressTarget);
+    auto progressPlan =
+        fastPlan(modelOf("8210"), chipOf("008988C2"), progressTarget, Scope::Full);
+    std::vector<Batch> progressAll;
+    std::vector<size_t> progressResume;
+    for (const auto& sec : progressPlan.sectors) {
+      const size_t first = progressAll.size();
+      for (const auto& batch : sec.batches) {
+        progressAll.push_back(batch);
+        progressResume.push_back(first);
+      }
+    }
+    injectedFailures.clear();
+    unsigned sectorNumber = 0;
+    for (size_t i = 0; i < progressAll.size();) {
+      const size_t first = i;
+      size_t end = i;
+      while (end + 1 < progressAll.size() && progressResume[end + 1] == first) ++end;
+      if ((sectorNumber++ % 3) == 0 && injectedFailures.size() < 12)
+        injectedFailures.push_back(
+            {progressAll[end].encode(), progressAll[first].encode()});
+      i = end + 1;
+    }
+    require(injectedFailures.size() >= 10, "Progress retry test needs ten sectors");
+    const size_t progressRetries = injectedFailures.size();
+    expected = progressAll;
+    sent = 0;
+    offsToContinue = unsigned(progressRetries);
+    invoke(dir, "write-fast-retry-progress",
+           {"write", "--fast", "--custom", "--overwrite-eeprom", "--power", "button", "--scope",
+            "full", "--confirm", hash(progressTarget), "-o",
+            pathText(dir / "fast-retry-progress.fls"),
+            pathText(dir / "fast-retry-progress-target.fls")},
+           true);
+    require(!offsToContinue && injectedFailures.empty(),
+            "Progress retry did not recover at every forward progress point");
+    identical(progressTarget, image);
+    auto progressLog = readFile(dir / "fast-retry-progress.fls.write.log");
+    const std::string progressText(progressLog.begin(), progressLog.end());
+    size_t progressCount = 0;
+    for (size_t at = progressText.find("retry 1 at "); at != std::string::npos;
+         at = progressText.find("retry 1 at ", at + 1)) {
+      ++progressCount;
+    }
+    require(progressCount == progressRetries &&
+                progressText.find("complete " + hash(progressTarget)) != std::string::npos,
+            "Progress retry journal missing per-point retries or completion");
+
+    // Repeating the same failed batch without crossing the high-water mark
+    // must still stop after the bounded eight retries.
+    progressTarget[0x160000] ^= 0x5c;
+    saveNew(dir / "fast-retry-stall-target.fls", progressTarget);
+    auto stallPlan =
+        fastPlan(modelOf("8210"), chipOf("008988C2"), progressTarget, Scope::Full);
+    std::vector<Batch> stallAll;
+    std::vector<size_t> stallResume;
+    for (const auto& sec : stallPlan.sectors) {
+      const size_t first = stallAll.size();
+      for (const auto& batch : sec.batches) {
+        stallAll.push_back(batch);
+        stallResume.push_back(first);
+      }
+    }
+    injectedFailures.clear();
+    size_t stallAt = 0;
+    while (stallAt < stallAll.size() && stallResume[stallAt] == stallAt) ++stallAt;
+    require(stallAt > 0 && stallAt < stallAll.size(), "Stall test needs mid-sector batch");
+    const Bytes stallBatch = stallAll[stallAt].encode();
+    const Bytes stallSector = stallAll[stallResume[stallAt]].encode();
+    for (int i = 0; i < 9; ++i)
+      injectedFailures.push_back({stallBatch, stallSector});
+    image = progressTarget;
+    expected = stallAll;
+    sent = 0;
+    offsToContinue = 8;
+    invoke(dir, "write-fast-retry-stall",
+           {"write", "--fast", "--custom", "--overwrite-eeprom", "--power", "button", "--scope",
+            "full", "--confirm", hash(progressTarget), "-o",
+            pathText(dir / "fast-retry-stall.fls"),
+            pathText(dir / "fast-retry-stall-target.fls")},
+           false);
+    require(!offsToContinue && injectedFailures.empty(),
+            "Stall retry did not stop at the bounded retry limit");
+    auto stallLog = readFile(dir / "fast-retry-stall.fls.write.log");
+    const std::string stallText(stallLog.begin(), stallLog.end());
+    require(stallText.find("retry 8 at ") != std::string::npos &&
+                stallText.find("failed ") != std::string::npos,
+            "Stall retry journal missing bounded failure");
+    image = progressTarget;
+    injectedFailures.clear();
+
+    // Compressed resident read/write transport through the real ESP32
+    // station parser and simulated RS01 handset.
+    Bytes firstPage(image.begin(), image.begin() + Page);
+    saveNew(dir / "compressed-page.fls", firstPage);
+    reads = setupCalls = readzCalls = jobzCalls = 0;
+    delayNextReadx = true;
+    invoke(dir, "verify-compressed-read",
+           {"verify", "--compress-read", "--no-lcd", "--busc", "590f6520", "--ram-kib", "256",
+            "--start", "200000",
+            path("compressed-page.fls")},
+           true);
+    require(!delayNextReadx && reads == 0 && readzCalls == 1 && setupCalls == 1 &&
+                xferSetupBusc == 0x590f6520u,
+            "Compressed read did not use READX after BusC setup");
+    reads = readzCalls = setupCalls = 0;
+    invoke(dir, "verify-compress-fallback",
+           {"verify", "--compress-read", "--ram-kib", "64", "--start", "200000",
+            path("compressed-page.fls")},
+           true);
+    require(reads == 1 && readzCalls == 0 && setupCalls == 0,
+            "Unsupported compressed read did not fall back to raw RS01");
+    Bytes compressedTarget = image;
+    compressedTarget[0x180000] ^= 0x2a;
+    compressedTarget[0x1d0000] ^= 0x55;
+    saveNew(dir / "compressed-target.fls", compressedTarget);
+    expected.clear();
+    auto compressedPlan =
+        fastPlan(modelOf("8210"), chipOf("008988C2"), compressedTarget, Scope::Full);
+    for (const auto& sec : compressedPlan.sectors)
+      for (const auto& batch : sec.batches) expected.push_back(batch);
+    sent = setupCalls = readzCalls = jobzCalls = 0;
+    const unsigned readsBeforeZ = reads;
+    invoke(dir, "write-fast-compressed",
+           {"write", "--fast", "--compress-write", "--verify", "--compress-read", "--no-lcd",
+            "--custom", "--overwrite-eeprom", "--scope", "full", "--confirm",
+            hash(compressedTarget), "-o", path("compressed-result.fls"),
+            path("compressed-target.fls")},
+           true);
+    require(setupCalls == 1 && jobzCalls == expected.size() && sent == expected.size() &&
+                readzCalls > 0 && reads == readsBeforeZ,
+            "Compressed fast write/readback did not use the framed paths");
+    identical(compressedTarget, image);
+    identical(compressedTarget, readFile(dir / "compressed-result.fls"));
+    require(fs::exists(dir / "compressed-result.fls.audit"), "Compressed write missing audit");
+
+    // A fast write that only requests compressed readback must program with
+    // raw batches first and enable BusC/READX only when verification begins.
+    Bytes readbackTarget = compressedTarget;
+    readbackTarget[0x170000] ^= 0x42;
+    saveNew(dir / "fast-compress-read-target.fls", readbackTarget);
+    expected.clear();
+    auto readbackPlan =
+        fastPlan(modelOf("8210"), chipOf("008988C2"), readbackTarget, Scope::Full);
+    for (const auto& sec : readbackPlan.sectors)
+      for (const auto& batch : sec.batches) expected.push_back(batch);
+    sent = setupCalls = readzCalls = jobzCalls = setupAfterSent = 0;
+    invoke(dir, "write-fast-compress-read",
+           {"write", "--fast", "--compress-read", "--verify", "--no-lcd", "--custom",
+            "--overwrite-eeprom", "--scope", "full", "--confirm", hash(readbackTarget), "-o",
+            path("fast-compress-read-result.fls"),
+            path("fast-compress-read-target.fls")},
+           true);
+    require(setupCalls == 1 && setupAfterSent == expected.size() && jobzCalls == 0 &&
+                readzCalls > 0 && sent == expected.size(),
+            "Compressed readback setup ran before raw fast-write batches");
+    identical(readbackTarget, image);
+    identical(readbackTarget, readFile(dir / "fast-compress-read-result.fls"));
+  }
+  std::cout << "PASS simulated UART, " << keys << " button starts, " << starts << " relay starts, "
+            << reads << " page reads, " << sent << " verified batches, SHA-256 " << hash(image)
+            << std::endl;
+}
+}  // namespace
+int main(int argc, char** argv) {
+  try {
+    umask(0077);
+    bool full = false, recovery = false, serialOnly = false, maps = false;
+    for (int i = 1; i < argc; ++i) {
+      if (string(argv[i]) == "--usb-only")
+        usbOnly = true;
+      else if (string(argv[i]) == "--maps")
+        maps = true;
+      else if (string(argv[i]) == "--eeprom")
+        serialOnly = true;
+      else if (string(argv[i]) == "--full")
+        full = true;
+      else if (string(argv[i]) == "--recovery")
+        full = recovery = true;
+      else if (string(argv[i]) == "--wine") {
+        const char* prefix = std::getenv("DCT3_TEST_WINEPREFIX");
+        require(prefix && fs::path(prefix).is_absolute() &&
+                    fs::is_directory(fs::path(prefix) / "dosdevices"),
+                "Set DCT3_TEST_WINEPREFIX to a prepared, isolated Wine prefix");
+        winePrefix = fs::canonical(prefix);
+        require(setenv("WINEPREFIX", winePrefix.c_str(), 1) == 0, "Cannot select test prefix");
+      } else
+        throw Error(
+            "Use --full for backup and write, --recovery to inject a lost reply, --maps for "
+            "address mapping, --eeprom for serial EEPROM, --usb-only for the smaller build "
+            "or --wine for the Win64 CLI");
+    }
+    auto dir = fs::path("build/native") / ("pty-" + std::to_string(getpid()));
+    require(fs::create_directories(dir), "Cannot create private test directory");
+    std::cout << "Logs in " << dir << std::endl;
+    if (maps)
+      runMapTests(dir);
+    else if (serialOnly)
+      runEepromTests(dir);
+    else
+      runTests(dir, full, recovery);
+    fs::remove_all(dir);
+  } catch (const std::exception& e) {
+    std::cerr << e.what() << "\n";
+    return 1;
+  }
+}

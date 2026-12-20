@@ -1,0 +1,11 @@
+# Public source archives contain the native host, the bridge, the ARM
+# programs and their tests. Bench experiments remain in the working tree.
+*.py export-ignore
+/requirements*.txt export-ignore
+/tools/development.mk export-ignore
+/bench export-ignore
+/reference export-ignore
+/tests/integration/rolis.cpp export-ignore
+/tests/integration/bench_replay.cpp export-ignore
+/docs/rolis.md export-ignore
+/docs/GOAL.md export-ignore
