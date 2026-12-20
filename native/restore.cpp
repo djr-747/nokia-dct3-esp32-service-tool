@@ -270,6 +270,7 @@ void Session::fastWrite(View desired, Scope scope, uint32_t start, uint32_t end,
   require(approval == digest, "Confirm the exact final SHA-256 from Plan before writing");
   require(!request.result.empty(), "Choose a new output/journal path");
   require(!fs::exists(request.result), "Output already exists at " + pathText(request.result));
+  payloadStep = 0;
   auto& chip = device(true);
   // In fast mode compressed reads are only used by the optional final
   // readback, after programming. Defer BusC setup for read-only compression
@@ -374,6 +375,10 @@ void Session::fastWrite(View desired, Scope scope, uint32_t start, uint32_t end,
                 "). Retrying from sector batch " +
                 std::to_string(resume) + " (retry " + std::to_string(retries) + "/" +
                 std::to_string(MaxRetries) + ")");
+        if (auto change = slowPayloadOnRetry(e.what()); !change.empty()) {
+          record(change);
+          obs.say(change);
+        }
         restartResident(true);
         if (request.compressWrite) {
           ensureTransfer();

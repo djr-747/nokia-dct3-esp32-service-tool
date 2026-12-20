@@ -13,7 +13,7 @@ During a normal start, BT2 identifies the flash chip and loads the service into 
 
 ## Get started
 
-Use the [0.2 release files](docs/release-0.2.md) for **Linux x86-64** or **Windows x64** and the [ESP32 bridge](#install-the-esp32-bridge) from the same release. Start with the read-only `family.bin` image for backups.
+Use the [0.2 release files](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/tag/v0.2) for **Linux x86-64** or **Windows x64** and the [ESP32 bridge](#install-the-esp32-bridge) from the same release. Start with the read-only `family.bin` image for backups. See the [changelog](#changelog) for changes since 0.2.
 
 **Windows testing was limited to Wine 10.0 on Ubuntu 26.04.1 LTS.** The Windows desktop identified and programmed a physical 6110 through the ESP32. Native Windows and its USB serial drivers remain untested.
 
@@ -234,6 +234,8 @@ The Nokia NSM-3 service connector table is in the [8210 system module](https://e
 
 Inspect the plan and keep the phone and cable powered until the operation finishes. The default path checks the live source and verifies the result. Fast write skips the pre-read. Add `--verify` for a complete readback in fast mode.
 
+If a data bit rises late during a Fast write, the GUI and CLI can [retry the sector at a slower rate](docs/native.md#fast-write-path). Keep the same phone connected. Losing power during an erase or write can still leave it unable to boot.
+
 The host writes program sectors from high to low, then settings, then the reset vectors at `0x200000`. Pages within each sector go from low to high. This [write order](docs/native.md#sector-order) keeps the old 8210 settings journal until its replacement is in place. The board's A21 wiring determines where erase boundaries fall. It does not change the byte order in the dump.
 
 - A normal physical write requires a verified source pair and a live comparison before programming.
@@ -258,6 +260,24 @@ Open an issue or send a pull request with the following details.
 - For I²C tests, include the EEPROM size and the results of any checksum or readback checks.
 
 Remove IMEI, COBBA ID, serial numbers and personal data. Keep dumps, raw logs and backups private. To add a verified result, update [the bench ledger](native/bench.hpp), run `make ledger` and include the README change in the same pull request.
+
+## Changelog
+
+### Unreleased
+
+- The GUI and CLI now [slow down Fast writes](docs/native.md#fast-write-path) if the ESP32 samples a zero while sending a one. Sector retries step from `8/1/2` to `13/6/3` to `16/8/6` µs. The host logs each change and keeps the slower timing for the rest of the write. This works with the 0.2 station. An explicit `--pup-timing` keeps the selected rate.
+- The updated `station.bin` gives a late data bit another 8 µs to rise. If it rises, the ESP32 checks it again 2 µs later before clocking it into the handset. If it stays low, the transfer stops at that bit.
+
+On an [8210 with Sharp `00B00048`](docs/resident.md#resident-payload-timing), all 39 batches passed the loader CRC checks with `--pup-timing 16,8,6` on 0.2. We skipped full readback. We tested automatic retries and the new station timing in simulation.
+
+### [0.2](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/tag/v0.2) — 20 December 2026
+
+- First public release of the Linux and Windows GUI and CLI, with separate read-only and programming images for the ESP32.
+- Added source-built BT2 and handset services for flash and COBBA identification, NOR backup and restore, and LCD progress.
+- Added offline provisioning and external I²C EEPROM backup, restore and checksum repair.
+- The Linux host can pass FBUS and MBUS traffic to [legacy tools under Wine](#legacy-service-tools-under-wine).
+
+See the [0.2 release notes](docs/release-0.2.md) and [handset test results](#physical-handset-tests). Windows testing was limited to Wine on Ubuntu.
 
 ## Source and releases
 

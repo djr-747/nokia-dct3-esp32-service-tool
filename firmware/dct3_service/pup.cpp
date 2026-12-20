@@ -70,7 +70,7 @@ const uint8_t* activeBt2 = secondary;
 // the handset resident loader is entered.
 constexpr uint32_t CyclesPerUs = (F_CPU + 500000u) / 1000000u;
 static inline uint32_t cycles() { return uint32_t(esp_cpu_get_cycle_count()); }
-static inline void waitCycles(uint32_t start, uint32_t elapsed) {
+static inline IRAM_ATTR void waitCycles(uint32_t start, uint32_t elapsed) {
   while (uint32_t(cycles() - start) < elapsed) {
   }
 }
@@ -158,42 +158,7 @@ IRAM_ATTR void writeByte(uint8_t b, unsigned setup, unsigned low, unsigned high)
   bitsSent = sent;
 }
 #ifdef DCT3_FAMILY
-// Resident-loader payload timing uses the synchronous PUP phase correctly:
-// data changes while the clock is low, is held for the requested setup before
-// the rising latch edge, and stays stable through the clock-high phase. The
-// low phase is max(low, setup) so either value can be the limiting hold.
-IRAM_ATTR void writePayloadByte(uint8_t b, unsigned setup, unsigned low, unsigned high) {
-  const uint32_t lowCycles = (setup > low ? setup : low) * CyclesPerUs;
-  const uint32_t highCycles = high * CyclesPerUs;
-  unsigned errs = errors, firstErr = firstError, first = firstLow, sent = bitsSent;
-  for (int j = 0; j < 8; j++) {
-    const bool v = (b >> j) & 1;
-    GPIO.out_w1tc = CLK;
-    const uint32_t start = cycles();
-    if (v)
-      GPIO.out_w1ts = DAT;
-    else
-      GPIO.out_w1tc = DAT;
-    waitCycles(start, lowCycles);
-    const uint32_t p = GPIO.in;
-    if (((p >> RED) & 1u) != 0u || ((p >> WHITE) & 1u) != unsigned(v)) {
-      if (!errs) {
-        firstErr = sent;
-        firstWire = (((p >> RED) & 1u) << 1) | ((p >> WHITE) & 1u);
-        firstWanted = unsigned(v);
-      }
-      errs++;
-    }
-    GPIO.out_w1ts = CLK;
-    waitCycles(cycles(), highCycles);
-    sent++;
-    if (!(GPIO.in & (1u << BLUE)) && !first) first = sent;
-  }
-  errors = errs;
-  firstError = firstErr;
-  firstLow = first;
-  bitsSent = sent;
-}
+#include "pup_payload.h"
 #endif
 IRAM_ATTR uint8_t readByte(unsigned half) {
   const uint32_t halfCycles = half * CyclesPerUs;

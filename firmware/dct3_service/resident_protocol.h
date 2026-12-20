@@ -95,11 +95,8 @@ bool issue(esp_timer_handle_t timer, uint32_t op, uint32_t value, uint32_t tag,
     const uint32_t bytes = (op == EE_WRITE) ? EE_CHUNK : value;
     for (uint32_t i = 0; i < bytes; ++i) {
       writePayloadByte(payload[i], pupPaySetup, pupPayLow, pupPayHigh);
-      if ((i & 255u) == 255u && !running(timer)) break;
-      if ((i & 2047u) == 2047u) {
-        if (errors) break;
-        delay(1);
-      }
+      if (errors || ((i & 255u) == 255u && !running(timer))) break;
+      if ((i & 2047u) == 2047u) delay(1);
     }
   }
   dat(false);

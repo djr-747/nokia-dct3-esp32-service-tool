@@ -101,6 +101,85 @@ void handleBatch(size_t n, const uint8_t* code, uint32_t id, uint32_t lcd) {
 #include "family_protocol.h"
 #undef DCT3_STATION
 
+// Compile the station's bit loop against clock and open-drain pin models.
+// Stretch bit 2 of 0x05, the low-to-high transition that failed on the bench.
+namespace payload {
+constexpr unsigned RED = 27, BLUE = 19, CLK = 1u << 25, DAT = 1u << WHITE;
+constexpr uint32_t CyclesPerUs = 240;
+uint32_t firstLow, firstError, firstWire, firstWanted, errors, bitsSent;
+struct Bus {
+  uint32_t now = 0, lowAt = 0, riseUs = 0, fallUs = 0;
+  unsigned edges = 0, latched = 0;
+  bool high = true, released = false, badClock = false;
+  bool data() const {
+    if (edges != 2) return released;
+    const auto elapsed = (now - lowAt) / CyclesPerUs;
+    return released && elapsed >= riseUs && (!fallUs || elapsed < fallUs);
+  }
+} bus;
+struct Output {
+  bool set;
+  void operator=(uint32_t mask) const {
+    if (mask == DAT) {
+      require(!bus.high, "Data changed with clock high");
+      bus.released = set;
+    } else {
+      require(mask == CLK && bus.high != set, "Extra clock edge");
+      bus.high = set;
+      if (set) {
+        bus.latched |= unsigned(bus.data()) << bus.edges;
+        ++bus.edges;
+      } else {
+        bus.lowAt = bus.now;
+      }
+    }
+  }
+};
+struct Input {
+  operator uint32_t() const {
+    return (unsigned(bus.high || (bus.badClock && bus.edges == 2)) << RED) |
+           (bus.data() ? DAT : 0u) | (1u << BLUE);
+  }
+};
+struct {
+  Output out_w1tc{false}, out_w1ts{true};
+  Input in;
+} GPIO;
+uint32_t cycles() { return bus.now; }
+void waitCycles(uint32_t start, uint32_t elapsed) { bus.now = start + elapsed; }
+#define IRAM_ATTR
+#include "pup_payload.h"
+#undef IRAM_ATTR
+void test() {
+  auto send = [](uint8_t b, unsigned rise = 0, unsigned fall = 0, bool badClock = false) {
+    bus = {};
+    bus.riseUs = rise;
+    bus.fallUs = fall;
+    bus.badClock = badClock;
+    firstLow = firstError = firstWire = firstWanted = errors = 0;
+    bitsSent = 47352;
+    writePayloadByte(b, 8, 1, 2);
+  };
+  for (unsigned i = 0; i < 256; ++i) {
+    send(uint8_t(i));
+    require(!errors && bus.latched == i && bus.edges == 8 && bus.now == 80 * CyclesPerUs,
+            "Healthy PUP payload changed");
+  }
+  send(5, 14);
+  require(!errors && bus.latched == 5 && bus.edges == 8 && bitsSent == 47360 &&
+              bus.now == 90 * CyclesPerUs, "Late RX did not settle on the same clock");
+  for (unsigned fall : {0u, 17u}) {
+    send(5, fall ? 14 : 30, fall);
+    require(errors == 1 && firstError == 47354 && bitsSent == firstError && !firstWire &&
+                firstWanted == 1 && bus.edges == 2 && !bus.high,
+            "Stuck or unstable RX reached the latch");
+  }
+  send(5, 14, 0, true);
+  require(errors == 1 && firstWire == 2 && bus.edges == 2 && bus.now == 28 * CyclesPerUs,
+          "A clock fault received data-line recovery");
+}
+}  // namespace payload
+
 string issue(const string& input, const Bytes& data = {}) {
   Serial = {data, 0, {}};
   algorithm = nullptr;
@@ -246,11 +325,12 @@ void writer() {
 }  // namespace bridge
 int main() {
   try {
+    bridge::payload::test();
     bridge::reader();
     bridge::writer();
     bridge::familyDisplays();
     std::cout
-        << "ESP32 parser, display tags, power selection, packet chain and EEPROM limits passed\n";
+        << "ESP32 payload timing, parser, display tags, power, packet chain and EEPROM limits passed\n";
   } catch (const std::exception& e) {
     std::cerr << e.what() << "\n";
     return 1;

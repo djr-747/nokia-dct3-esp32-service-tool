@@ -54,11 +54,11 @@ Request::Timing residentReplyTiming(const Request& r, const Identity& id) {
     return {6, 6, 40};
   return {16, 16, 30};
 }
-Request::PayloadTiming residentWriteTiming(const Request& r, const Identity& id) {
-  if (r.pupTiming) return *r.pupTiming;
-  if (r.model && r.model->board.link == LinkPreset::Slow) return {16, 8, 6};
-  (void)id;
-  return {8, 1, 2};
+// Setup, clock low and clock high in microseconds. Slow boards and EEPROM
+// start at the conservative end. Only automatic fast NOR writes step down.
+constexpr std::array<Request::PayloadTiming, 3> PayloadTimings{{{8, 1, 2}, {13, 6, 3}, {16, 8, 6}}};
+std::string timingText(Request::PayloadTiming t, char sep) {
+  return to_string(t.setup) + sep + to_string(t.low) + sep + to_string(t.high);
 }
 void sameDevice(const Identity& a, const Identity& b) {
   // BT2 returns the first two bytes of the current flash, which can change
@@ -401,6 +401,26 @@ void Session::dropResident() {
   }
   throw Error("Station did not confirm OFF. Check the service cable before restarting.");
 }
+std::string Session::slowPayloadOnRetry(const std::string& report) {
+  if (request.pupTiming || request.model->board.link == LinkPreset::Slow ||
+      payloadStep + 1 >= PayloadTimings.size() || !report.starts_with("FAIL rs_send "))
+    return {};
+  // The first 24 bytes are the command header, clocked separately. Only
+  // widen the payload window when the released data line still sampled low.
+  try {
+    const auto f = fields(report, "FAIL rs_send");
+    const auto op = get(f, "op", 16);
+    if ((op != 0x43334231 && op != 0x43334258) || get(f, "first_bit") < 24 * 8 ||
+        !get(f, "errors") || get(f, "active") != 1 || field(f, "clk") != "0/0" ||
+        field(f, "rx") != "0/1")
+      return {};
+  } catch (const Error&) {
+    return {};
+  }
+  const auto previous = PayloadTimings[payloadStep++];
+  return "Handset RX stayed low. PUP write timing " + timingText(previous, '/') + " -> " +
+         timingText(PayloadTimings[payloadStep], '/') + " us.";
+}
 void Session::restartResident(bool writing) {
   dropResident();
   if (request.power == Power::Charger) {
@@ -501,11 +521,12 @@ void Session::openResident(bool writing, bool eeprom, bool refresh) {
   // payload rate only after the loader is running, so startup negotiation
   // cannot lock in a slow rate or rely on pre-start station state.
   if (supportsResident) {
-    const auto timing = eeprom ? Request::PayloadTiming{16, 8, 6} : residentWriteTiming(request, id);
-    const auto expected = "PUP timing " + to_string(timing.setup) + " " +
-                          to_string(timing.low) + " " + to_string(timing.high);
-    link.command("pup timing " + to_string(timing.setup) + " " + to_string(timing.low) + " " +
-                 to_string(timing.high));
+    const auto preset = request.model->board.link == LinkPreset::Slow
+                            ? PayloadTimings.back() : PayloadTimings[payloadStep];
+    const auto timing = eeprom ? PayloadTimings.back() : request.pupTiming.value_or(preset);
+    const auto args = timingText(timing, ' ');
+    const auto expected = "PUP timing " + args;
+    link.command("pup timing " + args);
     const auto writeReply = link.line(4000);
     require(writeReply == expected, "Resident payload timing was not accepted: " + writeReply);
     const auto read = residentReplyTiming(request, id);

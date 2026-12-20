@@ -128,7 +128,7 @@ build/native/test-refresh build/native/test-rate: build/native/test-%: tests/int
 build/native/test-service-emu: tests/integration/service_emu.cpp $(LX_OBJS)
 	@mkdir -p $(@D)
 	$(CXX) $(HOST_FLAGS) -pthread $^ -o $@
-build/native/test-station: tests/native/station.cpp $(SKETCH)/family_protocol.h $(PAYLOAD)/family_images.h $(PAYLOAD)/station_images.h $(LX)/core.o $(LX)/images.o $(LX)/fiasco.o $(LX)/nor.o
+build/native/test-station: tests/native/station.cpp $(SKETCH)/pup_payload.h $(SKETCH)/family_protocol.h $(PAYLOAD)/family_images.h $(PAYLOAD)/station_images.h $(LX)/core.o $(LX)/images.o $(LX)/fiasco.o $(LX)/nor.o
 	@mkdir -p $(@D)
 	$(CXX) $(HOST_FLAGS) -I$(PAYLOAD) $< $(LX)/core.o $(LX)/images.o $(LX)/fiasco.o $(LX)/nor.o -o $@
 build/native/test-core: tests/native/core.cpp native/survey.hpp $(LX_OBJS) $(LX)/desktop.o $(LX)/dialogs.o $(LX)/draw.o $(PAYLOAD)/family_images.h $(PAYLOAD)/emulator_images.h

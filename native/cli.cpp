@@ -83,7 +83,9 @@ Flash options
   --ram-kib N       Override the confirmed SRAM capacity in KiB (64..1024;
                     >=128 enables compressed transfer buffers).
   --pup-timing S,L,H  Resident payload write timing in microseconds
-                    (setup, low, high; 1..40 each). Entry stays 13/6/3.
+                    (setup, low, high, 1..40 each). Fixes the rate across
+                    retries. Fast writes slow down automatically on late RX
+                    unless overridden. BT2 entry stays at 13/6/3.
   --internal-ram     Early MAD2 recovery reads or a matching EEPROM refresh only.
                      ID, NOR read/backup/verify and serial EEPROM read/backup/verify.
                      Uses the internal API window. LCD and compression stay off.

@@ -167,9 +167,24 @@ clock stays high for `high` us. On the 5210 A1 / `008988C4` bench the
 stable default is `setup=8, high=2` (`--pup-timing 8,1,2` in the CLI, so
 the effective low phase is 8 us). `setup=5` produced many line-settling
 errors; `6/1/2` completed the patterned 64 KiB scratch writes but failed
-one bit on the real 550000-sector batch, and `7/1/2` failed the same bit;
-`8/1/2` completed the same sector. `high=1` left the next command shifted;
-clock-high therefore stays at 2 us.
+one bit on the real 550000-sector batch, and `7/1/2` failed the same bit.
+`8/1/2` completed the same sector. `high=1` left the next command shifted,
+so the default clock-high time is 2 µs.
+
+A released RX line can take longer to rise than the selected setup time.
+With FCLK sensed low, the station holds the same bit for another 8 µs and
+samples again. If RX has risen it waits 2 µs and checks both lines once
+more before raising FCLK. A persistent mismatch stops the transfer before
+the next latch edge. The station reports `first_bit` from zero, including
+the 24-byte command header. Earlier stations reported the same index but
+continued to the next 2 KiB payload boundary before reporting `bits`.
+
+On an 8210 with Sharp `00B00048`, the final batch of a 320 KiB custom
+program failed repeatedly at bit 47,354. The station sensed RX low on bit
+2 of byte `0x05` at `0x20C6B7`. The identical 39 batches passed in one
+charger start with `--pup-timing 16,8,6` and LCD progress. This run used
+the loader CRCs without a full readback. [Fast write recovery](native.md#fast-write-path)
+can step down to this timing automatically.
 
 Resident payload reads use separate low and high phases plus an inter-byte
 gap (`v3 read`/`v3 readz` carry `L H G`). The 5210 accepted `4/4/4` for

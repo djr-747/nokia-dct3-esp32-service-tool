@@ -54,7 +54,7 @@ struct Request {
   std::optional<bool> lcd;
   // Optional caller-supplied BT2 loader, used only with a physical station.
   Bytes bt2;
-  // Used only by the read-only diagnostic to measure the real cable.
+  // Optional bench overrides. Explicit payload timing stays fixed across retries.
   struct Timing {
     unsigned low, high, gap;
   };
@@ -114,6 +114,8 @@ struct Session {
   void selectBt2();
   void openResident(bool writing, bool eeprom, bool refresh);
   void restartResident(bool writing);
+  unsigned payloadStep = 0;
+  std::string slowPayloadOnRetry(const std::string& report);
   bool eepromMode = false;
   void kept(unsigned count);
   unsigned segmentPages(bool reverse) const;

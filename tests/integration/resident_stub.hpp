@@ -13,6 +13,10 @@ uint8_t pupReadLow = 16, pupReadHigh = 16, pupReadGap = 30;
 constexpr unsigned count = sizeof info;
 Bytes commandBytes, returned;
 int failAtBatch = -1;
+enum class PinFault { LateRise, DelayedReport, Clock };
+PinFault pinFault = PinFault::LateRise;
+unsigned pinFailures = 0;
+std::vector<std::array<unsigned, 3>> retryTimings;
 size_t retryFromBatch = 0;
 struct InjectedFailure {
   Bytes batch, sectorFirst;
@@ -131,6 +135,23 @@ void writePayloadByte(uint8_t b, unsigned setup, unsigned low, unsigned high) {
   require(timer && setup && low && high && cursor == returned.size(), "Misordered PUP payload");
   if (!eeBoard && norBoard->board.link == LinkPreset::Slow)
     require(setup == 16 && low == 8 && high == 6, "Slow payload timing lost");
+  // Emulate a released RX pin still low at the station's sample. Leave
+  // the command incomplete so the real station code must abort this job.
+  if (pinFailures && sent + 1 == expected.size() && commandBytes.size() >= 24 + 5895 && (b & 4)) {
+    retryTimings.push_back({setup, low, high});
+    bitsSent = firstError = unsigned(commandBytes.size()) * 8 + 2;
+    // Older stations finished the current 2 KiB payload chunk before
+    // reporting the bad sample, even when the first bad bit came earlier.
+    if (pinFault == PinFault::DelayedReport)
+      bitsSent = 8 * (24 + ((unsigned(commandBytes.size()) - 24) / 2048 + 1) * 2048);
+    firstWire = pinFault == PinFault::Clock ? 2 : 0;
+    firstWanted = 1;
+    ++errors;
+    --pinFailures;
+    rewindExpected({});
+    retryFromBatch = 0;
+    return;
+  }
   commandBytes.push_back(b);
 }
 void executeWire() {

@@ -590,18 +590,27 @@ power. It erased 39 sectors and programmed 476 pages in 97 batches. A
 separate `dct3 verify` took 317 seconds and matched the complete image
 at `200000–3FFFFF`.
 
-On a batch failure during fast write the host records `retry N at <batch>
-from <sector-batch>`, sends `off` to release the bus and stop the resident,
-reopens the resident loader and rebinds the remaining chain from the failed
-**sector's first batch** (the sector is re-erased and rebuilt so a partial
-batch or lost reply is safe). The retry count is bounded per forward-progress
-point: completing a batch beyond the previous high-water mark resets it, so
-intermittent failures scattered across a long flash can each receive eight
-attempts, while a sector that repeatedly fails at the same batch stops after
-eight retries. A charger-mode retry needs
-the handset to return to rest after the charger drop; if its battery keeps it
-powered, the station rejects reopening with `ERR not_rest` and the handset
-needs a battery/power cycle before the next retry.
+On a transport failure the host records `retry N at <batch> from <sector-batch>`
+in the write journal and sends `off`. It starts the resident again, checks the
+handset identity and binds the remaining plan from the **first batch of the
+interrupted sector**. This erases and rebuilds that sector. The host allows
+eight retries at a given point. Only advancing beyond the furthest completed
+batch resets that count. A checked refusal from the flash chip stops the write.
+
+If the station reports `FAIL rs_send` with `clk=0/0 rx=0/1` during a write
+payload, it saw a low data line after releasing it for a one. In Fast mode
+the GUI and CLI increase the setup, low and high times on successive retries
+from `8/1/2` to `13/6/3` to `16/8/6` µs. The log and journal show each change.
+The slower timing holds for the rest of that write, including compressed
+batches. A new write starts at the board default. Boards already at
+`16/8/6` stay there. An explicit `--pup-timing` fixes the timing for the run.
+The host can do this with existing RS01 stations that report the pin levels.
+
+In charger mode the phone must switch off when the relay drops. If a battery
+keeps it running, the station reports `ERR not_rest`. Wait for the transfer to
+stop before disconnecting power. Check the cable and contacts before another
+attempt. A phone with a partly written program may need a fresh flash through
+the mask ROM.
 
 **Stop** in the desktop or Ctrl+C in the terminal requests a stop at a transaction boundary. During
 programming, the tool finishes and verifies the current erase block first.
