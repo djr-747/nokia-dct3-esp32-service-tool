@@ -6,6 +6,7 @@
 #include <unicorn/unicorn.h>
 #include <family_images.h>
 #include <station_images.h>
+#include <emulator_images.h>
 using namespace dct3;
 namespace {
 constexpr unsigned PUP = 0x20019;
@@ -80,13 +81,51 @@ void observe(uc_engine* arm, uc_mem_type type, uint64_t a, int n, int64_t value,
   if (b.invalid || b.reply.size() == b.expected) uc_emu_stop(arm);
 }
 
-void test(uint8_t ready, bool writer = false, bool mismatch = false, size_t disconnect = 0) {
+auto openArm() {
   uc_engine* arm = nullptr;
   uc(uc_open(UC_ARCH_ARM, uc_mode(UC_MODE_ARM | UC_MODE_BIG_ENDIAN), &arm));
   auto release = std::unique_ptr<uc_engine, decltype(&uc_close)>(arm, &uc_close);
   uc(uc_ctl_set_cpu_model(arm, UC_CPU_ARM_926));
   uc(uc_mem_map(arm, 0, 0x10000, UC_PROT_ALL));
   uc(uc_mem_map(arm, 0x20000, 4096, UC_PROT_ALL));
+  return release;
+}
+
+// The first write maps NOR. The second comes from split_preinit(), before
+// either the DR34 reader or the D3FP writer touches the flash array.
+void muxWrite(uc_engine* arm, uc_mem_type, uint64_t, int, int64_t value, void* context) {
+  auto& writes = *static_cast<Bytes*>(context);
+  writes.push_back(uint8_t(value));
+  if (writes.size() == 2) uc_emu_stop(arm);
+}
+
+void testSplitMux(View code, bool writer, uint8_t mapped) {
+  auto cpu = openArm();
+  auto* arm = cpu.get();
+  Bytes algorithm(code.begin(), code.end());
+  if (algorithm.size() < 20 || algorithm.size() > 0x1000) throw Error("Bad Split LCD image");
+  algorithm[16] = writer ? 4 : 1;  // CHECK or READ
+  algorithm[18] = 100;
+  algorithm[19] = 1;
+  if (writer) {
+    algorithm.resize(0x1000);
+    append(algorithm, probeBatch(Bytes(Page), Base, 1).encode());
+  }
+  uc(uc_mem_write(arm, 0, algorithm.data(), algorithm.size()));
+  const uint8_t initial = 0x2f;
+  uc(uc_mem_write(arm, 0x20073, &initial, 1));
+  Bytes writes;
+  uc_hook hook;
+  uc(uc_hook_add(arm, &hook, UC_HOOK_MEM_WRITE, reinterpret_cast<void*>(&muxWrite), &writes,
+                 0x20073, 0x20073));
+  uc(uc_emu_start(arm, be(algorithm), 0x10000, 2000000, 1000000));
+  require(writes == Bytes{mapped, uint8_t(mapped | 0x40)},
+          writer ? "D3FP writer LCD changed NOR mux" : "DR34 reader LCD changed NOR mux");
+}
+
+void test(uint8_t ready, bool writer = false, bool mismatch = false, size_t disconnect = 0) {
+  auto cpu = openArm();
+  auto* arm = cpu.get();
   uc(uc_mem_map(arm, Base, 2 * Page, writer ? UC_PROT_READ | UC_PROT_WRITE : UC_PROT_READ));
   Bytes data(2 * Page);
   for (unsigned i = 0; i < data.size(); ++i) data[i] = uint8_t(i * 39 + (i >> 7));
@@ -180,6 +219,13 @@ void test(uint8_t ready, bool writer = false, bool mismatch = false, size_t disc
 }  // namespace
 int main() {
   try {
+    // The 2 MiB path leaves bit 3 set. The 4 MiB path needs both bits clear.
+    testSplitMux(lcdSplit2, false, 0x2b);
+    testSplitMux(guestLcdSplit008988C2, true, 0x2b);
+    testSplitMux(lcdSplit4, false, 0x23);
+    testSplitMux(guestLcdSplit008988C4, true, 0x23);
+    testSplitMux(guestLcdSplit00898896, true, 0x23);
+    std::cout << "Split LCD preserves the 2 MiB and 4 MiB NOR mux on DR34 and D3FP\n";
     for (auto status : {3, 7, 0, 1, 2}) {
       test(status);
       test(status, true);

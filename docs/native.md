@@ -89,6 +89,13 @@ The emulator accepts `./run fubu gui FW=/path/to/full.fls FLASHPORT=8210 FLASHWA
 in its own checkout. The emulator's `docs/development-flasher.md` covers
 launch options, SIM storage and headless boot. See the [D3FP/1 wire
 protocol](protocol.md#emulator-cable) for the connection details.
+
+**Backups from 0.2.** If you read a 4 MiB 3330 or 5510 over D3FP with
+LCD progress enabled, repeat the read from the original firmware image
+with 0.2.1 or later. Compare the full dump with that image before using
+it for a restore. The old reader could return the lower 2 MiB twice.
+Page CRCs still passed because the reader calculated them from the
+bytes it actually read.
 The listener binds to IPv4 loopback and has no authentication. Use it only
 on a trusted machine. The flasher never switches an `emu:` connection to USB.
 
@@ -728,7 +735,7 @@ evidence about its contents. It cannot prove which silicon is present.
 | --- | --- |
 | Physical hardware | See the [model and chip results](../README.md#physical-handset-tests) and the [Sharp recovery test](sharp-lh28f160bve.md). |
 | ESP32 station | RS01 uses the [flash writer catalogue](../README.md#flash-catalogue), board wiring and detected capacity. The older standalone writer requires A1. |
-| Native emulator | RAM transfers on 5110, 8210 and 3330 with 1, 2 and 4 MiB Intel top-boot B3 and C3. LCD tests on 28 profiles. |
+| Native emulator | RAM transfers on 5110, 8210, 3330 and 5510 with 1, 2 and 4 MiB Intel top-boot B3 and C3. LCD tests on 28 profiles. |
 | 3210 | NOR reads and backups only. The external VPP circuit has yet to be built. The station has no support for it and rejects NOR writes before the first batch. |
 | 7110, dual devices | Possible second flash. Physical writes disabled. Separate bank mapping is required for a second ID. |
 | 6090 and other chips | 6090 lacks a loader configuration. Other entries may only support array reads or offline planning. |
@@ -848,7 +855,7 @@ for the difference between an Arduino build and a merged image.
 | `make reader` | DR32 read-only build using the native packer |
 | `make check-bridges` | Rebuild and inspect the two family applications for the expected RAM images and excluded writers |
 | `make check-native` | Image parsing, geometry, SHA-256, scripted bridge, actual ESP32 parser with fake GPIO, UI safeguards |
-| `make check-lcd` | Execute linked big-endian DR34 and C3 verification code in Unicorn, checking PUP data, LCD commands, pixels, timeout handling and an intentional verify error |
+| `make check-lcd` | Execute linked big-endian DR34 and C3 verification code in Unicorn, checking the Split panel NOR mux, PUP data, LCD commands, pixels, timeout handling and an intentional verify error |
 | `make check-cli` | Exercise the USB-only CLI with simulated NOR and external EEPROM on private pseudo-terminals |
 | `make check-win-cli` | Run the same USB-only checks under Wine with a disposable test prefix |
 | `make check-serial` | Run the packaged Linux CLI against the compiled ESP32 parser on private pseudo-terminals with simulated GPIOs and in-memory NOR |
@@ -857,7 +864,7 @@ for the difference between an Arduino build and a merged image.
 | `make check-win-serial` | Exercise the Win64 executable with the same data through Wine using a temporary COM247 mapping |
 | `make check-recovery` | Lose the first programming reply, reject unrelated flash changes and resume from the verified partial write over a Linux PTY |
 | `make check-win-recovery` | Repeat the interruption and recovery checks with the Win64 executable under Wine |
-| `make check-emulator` | Start isolated native emulator sessions on temporary loopback ports and compare cross-sector writes and restores |
+| `make check-emulator` | Compare cross-sector writes and restores on isolated loopback ports. With LCD enabled on 3330 and 5510, also check all 4 MiB before and after changing 19 bytes across `0x400000` and after restoration |
 | `make check-service` | Run MBUS/FBUS service sequences against the emulated 8210 and a 3350 service write/verify with generated provisioned images |
 | `make check-panels` | Check single-page display output and disabled controls across 28 emulated profiles |
 | `make check-fiasco` | Check combined multi-PPM releases from the local corpus in `FIASCO_DIR` |

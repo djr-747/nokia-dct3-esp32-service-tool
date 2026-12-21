@@ -205,7 +205,9 @@ static void split_preinit(void) {
   PORT(0x70) = 0x00;
   PORT(0x71) = 0x02;
   PORT(0x72) = 0xa0;
-  PORT(0x73) = 0x6b;
+  // The caller owns the NOR address mux. Setting bit 3 here mirrors the
+  // lower 2 MiB into the upper bank while the LCD is active.
+  PORT(0x73) = 0x63 | (PORT(0x73) & 0x0c);
   PORT(0xb0) = 0xff;
   PORT(0xb1) = 0xfd;
   PORT(0xb2) = 0x5f;

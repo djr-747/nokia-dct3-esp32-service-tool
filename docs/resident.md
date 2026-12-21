@@ -289,17 +289,28 @@ identifies the boards and chips. On the 8210 CTRL3 bit 1 drives the shared
 light net. Direction B
 has to change from `7E` to `7C` before the pin follows the latch.
 
-On the 3310 (NHM-5, ST M28W160T), the loader applies the stock flash-header
-and power-init CTRL I/O directions plus GENSIO configuration before the
-first panel access because BT2/PUP does not execute that firmware init:
-`0x70=00`, `0x71=02`, `0x72=A0`, `0x73=6B`, `0xB0=FF`, `0xB1=FD`,
-`0xB2=5F`, `0xB3=00`, `0xAF=60`, `0x6F=04`, `0xEF=00`, `0xAD=CF`,
-`0xED=20`, `0xAE=20`, `0xEE=80`. Its display helpers wait only for GENSIO
-write-ready (status bit 0) and set `CFG` once per frame before the home
-command and pixel data. GENSIO CFG is `0x25` for Split/Wide/Mirror96/Navi
-panels and `0x21` for Classic/Gen84/Business/Rom4/Mirror84; Legacy uses
-`0x25` on its `0x28` port. The other boards still need independent
-hardware checks.
+BT2 skips the handset firmware's power-up code. On the 3310 (NHM-5,
+ST M28W160T), the Split panel needs these CTRL I/O and GENSIO settings
+before the first frame.
+
+```text
+70=00  71=02  72=A0  73=63 | (old & 0C)
+B0=FF  B1=FD  B2=5F  B3=00  AF=60  6F=04
+EF=00  AD=CF  ED=20  AE=20  EE=80
+```
+
+Bits 2 and 3 of `0x20073` select the NOR address lines. Split panel
+initialisation preserves both. In the D3FP emulator, the 4 MiB reader
+and writer change `0x2F` to `0x23` before drawing. The LCD then writes
+`0x63`. Writing the fixed 2 MiB value `0x6B` here would mirror the
+lower 2 MiB at `0x400000`. The resident reader on a phone copies each
+page to SRAM and restores the saved mux before updating the display.
+
+The Split panel waits for GENSIO write-ready (status bit 0) and sets
+`CFG` once per frame before the home command and pixel data. GENSIO
+`CFG` is `0x25` for Split/Wide/Mirror96/Navi panels and `0x21` for
+Classic/Gen84/Business/Rom4/Mirror84. Legacy uses `0x25` on its `0x28`
+port. The other boards still need independent hardware checks.
 
 ## Compressed transfer extension
 

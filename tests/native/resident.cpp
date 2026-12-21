@@ -321,7 +321,8 @@ void run(const Model& m, const Chip* chip, bool dark = false, bool corrupt = fal
     put(0x20000, uint8_t(0xa0 | clock));
   }
   put(0x2000d, 0xa1);
-  put(0x20073, 0x2f);
+  const uint8_t initialMux = 0x2f;
+  put(0x20073, initialMux);
   put(0x200b3, 0x7e);
   put(0x20033, 0x09);
   put(b.legacy ? 0x20029 : 0x2006d, 7);
@@ -354,6 +355,10 @@ void run(const Model& m, const Chip* chip, bool dark = false, bool corrupt = fal
     return;
   }
   require(b.index == b.steps.size() && b.busy == 2 * b.index, "Missing RS01 replies");
+  // RS01 restores the mux before drawing the read progress bar.
+  uint8_t mux;
+  uc(uc_mem_read(arm, 0x20073, &mux, 1));
+  require((mux & 0x0c) == (initialMux & 0x0c), "RS01 changed the saved NOR mux");
   const bool nsm5 = p == Panel::Mirror84 && m.mib == 4;
   const bool ramp = nsm5 || (clock >= 0 && clock != 1 && clock != 3);
   Bytes expectedCcont, expectedKicks;

@@ -45,6 +45,47 @@ cleanup() {
 }
 trap cleanup EXIT
 port=$((21000+$$%30000))
+
+# A valid page CRC cannot distinguish the requested bank from a mirror.
+# Compare every byte with the fixture, then change seven bytes below the
+# A21 boundary and twelve above it. Keep the guest parked until restored.
+lcd_banks() {
+  local model=$1 chip=$2 fw=$3 endpoint=$4 d=$5
+  local -a lcd=(--port "$endpoint" --model "$model" --lcd)
+  local start=3ffff9 byte
+  local offset=$((16#$start - 0x200000))
+  "$tool" read "${lcd[@]}" -o "$d/lcd-read.fls" >"$d/lcd-read.log" 2>&1 ||
+    { tail -n 8 "$d/lcd-read.log"; return 1; }
+  cmp "$fw" "$d/lcd-read.fls"
+
+  # Invert each byte so both sectors must change even on blank flash.
+  for byte in $(od -An -v -tu1 -j "$offset" -N 19 "$fw"); do
+    printf '%b' "$(printf '\\%03o' "$((byte ^ 255))")"
+  done >"$d/lcd-patch.fls"
+  test "$(stat -c %s "$d/lcd-patch.fls")" = 19
+  cp "$fw" "$d/lcd-expected.fls"
+  chmod u+w "$d/lcd-expected.fls"
+  dd if="$d/lcd-patch.fls" of="$d/lcd-expected.fls" bs=1 seek="$offset" conv=notrunc status=none
+
+  "$tool" emu-flash "${lcd[@]}" --stay --verify --scope raw --start "$start" \
+    -o "$d/lcd-write.fls" "$d/lcd-patch.fls" >"$d/lcd-write.log" 2>&1 ||
+    { tail -n 8 "$d/lcd-write.log"; return 1; }
+  cmp "$fw" "$d/lcd-write.fls.before"
+  cmp "$d/lcd-expected.fls" "$d/lcd-write.fls"
+  "$tool" verify "${lcd[@]}" --custom "$d/lcd-expected.fls" >"$d/lcd-verify.log" 2>&1 ||
+    { tail -n 8 "$d/lcd-verify.log"; return 1; }
+
+  "$tool" emu-flash "${lcd[@]}" --stay --verify --scope full --custom \
+    -o "$d/lcd-restore.fls" "$fw" >"$d/lcd-restore.log" 2>&1 ||
+    { tail -n 8 "$d/lcd-restore.log"; return 1; }
+  cmp "$d/lcd-expected.fls" "$d/lcd-restore.fls.before"
+  cmp "$fw" "$d/lcd-restore.fls"
+  "$tool" verify "${lcd[@]}" --custom "$fw" >"$d/lcd-verify-restore.log" 2>&1 ||
+    { tail -n 8 "$d/lcd-verify-restore.log"; return 1; }
+  echo "PASS $model $chip LCD read, write across 0x400000, verify and restore (4194304 bytes)"
+  rm -f "$d"/lcd-{read,patch,expected}.fls "$d"/lcd-{write,restore}.fls{,.before}
+}
+
 one() {
   local model=$1 chip=$2 fw=$3 rev=$4
   shift 4
@@ -198,6 +239,7 @@ one() {
   local start=20fff9
   local -a permission=()
   if ((size == 4194304)); then
+    lcd_banks "$model" "$chip" "$fw" "$endpoint" "$d"
     start=5efff9
     permission=(--overwrite-eeprom)
   fi
@@ -285,6 +327,8 @@ one() {
   if [[ -d "$d/pair" ]]; then rm -f "$d/pair/A.fls" "$d/pair/B.fls"; fi
 }
 nsm3="$emu/firmware/8210/NSM-3/v5.31/Nokia 8210 NSM-3 v5.31 A (EEPROM).fls"
+nhm6="$emu/firmware/3330/NHM-6/v4.16/Nokia 3330 NHM-6 v4.16 A (EEPROM).fls"
+npm5="$emu/firmware/5510/NPM-5/v3.50/Nokia 5510 NPM-5 v3.50 A.fls"
 if ((refresh || packages)); then
   one 8210 008988C2 "$nsm3" A1
 elif ((compressed)); then
@@ -300,13 +344,11 @@ elif ((compressed)); then
     nsm5_5130="$emu/firmware/5130/NSK-1/v5.30/Nokia 5130 NSK-1 v5.30 A.fls"
     nsb1="$emu/firmware/5190/NSB-1/v6.71/Nokia 5190 NSB-1 v6.71 A.fls"
     nsm5="$emu/firmware/5210/NSM-5/v5.40/Nokia 5210 NSM-5 v5.40 A (EEPROM).fls"
-    npm5="$emu/firmware/5510/NPM-5/v3.50/Nokia 5510 NPM-5 v3.50 A.fls"
     nse3="$emu/firmware/6110/NSE-3/v5.48/Nokia 6110 NSE-3 v5.48 A.fls"
     nsk3="$emu/firmware/6130/NSK-3/v5.61/Nokia 6130 NSK-3 v5.61 A.fls"
     nsm1="$emu/firmware/6150/NSM-1/v5.23/Nokia 6150 NSM-1 v5.23 A.fls"
     nsb3="$emu/firmware/6190/NSB-3/v6.13/Nokia 6190 NSB-3 v6.13 A.fls"
     nsm6="$emu/firmware/3330/NHM-6/v4.50/Nokia 3330 NHM-6 v4.50 A (EEPROM).fls"
-    nsm6_b3="$emu/firmware/3330/NHM-6/v4.16/Nokia 3330 NHM-6 v4.16 A (EEPROM).fls"
     nhm9="$emu/firmware/3350/NHM-9/v5.22/Nokia 3350 NHM-9 v5.22 A (virgin EEPROM).fls"
     nhm2="$emu/firmware/3410/NHM-2/v5.46/Nokia 3410 NHM-2 v5.46 (assembled).fls"
     npe3="$emu/firmware/6210/NPE-3/v5.56/Nokia 6210 NPE-3 v5.56 A.fls"
@@ -336,7 +378,7 @@ elif ((compressed)); then
     one 6150 008988C2 "$nsm1" A1
     one 6190 008988C0 "$nsb3" A1
     one 3330 008988C4 "$nsm6" A1
-    one 3330 00898896 "$nsm6_b3" A1
+    one 3330 00898896 "$nhm6" A1
     one 3350 008988C4 "$nhm9" A1
     one 3410 008988C4 "$nhm2" A1
     one 3610 008988C4 "$nam1" A1
@@ -354,11 +396,11 @@ elif (($#)); then
   one "$@"
 else
   nse1="$emu/firmware/5110/NSE-1/v5.29/Nokia 5110 NSE-1 v5.29 A.fls"
-  nhm6="$emu/firmware/3330/NHM-6/v4.16/Nokia 3330 NHM-6 v4.16 A (EEPROM).fls"
   one 8210 008988C2 "$nsm3" A1
   one 8210 00898890 "$nsm3" A2
   one 5110 00898892 "$nse1" A1
   one 5110 008988C0 "$nse1" A1
   one 3330 008988C4 "$nhm6" A1
   one 3330 00898896 "$nhm6" A1
+  one 5510 008988C4 "$npm5" A1
 fi

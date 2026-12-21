@@ -71,6 +71,7 @@ build/native/test-desktop: tests/native/desktop.cpp $(LX_OBJS) $(LX)/desktop.o $
 check-lcd: build/native/test-lcd build/native/test-resident
 	LD_LIBRARY_PATH="$(UNICORN_PREFIX)/lib:$$LD_LIBRARY_PATH" build/native/test-lcd
 	LD_LIBRARY_PATH="$(UNICORN_PREFIX)/lib:$$LD_LIBRARY_PATH" build/native/test-resident
+build/native/test-lcd: $(PAYLOAD)/emulator_images.h
 build/native/test-resident: tests/native/bt2_bus.hpp tests/native/eeprom_bus.hpp firmware/handset/serial_eeprom.h
 build/native/test-lcd build/native/test-resident: build/native/test-%: tests/native/%.cpp tests/native/nor_probe.hpp firmware/handset/xfer_codec.h $(PAYLOAD)/family_images.h $(PAYLOAD)/station_images.h $(LX)/core.o $(LX)/images.o $(LX)/fiasco.o $(LX)/nor.o
 	@mkdir -p $(@D)
