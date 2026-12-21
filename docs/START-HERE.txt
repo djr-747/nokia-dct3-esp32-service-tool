@@ -1,5 +1,5 @@
-Nokia DCT3 service tool 0.2
-==========================
+Nokia DCT3 service tool 0.2.1
+=============================
 
 An ESP32 over USB connects the desktop or command-line tool to the
 phone's FBUS and MBUS pins. See PINS.md and service-wiring.svg before

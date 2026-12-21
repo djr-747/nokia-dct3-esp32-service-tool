@@ -13,7 +13,7 @@ During a normal start, BT2 identifies the flash chip and loads the service into 
 
 ## Get started
 
-Use the [0.2 release files](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/tag/v0.2) for **Linux x86-64** or **Windows x64** and the [ESP32 bridge](#install-the-esp32-bridge) from the same release. Start with the read-only `family.bin` image for backups. See the [changelog](#changelog) for changes since 0.2.
+Use the [0.2.1 release files](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/tag/v0.2.1) for **Linux x86-64** or **Windows x64** and the [ESP32 bridge](#install-the-esp32-bridge) from the same release. Start with the read-only `family.bin` image for backups. See the [changelog](#changelog) for changes since 0.2.
 
 **Windows testing was limited to Wine 10.0 on Ubuntu 26.04.1 LTS.** The Windows desktop identified and programmed a physical 6110 through the ESP32. Native Windows and its USB serial drivers remain untested.
 
@@ -263,8 +263,9 @@ Remove IMEI, COBBA ID, serial numbers and personal data. Keep dumps, raw logs an
 
 ## Changelog
 
-### Unreleased
+### [0.2.1](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/tag/v0.2.1) — 21 December 2026
 
+- Fixed 4 MiB reads and writes with LCD progress on the D3FP emulator. Initialising the display could make the 3330 and 5510 read the lower 2 MiB twice and stop writes at `0x200000` with status `0x003`. **Repeat affected 0.2 emulator reads from the original image**, even if all page CRCs passed. [Test results and upgrade notes](docs/release-0.2.1.md).
 - The GUI and CLI now [slow down Fast writes](docs/native.md#fast-write-path) if the ESP32 samples a zero while sending a one. Sector retries step from `8/1/2` to `13/6/3` to `16/8/6` µs. The host logs each change and keeps the slower timing for the rest of the write. This works with the 0.2 station. An explicit `--pup-timing` keeps the selected rate.
 - The updated `station.bin` gives a late data bit another 8 µs to rise. If it rises, the ESP32 checks it again 2 µs later before clocking it into the handset. If it stays low, the transfer stops at that bit.
 
@@ -281,7 +282,7 @@ See the [0.2 release notes](docs/release-0.2.md) and [handset test results](#phy
 
 ## Source and releases
 
-Keep phone images, device identifiers, EEPROM backups and acquisition logs outside Git. The build writes generated files to `build/` and local packages to `dist/`. Run `make source` to archive the committed source at HEAD. From a clean checkout, `make release` builds and checks the source archive, both desktop packages, the ESP32 images and `dist/SHA256SUMS`. Use `make check-release` to verify the existing packages against that checkout. See the [release notes](docs/release-0.2.md) and [build guide](docs/native.md#release-files).
+Keep phone images, device identifiers, EEPROM backups and acquisition logs outside Git. The build writes generated files to `build/` and local packages to `dist/`. Run `make source` to archive the committed source at HEAD. From a clean checkout, `make release` builds and checks the source archive, both desktop packages, the ESP32 images and `dist/SHA256SUMS`. Use `make check-release` to verify the existing packages against that checkout. See the [release notes](docs/release-0.2.1.md) and [build guide](docs/native.md#release-files).
 
 ## Credits
 

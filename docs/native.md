@@ -1,4 +1,4 @@
-# DCT3 Flasher 0.2
+# DCT3 Flasher 0.2.1
 
 The Linux and Windows desktops share a C++20 programming engine with the
 CLI. The flasher uses the MAD2 boot ROM. It works without a stock firmware

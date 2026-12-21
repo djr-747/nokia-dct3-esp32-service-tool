@@ -2,7 +2,7 @@
 #include "link.hpp"
 
 namespace dct3 {
-inline constexpr char Version[] = "DCT3 Flasher 0.2";
+inline constexpr char Version[] = "DCT3 Flasher 0.2.1";
 inline constexpr const char* ScopeNames[] = {"program", "mcu", "ppm", "raw", "full", "blank"};
 inline constexpr const char* ScopeLabels[] = {"MCU + PPM",      "MCU only",   "PPM only",
                                               "Raw at address", "Full flash", "Erase range"};
