@@ -7,13 +7,43 @@ Connect the ESP32 to the [handset service pins](#esp32-wiring). Choose how to st
 - **Charger mode** (default) requires a relay board. GPIO21 controls the relay on the charger’s positive lead. Remove the battery. This is the preferred setup for automatic retries and recovery.
 - **Power button mode** needs no relay. Fit a charged battery, disconnect the charger and switch the phone off. Select **Power button** or pass `--power button`. Press power briefly when the tool shows `ARMED`. If it shows `WAIT`, switch the phone off or reseat the battery, then wait for `ARMED` again.
 
-> **Risk of device damage and data loss.** Direct 3.3 V wiring can damage the phone or the ESP32. A wrong board profile, an incorrect image or a power interruption can destroy settings and leave the handset unable to start. Use a level-shifted interface, check the pinout and save verified backups before writing. Use this tool at your own risk.
+> **Risk of device damage and data loss.** Direct 3.3 V wiring has worked across many bench cycles without damaging a phone, but the risk remains. A wrong board profile, an incorrect image or a power interruption can destroy settings and leave the handset unable to start. Use a level-shifted interface, check the pinout and save verified backups before writing. Use this tool at your own risk.
+
+> **IMEI and identity records.** Changing an IMEI may be illegal in many jurisdictions. This program is released to support device repair and restoration, including restoring the correct IMEI and identity records in flash or I²C EEPROM. What you do with this software is between you and God.
 
 During a normal start, BT2 identifies the flash chip and loads the service into handset RAM. The service reads the COBBA ID through HPI before it accepts a command. The host receives both IDs in the same start. The build assembles BT2 and the handset services from source in this repository.
 
+## Changelog
+
+### [0.2.2](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/tag/v0.2.2) — 22 December 2026
+
+- Added EEPROM-only in-flash scope in the CLI (`--scope eeprom`) and desktop. It accepts a full image or the split settings partition and requires `--overwrite-eeprom` before writing.
+- Added 8250 v6.04 service selector `0x75` support for IMEI, SIMlock and original-IMEI writes and verification over MBUS and FBUS.
+- Added optional `65/08` settings reset with `--no-reset` in the CLI and a Reset settings checkbox in the desktop service dialog.
+- Added explicit handset power-down after successful flash writes using the resident `POWE` command and CCONT. The desktop Phone menu and `dct3 service --power-off` can send the MBUS `CE/1D` power-down command, and charger-mode flash starts recover automatically when the phone is still powered.
+- Preserved IMEI, COBBA, MSID and Flash CRC fields after desktop service reads and added Flash CRC to service output.
+- Added `DCT3_BRIDGE_TRACE` logging for the Linux bridge.
+
+### [0.2.1](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/tag/v0.2.1) — 21 December 2026
+
+- Fixed 4 MiB reads and writes with LCD progress on the D3FP emulator. Initialising the display could make the 3330 and 5510 read the lower 2 MiB twice and stop writes at `0x200000` with status `0x003`. **Repeat affected 0.2 emulator reads from the original image**, even if all page CRCs passed. [Test results and upgrade notes](docs/release-0.2.1.md).
+- The GUI and CLI now [slow down Fast writes](docs/native.md#fast-write-path) if the ESP32 samples a zero while sending a one. Sector retries step from `8/1/2` to `13/6/3` to `16/8/6` µs. The host logs each change and keeps the slower timing for the rest of the write. This works with the 0.2 station. An explicit `--pup-timing` keeps the selected rate.
+- The updated `station.bin` gives a late data bit another 8 µs to rise. If it rises, the ESP32 checks it again 2 µs later before clocking it into the handset. If it stays low, the transfer stops at that bit.
+
+On an [8210 with Sharp `00B00048`](docs/resident.md#resident-payload-timing), all 39 batches passed the loader CRC checks with `--pup-timing 16,8,6` on 0.2. We skipped full readback. We tested automatic retries and the new station timing in simulation.
+
+### [0.2](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/tag/v0.2) — 20 December 2026
+
+- First public release of the Linux and Windows GUI and CLI, with separate read-only and programming images for the ESP32.
+- Added source-built BT2 and handset services for flash and COBBA identification, NOR backup and restore, and LCD progress.
+- Added offline provisioning and external I²C EEPROM backup, restore and checksum repair.
+- The Linux host can pass FBUS and MBUS traffic to [legacy tools under Wine](#legacy-service-tools-under-wine).
+
+See the [0.2 release notes](docs/release-0.2.md) and [handset test results](#physical-handset-tests). Windows testing was limited to Wine on Ubuntu.
+
 ## Get started
 
-Use the [0.2.1 release files](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/tag/v0.2.1) for **Linux x86-64** or **Windows x64** and the [ESP32 bridge](#install-the-esp32-bridge) from the same release. Start with the read-only `family.bin` image for backups. See the [changelog](#changelog) for changes since 0.2.
+Use the [0.2.2 release files](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/tag/v0.2.2) for **Linux x86-64** or **Windows x64** and the [ESP32 bridge](#install-the-esp32-bridge) from the same release. Start with the read-only `family.bin` image for backups. See the [changelog](#changelog) for changes since 0.2.
 
 **Windows testing was limited to Wine 10.0 on Ubuntu 26.04.1 LTS.** The Windows desktop identified and programmed a physical 6110 through the ESP32. Native Windows and its USB serial drivers remain untested.
 
@@ -261,28 +291,9 @@ Open an issue or send a pull request with the following details.
 
 Remove IMEI, COBBA ID, serial numbers and personal data. Keep dumps, raw logs and backups private. To add a verified result, update [the bench ledger](native/bench.hpp), run `make ledger` and include the README change in the same pull request.
 
-## Changelog
-
-### [0.2.1](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/tag/v0.2.1) — 21 December 2026
-
-- Fixed 4 MiB reads and writes with LCD progress on the D3FP emulator. Initialising the display could make the 3330 and 5510 read the lower 2 MiB twice and stop writes at `0x200000` with status `0x003`. **Repeat affected 0.2 emulator reads from the original image**, even if all page CRCs passed. [Test results and upgrade notes](docs/release-0.2.1.md).
-- The GUI and CLI now [slow down Fast writes](docs/native.md#fast-write-path) if the ESP32 samples a zero while sending a one. Sector retries step from `8/1/2` to `13/6/3` to `16/8/6` µs. The host logs each change and keeps the slower timing for the rest of the write. This works with the 0.2 station. An explicit `--pup-timing` keeps the selected rate.
-- The updated `station.bin` gives a late data bit another 8 µs to rise. If it rises, the ESP32 checks it again 2 µs later before clocking it into the handset. If it stays low, the transfer stops at that bit.
-
-On an [8210 with Sharp `00B00048`](docs/resident.md#resident-payload-timing), all 39 batches passed the loader CRC checks with `--pup-timing 16,8,6` on 0.2. We skipped full readback. We tested automatic retries and the new station timing in simulation.
-
-### [0.2](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/tag/v0.2) — 20 December 2026
-
-- First public release of the Linux and Windows GUI and CLI, with separate read-only and programming images for the ESP32.
-- Added source-built BT2 and handset services for flash and COBBA identification, NOR backup and restore, and LCD progress.
-- Added offline provisioning and external I²C EEPROM backup, restore and checksum repair.
-- The Linux host can pass FBUS and MBUS traffic to [legacy tools under Wine](#legacy-service-tools-under-wine).
-
-See the [0.2 release notes](docs/release-0.2.md) and [handset test results](#physical-handset-tests). Windows testing was limited to Wine on Ubuntu.
-
 ## Source and releases
 
-Keep phone images, device identifiers, EEPROM backups and acquisition logs outside Git. The build writes generated files to `build/` and local packages to `dist/`. Run `make source` to archive the committed source at HEAD. From a clean checkout, `make release` builds and checks the source archive, both desktop packages, the ESP32 images and `dist/SHA256SUMS`. Use `make check-release` to verify the existing packages against that checkout. See the [release notes](docs/release-0.2.1.md) and [build guide](docs/native.md#release-files).
+Keep phone images, device identifiers, EEPROM backups and acquisition logs outside Git. The build writes generated files to `build/` and local packages to `dist/`. Run `make source` to archive the committed source at HEAD. From a clean checkout, `make release` builds and checks the source archive, both desktop packages, the ESP32 images and `dist/SHA256SUMS`. Use `make check-release` to verify the existing packages against that checkout. See the [release notes](docs/release-0.2.2.md) and [build guide](docs/native.md#release-files).
 
 ## Credits
 

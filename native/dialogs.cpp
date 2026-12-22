@@ -30,6 +30,7 @@ void Desktop::chooseMenu(int i) {
       {{"Profile details", Profile},
        {"Check bridge", State},
        {"Service / identity...", Service},
+       {"Power off phone (MBUS)", PowerOffPhone},
        {"External EEPROM...", SerialMemoryMenu},
        {"Refresh ports", Refresh},
        {"Identify              F2", Identify},
@@ -566,10 +567,11 @@ void Desktop::key(Key k, const std::string& s, bool ctrl, bool shift, bool alt) 
       const Control ptab[] = {ProvBase,   ProvMcu,    ProvPpm,     ProvEeprom, ProvImei,
                               ProvCobba,  ProvSeccode, ProvSerial,  ProvOutput, ProvReadCobba,
                               ProvBuild};
-      const Control stab[] = {SvcImei,  SvcCobba, SvcMsid,   SvcFlashCrc, SvcSimlock,
-                              SvcVerifyOnly, SvcFbus, SvcReadCobba, SvcRead, SvcWrite};
+      const Control stab[] = {SvcImei,  SvcCobba,    SvcMsid, SvcFlashCrc, SvcSimlock,
+                              SvcVerifyOnly, SvcFbus, SvcReset, SvcReadCobba, SvcRead, SvcWrite};
       const Control* tab = modal == Modal::Provision ? ptab : stab;
-      const int n = int(sizeof(ptab) / sizeof(ptab[0]));
+      const int n = modal == Modal::Provision ? int(sizeof(ptab) / sizeof(ptab[0]))
+                                               : int(sizeof(stab) / sizeof(stab[0]));
       int pos = int(std::find(tab, tab + n, focus) - tab);
       if (pos == n) pos = shift ? 0 : -1;
       setFocus(tab[(pos + (shift ? -1 : 1) + n) % n]);

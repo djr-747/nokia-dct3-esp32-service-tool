@@ -172,6 +172,26 @@ void fbusReadImei(FbusSession& s, ServiceResult& result) {
     result.imei15.assign(reinterpret_cast<const char*>(reply.data() + 4), 15);
 }
 
+void fbusReadOriginalImei(FbusSession& s, ServiceResult& result) {
+  const std::array<uint8_t, 4> cmd = {0x00, 0x01, 0xCC, 0x01};
+  auto reply = s.exchange(0x40, View(cmd), 0x40);
+  if (reply.size() >= 5 + 15)
+    result.originalImei.assign(reinterpret_cast<const char*>(reply.data() + 5), 15);
+}
+
+void fbusWriteOriginalImei(FbusSession& s, std::string_view imei15,
+                           const std::function<void(const std::string&)>& say) {
+  require(imei15.size() == 15, "Original IMEI must have 15 digits");
+  Bytes payload = {0x00, 0x01, 0xCD, 0x01};
+  for (char c : imei15) {
+    require(c >= '0' && c <= '9', "Original IMEI must have 15 digits");
+    payload.push_back(uint8_t(c - '0'));
+  }
+  say("FBUS write original IMEI (CD/01)");
+  const auto reply = s.exchange(0x40, View(payload), 0x40);
+  require(reply.size() >= 3 && reply[2] == 0xCD, "Malformed original IMEI write reply");
+}
+
 void fbusWriteSecurity(FbusSession& s, uint8_t cmd, View data, View after = {}) {
   const auto frame = mbusSecurity(cmd, data, 0, s.selector, after);
   auto parsed = parseMbusFrame(View(frame));
@@ -198,7 +218,12 @@ void fbusWriteAndVerify(FbusSession& s, const ProvisionIdentity* id,
       std::copy(id->imei.begin(), id->imei.end(), data.begin());
       std::copy(id->imeiBcd.begin(), id->imeiBcd.end(), data.begin() + 12);
       data[19] = s.selector == 0x57 ? 0x73 : 0xFF;
-      fbusWriteSecurity(s, 0xB6, View(data));
+      if (s.selector == 0x75) {
+        const std::array<uint8_t, 1> suffix = {0xFF};
+        fbusWriteSecurity(s, 0xB6, View(data), View(suffix));
+      } else {
+        fbusWriteSecurity(s, 0xB6, View(data));
+      }
       settle();
     }
     if (options.writeFaid) {
@@ -218,6 +243,10 @@ void fbusWriteAndVerify(FbusSession& s, const ProvisionIdentity* id,
           const std::array<uint8_t, 2> suffix = {0xFF, slot};
           fbusWriteSecurity(s, 0xBA, View(data), View(suffix));
         }
+      } else if (s.selector == 0x75) {
+        std::copy(id->lock2.begin(), id->lock2.end(), data.begin() + 12);
+        const std::array<uint8_t, 1> suffix = {0xFF};
+        fbusWriteSecurity(s, 0xBA, View(data), View(suffix));
       } else {
         std::copy(id->lock2.begin(), id->lock2.end(), data.begin() + 12);
         fbusWriteSecurity(s, 0xBA, View(data));
@@ -230,6 +259,15 @@ void fbusWriteAndVerify(FbusSession& s, const ProvisionIdentity* id,
   result.verified = result.imei15 == expectedImei;
   require(result.verified, "Phone did not report the requested IMEI " + std::string(expectedImei) +
                                " (got " + (result.imei15.empty() ? "(none)" : result.imei15) + ")");
+  if (!options.verifyOnly && options.writeImei) {
+    fbusWriteOriginalImei(s, expectedImei, say);
+    say("FBUS verify original IMEI (CC/01)");
+    fbusReadOriginalImei(s, result);
+    result.originalVerified = result.originalImei == expectedImei;
+    require(result.originalVerified,
+            "Phone did not report the requested original IMEI " + std::string(expectedImei) +
+                " (got " + (result.originalImei.empty() ? "(none)" : result.originalImei) + ")");
+  }
   fbusDisable(s);
   if (!options.verifyOnly && options.resetSettings) {
     say("FBUS reset UI settings (65/08)");
@@ -321,6 +359,8 @@ ServiceResult readFbusServiceIdentity(ServiceLink& link, const ServiceOptions& o
   fbusReadMsid(s, result, nullptr, say);
   say("FBUS read IMEI (66)");
   fbusReadImei(s, result);
+  say("FBUS read original IMEI (CC/01)");
+  fbusReadOriginalImei(s, result);
   result.verified = !result.imei15.empty();
   fbusDisable(s);
   return result;

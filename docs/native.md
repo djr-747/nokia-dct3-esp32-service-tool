@@ -1,4 +1,4 @@
-# DCT3 Flasher 0.2.1
+# DCT3 Flasher 0.2.2
 
 The Linux and Windows desktops share a C++20 programming engine with the
 CLI. The flasher uses the MAD2 boot ROM. It works without a stock firmware
@@ -148,6 +148,7 @@ and generate a filename. The CLI requires a filename for a single file.
 | MCU + PPM | `--scope program` | Default. Replace program content and preserve the model's settings range. |
 | MCU only | `--scope mcu` | Stop at the installed PPM marker. |
 | PPM only | `--scope ppm` | Start at the installed marker and stop before settings. |
+| EEPROM only | `--scope eeprom` | Replace only the in-flash settings/EEPROM partition. Accepts the split `settings-*.bin` partition or a full image. Requires `--overwrite-eeprom` before a write. |
 | Raw at address | `--scope raw --start HEX` | Overlay exactly one binary. Omitting the start in the CLI uses 200000. |
 | Full flash | `--scope full` | Replace every byte from an exact-size flat image. With addressed FIASCO, include supplied settings records and retain unsupplied settings. |
 | Erase range | `--scope blank --start HEX --end HEX` | Set the selected bytes to FF and reconstruct neighbouring data. Supply no image. |
@@ -318,18 +319,28 @@ provisioning records rather than external Windows tools.
 `dct3 service` reads the security-record selector advertised by the
 handset (`64/02` on MBUS and the FBUS enable reply): `0x4F` for the older
 NokTool and Rolis exchange, `0x57` for the 8210 v5.31 exchange used by
-EepromTool, and `0x7E` on the 5210 v5.40 path. `B4` MSID read, `B6`
-IMEI write, `B8` FAID write and `BA` SIMlock write all use that selector,
-and the tool checks both the reply status and the selector echo.
-`--verify-only` reads and checks the IMEI without writing; `--simlock`
-includes `BA`. For selectors `0x57` and `0x7E`, `BA` writes all ten EEPROM
-pair slots with the `ff 01..ff 0a` suffix and carries the canonical ROM6
-SIMlock-2 record; for `0x4F`, one `BA` frame is used. The 5210 physically
-rejects the generic single `BA` frame with status `0`; its ten-slot form
-is accepted. The service write order is `B6` IMEI, `B8` FAID, then `BA`
-SIMlock. On a physical bridge use `--power button` when the handset is
-already powered on, or `--power charger` with a battery attached for a
-charger-started service session.
+EepromTool, `0x7E` on the 5210 v5.40 path, and `0x75` on the 8250 v6.04
+service exchange. `B4` MSID read, `B6` IMEI write, `B8` FAID write
+and `BA` SIMlock write all use that selector, and the tool checks both the
+reply status and the selector echo. On selector `0x75`, `B6` carries an
+extra `0xFF` after the security-record checksum; without it the IMEI does
+not commit. `--verify-only` reads and checks the IMEI without writing;
+`--simlock` includes `BA`. `--power-off` sends the MBUS `CE/1D 00 04 00 00`
+phone-test power-down command (also available from the desktop **Phone**
+menu). Charger-mode flash starts use it automatically if the station reports
+`ERR not_rest`, so an already-powered handset can be turned off before the
+next flash operation. For selectors `0x57` and `0x7E`, `BA` writes
+all ten EEPROM pair slots with the `ff 01..ff 0a` suffix and carries the
+canonical ROM6 SIMlock-2 record; for `0x4F`, one `BA` frame is used. The
+5210 physically rejects the generic single `BA` frame with status `0`;
+its ten-slot form is accepted. The service write order is `B6` IMEI,
+`B8` FAID, `BA` SIMlock, `66` IMEI verify, then `CD/01` original IMEI and
+`CC/01` readback. `CD/01` carries the 15 IMEI digits as numeric byte
+values (`3,5,0,...`), matching the 8250 service protocol. The final
+`65/08` UI settings reset is optional with `--no-reset` (or the desktop
+**Reset settings** checkbox). On a physical bridge use `--power button`
+when the handset is already powered on, or `--power charger` with a
+battery attached for a charger-started service session.
 
 For MBUS and FBUS writes, a full `B4` MSID supplies the COBBA serial,
 flash seed and free hash automatically. `--cobba`, `--msid` and

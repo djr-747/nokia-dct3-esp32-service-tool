@@ -17,7 +17,8 @@ RamImage writerImage(const Model& m, uint32_t id, uint8_t (&buf)[PackedWriter::L
           "Resident image reconstruction failed");
   return result;
 }
-constexpr unsigned PUP = 0x20019, hello = 0x52533031, readOp = 0x52454144, stopOp = 0x53544f50;
+constexpr unsigned PUP = 0x20019, hello = 0x52533031, readOp = 0x52454144,
+                   stopOp = 0x53544f50, powerOp = 0x504f5745;
 void uc(uc_err e) { require(e == UC_ERR_OK, uc_strerror(e)); }
 #include "bt2_bus.hpp"
 struct Step {
@@ -34,6 +35,7 @@ struct Wire {
   uint8_t cfg = 0, expectedCfg = 0;
   bool high = true, invalid = false, legacy = false, split = false, api = false;
   bool b3Write = false, vpp = false, ctrl2Selected = false;
+  bool stopPowerOff = false, poweredOff = false;
   unsigned pending = 0, commandAddress = 0, eraseCount = 0, wordCount = 0;
   unsigned errorStatus = 0, switches = 0;
   uint32_t command(uint32_t op, uint32_t arg, uint32_t lcd, size_t expected, View data = {}) {
@@ -210,8 +212,14 @@ void observe(uc_engine* arm, uc_mem_type type, uint64_t a, int n, int64_t val, v
     ++b.switches;
   } else if (a == 0x20003)
     b.kicks.push_back(uint8_t(val));
-  else if (a == (b.legacy ? 0x2002a : 0x2002c))
+  else if (a == (b.legacy ? 0x2002a : 0x2002c)) {
     b.ccont.push_back(uint8_t(val));
+    if (b.stopPowerOff && b.index == b.steps.size() && val == 0 &&
+        b.ccont.size() >= 2 && b.ccont[b.ccont.size() - 2] == 0x28) {
+      b.poweredOff = true;
+      uc_emu_stop(arm);
+    }
+  }
   else if (a == (b.legacy ? 0x20028 : 0x2002d))
     b.cfg = uint8_t(val);
   else if (a == (b.legacy ? 0x2002b : 0x2002e)) {
@@ -232,7 +240,8 @@ void observe(uc_engine* arm, uc_mem_type type, uint64_t a, int n, int64_t val, v
              a != (b.legacy ? 0x20028 : 0x2002d))
     b.invalid = true;
   if (a == b.lightRegister && (val & b.lightMask)) ++b.led;
-  if (b.invalid || b.index == b.steps.size()) uc_emu_stop(arm);
+  if (b.invalid || (b.index == b.steps.size() && (!b.stopPowerOff || b.poweredOff)))
+    uc_emu_stop(arm);
 }
 
 #include "eeprom_bus.hpp"
@@ -278,11 +287,12 @@ void testInternalRead(const Model& m, RamImage image, bool rejected = false) {
               be(b.steps[2].output, 4) == stopOp, "API NOR data, CRC, bank restore or STOP");
 }
 void run(const Model& m, const Chip* chip, bool dark = false, bool corrupt = false,
-         int clock = -1) {
+         int clock = -1, bool powerDown = false) {
   uint8_t writer[PackedWriter::Limit];
   auto image = chip ? writerImage(m, chip->id, writer) : residentReaderFor(m);
   require(image.data && image.size <= 8192, "Missing RS01 code");
   Wire b;
+  b.stopPowerOff = powerDown;
   if (clock >= 0) b.steps.front().length = 20;
   const auto p = m.panel;
   b.legacy = p == Panel::Legacy;
@@ -300,7 +310,7 @@ void run(const Model& m, const Chip* chip, bool dark = false, bool corrupt = fal
   uint32_t job = 0;
   if (chip) job = b.command(0x43334231, unsigned(packet.size()), dark ? 0 : 0x04006401, 28, packet);
   auto last = b.command(readOp, Base + Page, dark ? 0 : 0x07326401, 4108);
-  auto close = b.command(stopOp, 0, 0, 8);
+  auto close = b.command(powerDown ? powerOp : stopOp, 0, 0, 8);
   if (corrupt) {
     b.steps[1].input[9] ^= 1;
     b.steps.resize(2);
@@ -364,7 +374,9 @@ void run(const Model& m, const Chip* chip, bool dark = false, bool corrupt = fal
   Bytes expectedCcont, expectedKicks;
   auto watchdog = [&](uint8_t value) {
     append(expectedCcont, Bytes{0x28, value});
-    expectedKicks.push_back(value);
+    // A zero value is a CCONT power-off request; the ASIC watchdog is not
+    // loaded with zero (that resets the MAD on hardware).
+    if (value) expectedKicks.push_back(value);
   };
   auto supplyWrite = [&](uint8_t reg, uint8_t value) {
     append(expectedCcont, Bytes{uint8_t(reg << 3), value});
@@ -395,8 +407,10 @@ void run(const Model& m, const Chip* chip, bool dark = false, bool corrupt = fal
     supplyWrite(7, 0x00);
   }
   for (unsigned i = 1; i < b.index - 1; ++i) watchdog(0x31);
+  if (powerDown) watchdog(0);
   require(b.kicks == expectedKicks, "Missing CTSI watchdog service");
   require(b.ccont == expectedCcont, "Bad watchdog register or value");
+  require(!powerDown || b.poweredOff, "Explicit powerdown did not request CCONT power-off");
   auto match = [&](size_t idx, unsigned offset, uint32_t check) {
     Bytes result;
     add32(result, check);
@@ -413,7 +427,9 @@ void run(const Model& m, const Chip* chip, bool dark = false, bool corrupt = fal
     batch.validate(View(b.steps[2].output).subspan(4));
   }
   match(b.index - 2, Page, last);
-  require(be(b.steps.back().output) == close && be(b.steps.back().output, 4) == stopOp, "Bad exit");
+  require(be(b.steps.back().output) == close &&
+              be(b.steps.back().output, 4) == (powerDown ? powerOp : stopOp),
+          "Bad exit");
   unsigned width =
       p == Panel::Wide || p == Panel::Mirror96 || p == Panel::Navi || p == Panel::Business ? 96
                                                                                            : 84;
@@ -734,6 +750,7 @@ int main() {
     run(modelOf("8210"), &chipOf("008988C2"), true);
     run(modelOf("8210"), &chipOf("008988C2"), false, true);
     for (int clock : {0, 1, 3, 15}) run(modelOf("8210"), &chipOf("008988C2"), true, false, clock);
+    run(modelOf("8210"), &chipOf("008988C2"), false, false, -1, true);
     run(modelOf("8210"), nullptr, false, false, 2);
     runXfer(modelOf("6110"), chipOf("00898892"), true);
     runXfer(modelOf("8210"), chipOf("008988C2"));

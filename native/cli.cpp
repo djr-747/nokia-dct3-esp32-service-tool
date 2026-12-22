@@ -36,8 +36,10 @@ Offline
             [-o FILE] [--flash-crc HEX] [--seccode 12345] [--serial 9CHAR]
   cobba --port PORT --model M [--power charger|button]
   service --port PORT --model M --imei IMEI [--cobba HEX] [--flash-crc HEX] [--simlock]
-          [--verify-only] [--power charger|button] [--bus mbus|fbus]
+          [--no-reset] [--verify-only] [--power charger|button] [--bus mbus|fbus]
   service --port PORT --model M --read [--power charger|button] [--bus mbus|fbus]
+  service --port PORT --model M --power-off [--power charger|button]
+          Send MBUS phone power-down (CE/1D) and exit
 
 )"
 #ifndef _WIN32
@@ -61,6 +63,7 @@ Flash options
   --chip ID         Offline geometry, e.g. 008988C2. Pair selects its own ID.
   --scope program   Replace MCU + PPM and preserve settings (default)
           mcu|ppm   Use the actual installed PPM marker
+          eeprom    Replace only the in-flash EEPROM/settings partition
           raw       Place one binary at --start
           blank     Set --start through --end to FF, rebuild neighbours
           full      Exact full dump. Requires approval if EEPROM changes
@@ -166,7 +169,7 @@ const std::map<std::string, std::string> allowed = {
     {"bridge", "port bus tty link echo"},
 #endif
     {"eeprom", ""},
-    {"service", "port power model imei cobba msid flash-crc simlock verify-only read bus"},
+    {"service", "port power model imei cobba msid flash-crc simlock no-reset verify-only read power-off bus"},
     {"status", "port"},
     {"pulse", "port power ms"},
     {"id", "port power model bt2"},
@@ -310,8 +313,16 @@ Options parse(const std::vector<std::string>& args) {
       o.verifyOnly = true;
       continue;
     }
+    if (key == "no-reset") {
+      o.resetSettings = false;
+      continue;
+    }
     if (key == "read") {
       o.readService = true;
+      continue;
+    }
+    if (key == "power-off") {
+      o.powerOffService = true;
       continue;
     }
     require(++i < args.size() && !args[i].empty(), "Missing value for " + arg);

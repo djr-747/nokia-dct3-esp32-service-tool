@@ -2,10 +2,12 @@
 #include "link.hpp"
 
 namespace dct3 {
-inline constexpr char Version[] = "DCT3 Flasher 0.2.1";
-inline constexpr const char* ScopeNames[] = {"program", "mcu", "ppm", "raw", "full", "blank"};
-inline constexpr const char* ScopeLabels[] = {"MCU + PPM",      "MCU only",   "PPM only",
-                                              "Raw at address", "Full flash", "Erase range"};
+inline constexpr char Version[] = "DCT3 Flasher 0.2.2";
+inline constexpr const char* ScopeNames[] = {"program", "mcu", "ppm", "eeprom",
+                                             "raw",     "full", "blank"};
+inline constexpr const char* ScopeLabels[] = {"MCU + PPM",      "MCU only",     "PPM only",
+                                              "EEPROM only",    "Raw at address", "Full flash",
+                                              "Erase range"};
 struct Options {
   std::string command = "gui", eepromAction;
   Request request;
@@ -27,6 +29,7 @@ struct Options {
   fs::path tty, portLink;
   unsigned pulseMs = 0;
   bool detailed = false, stay = false, simlock = false, verifyOnly = false, readService = false;
+  bool resetSettings = true, powerOffService = false;
   bool fast = false, verify = true, verifySpecified = false;
 };
 struct Review {

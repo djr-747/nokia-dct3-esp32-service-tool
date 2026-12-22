@@ -45,7 +45,7 @@ void rewindExpected(const Bytes& sectorFirst) {
   failAtBatch = -1;
 }
 size_t cursor = 0;
-unsigned setupCalls = 0, readzCalls = 0, jobzCalls = 0, setupAfterSent = 0;
+unsigned setupCalls = 0, readzCalls = 0, jobzCalls = 0, setupAfterSent = 0, powerdowns = 0;
 bool delayNextReadx = false;
 unsigned badReadAt = ~0u;
 bool xferSetupDone = false;
@@ -274,8 +274,11 @@ void executeWire() {
     append(returned, result);
     ++jobzCalls;
   } else {
-    require(cmd == 0x53544f50 && arg == unsigned(manualStart) && !lcd && commandBytes.size() == 24,
-            "Unexpected stop");
+    const bool stopOk = cmd == 0x53544f50 && arg == unsigned(manualStart);
+    const bool powerOk = cmd == 0x504f5745 && arg == 0;
+    require((stopOk || powerOk) && !lcd && commandBytes.size() == 24,
+            "Unexpected stop or powerdown");
+    if (powerOk) ++powerdowns;
     add32(returned, cmd);
   }
   commandBytes.clear();

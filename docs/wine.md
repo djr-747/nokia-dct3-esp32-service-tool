@@ -86,7 +86,10 @@ WINEPREFIX="$HOME/.wine-nokia" wine "/path/to/service-tool.exe"
 5. Select COM3 and MBUS in the Windows tool. Start with a read such as
    phone information. The bridge forwards traffic in both directions.
    A write command from the Windows tool reaches the handset without
-   the native flasher's backup or confirmation checks.
+   the native flasher's backup or confirmation checks. To log frames
+   for debugging, set `DCT3_BRIDGE_TRACE=/path/to/trace.log` when
+   starting the bridge. Each TX/RX byte is logged as hex, with the
+   single-wire echo omitted from the phone-to-tool direction.
 6. Close the Windows program. Press Ctrl+C in the bridge terminal. This
    closes the service UART, releases the USB port and removes the
    temporary link. To test FBUS, restart with `--bus fbus` and choose

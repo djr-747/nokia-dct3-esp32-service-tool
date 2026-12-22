@@ -203,7 +203,7 @@ Plan plan(const Chip& chip, View current, View target, uint32_t settings, uint32
 }
 bool scopeTouchesSettings(const Model& m, Scope scope, uint32_t start, uint32_t end) {
   if (!m.settings) return false;
-  if (scope == Scope::Full) return true;
+  if (scope == Scope::Full || scope == Scope::Eeprom) return true;
   if (scope == Scope::Program || scope == Scope::Mcu || scope == Scope::Ppm) return false;
   require(start >= Base && start < end && end <= m.end(), "Invalid flash range");
   return end > m.settings && start < m.end();
@@ -232,6 +232,12 @@ Plan fastPlan(const Model& m, const Chip& chip, View target, Scope scope, uint32
       lo = ppmStart(m, target);
       hi = m.preserve();
       require(lo > Base && lo < hi, "PPM marker outside program area");
+      break;
+    case Scope::Eeprom:
+      require(m.settings && m.end() > m.settings,
+              "This model has no in-flash EEPROM partition");
+      lo = m.settings;
+      hi = m.end();
       break;
     case Scope::Range:
     case Scope::Erase:

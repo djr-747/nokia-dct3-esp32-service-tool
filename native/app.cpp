@@ -281,6 +281,23 @@ void serviceCommand(const Options& o, const Observer& obs) {
   auto port = openPort(o.request.port);
   const bool charger = o.request.power == Power::Charger;
   const ServiceBus bus = o.bus == "fbus" ? ServiceBus::Fbus : ServiceBus::Mbus;
+  if (o.powerOffService) {
+    require(bus == ServiceBus::Mbus, "MBUS power down needs --bus mbus");
+    // In charger mode boot the handset on the relay, then release the
+    // charger before sending CE/1D so the power-down is not undone by VCHAR.
+    if (charger) {
+      { BridgeServiceLink boot(*port, true, 4000, ServiceBus::Mbus); }
+      port->pause(1000);
+    }
+    BridgeServiceLink link(*port, false, 0, ServiceBus::Mbus);
+    ServiceOptions options;
+    options.timeoutMs = 1000;
+    auto log = [&](const std::string& line) { obs.say(line); };
+    auto result = runServicePowerDown(link, options, log);
+    obs.say(result.powerDownSent ? "Phone power down sent (MBUS CE/1D)"
+                                 : "No MBUS service reply; phone may already be off.");
+    return;
+  }
   BridgeServiceLink link(*port, charger, charger ? 4000 : 0, bus);
   if (o.readService) {
     ServiceOptions options;
@@ -288,9 +305,11 @@ void serviceCommand(const Options& o, const Observer& obs) {
     auto result = bus == ServiceBus::Fbus ? readFbusServiceIdentity(link, options, log)
                                           : readServiceIdentity(link, options, log);
     obs.say("Phone IMEI " + result.imei15 +
+            (result.originalImei.empty() ? "" : "  Original IMEI " + result.originalImei) +
             (result.cobba[0] || result.cobba[1] || result.cobba[2] || result.cobba[3]
                  ? "  COBBA " + encode(View(result.cobba.data(), result.cobba.size())) +
-                       "  MSID " + encode(View(result.msid.data(), result.msid.size()))
+                       "  MSID " + encode(View(result.msid.data(), result.msid.size())) +
+                       "  Flash CRC " + encode(View(result.flashCrc.data(), result.flashCrc.size()))
                  : "  MSID unavailable"));
     return;
   }
@@ -325,6 +344,7 @@ void serviceCommand(const Options& o, const Observer& obs) {
   ServiceOptions options;
   options.verifyOnly = o.verifyOnly;
   options.writeSimlock = o.simlock;
+  options.resetSettings = o.resetSettings;
   auto log = [&](const std::string& line) { obs.say(line); };
   const auto result = bus == ServiceBus::Fbus
                           ? runFbusServiceProvision(link, m, o.imei, cobbaView, crcView,
@@ -332,8 +352,10 @@ void serviceCommand(const Options& o, const Observer& obs) {
                           : runServiceProvision(link, m, o.imei, cobbaView, crcView, hashView,
                                                 options, log);
   obs.say("Service IMEI " + result.imei15 +
+          (result.originalImei.empty() ? "" : "  Original IMEI " + result.originalImei) +
           (result.haveMsid
-               ? "  MSID " + encode(View(result.msid.data(), result.msid.size()))
+               ? "  MSID " + encode(View(result.msid.data(), result.msid.size())) +
+                     "  Flash CRC " + encode(View(result.flashCrc.data(), result.flashCrc.size()))
                : "  MSID unavailable") +
           (result.resetSent ? "  settings reset sent" : ""));
 }

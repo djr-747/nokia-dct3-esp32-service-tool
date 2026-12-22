@@ -51,7 +51,8 @@ enum {
   SETUP = 0x53555450,
   READX = 0x52445831,
   BATCHX = 0x43334258,
-  STOP = 0x53544f50
+  STOP = 0x53544f50,
+  POWER = 0x504f5745
 };
 struct Command {
   uint32_t magic, sequence, op, value, lcd, check;
@@ -109,7 +110,10 @@ static int ccont_write(uint8_t reg, uint8_t value) {
   if (!gensio_idle()) return 0;
   IO(CFG) = 0x25;
   if (!gensio_ready()) return 0;
-  if (reg == 5) IO(0x03) = value;
+  // A non-zero value mirrors the watchdog feed to the CTSI/ASIC timer.
+  // Writing 0 there only resets the MAD (it does not cut power), so leave
+  // the ASIC watchdog intact for a CCONT-only power-off.
+  if (reg == 5 && value) IO(0x03) = value;
   IO(CCONT) = reg << 3;
   // The stock driver waits for the GENSIO command phase to finish before
   // writing the data phase. Under stock BusC wait states the second write is
@@ -495,16 +499,18 @@ void service(void) {
 #if !defined(DCT3_EEPROM) && !defined(DCT3_API)
     lcd_info = q.lcd;
 #endif
-    if (q.op == STOP && q.value <= 1 && !q.lcd) {
+    if ((q.op == STOP && q.value <= 1 && !q.lcd) ||
+        (q.op == POWER && q.value == 0 && !q.lcd)) {
 #if !defined(DCT3_EEPROM) && !defined(DCT3_API)
       lcd_finish();
 #endif
       IO(0x19) = 0;
       reply(q.check);
-      reply(STOP);
-      // Charger-only handsets lose power when the ESP releases its relay.
-      // In button mode request the normal CCONT power-off after the reply.
-      if (q.value) watchdog(0);
+      reply(q.op);
+      // STOP with value 1 and an explicit POWER command both request the
+      // normal CCONT power-off after the reply. The station releases the
+      // charger relay before sending POWER so VCHAR cannot wake it again.
+      if (q.op == POWER || q.value) watchdog(0);
       return;
     }
 #ifdef DCT3_EEPROM

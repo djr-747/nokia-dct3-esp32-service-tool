@@ -192,6 +192,27 @@ void readImei(ServiceSession& s, ServiceResult& result) {
     result.imei15.assign(reinterpret_cast<const char*>(verify.payload.data() + 4), 15);
 }
 
+void readOriginalImei(ServiceSession& s, ServiceResult& result) {
+  const auto reply = s.command(0xCC, 0x01, true, {}, 0xCC);
+  if (reply.payload.size() >= 5 + 15) {
+    result.originalImei.assign(reinterpret_cast<const char*>(reply.payload.data() + 5), 15);
+  }
+}
+
+void writeOriginalImei(ServiceSession& s, std::string_view imei15,
+                       const std::function<void(const std::string&)>& say) {
+  require(imei15.size() == 15, "Original IMEI must have 15 digits");
+  std::array<uint8_t, 15> data{};
+  for (size_t i = 0; i < data.size(); ++i) {
+    require(imei15[i] >= '0' && imei15[i] <= '9', "Original IMEI must have 15 digits");
+    data[i] = uint8_t(imei15[i] - '0');
+  }
+  say("Write original IMEI (CD/01)");
+  const auto reply = s.command(0xCD, 0x01, true, View(data), 0xCD);
+  require(reply.payload.size() >= 3 && reply.payload[2] == 0xCD,
+          "Malformed original IMEI write reply");
+}
+
 void requireSecurityAck(const MbusParsed& reply, uint8_t expectedCmd, uint8_t selector,
                         const char* what) {
   require(reply.payload.size() >= 4 && reply.payload[2] == expectedCmd,
@@ -246,6 +267,13 @@ void serviceWriteAndVerify(ServiceSession& s, const ProvisionIdentity* id,
           const auto reply = s.security(0xBA, View(data), View(suffix));
           requireSecurityAck(reply, 0xBB, s.selector, "SIMlock write");
         }
+      } else if (s.selector == 0x75) {
+        // The 8250 v6.04 service exchange uses the trailing 0xFF after the
+        // checksum; a second plain frame is rejected as a duplicate.
+        std::copy(id->lock2.begin(), id->lock2.end(), data.begin() + 12);
+        const std::array<uint8_t, 1> suffix = {0xFF};
+        const auto reply = s.security(0xBA, View(data), View(suffix));
+        requireSecurityAck(reply, 0xBB, s.selector, "SIMlock write");
       } else {
         std::copy(id->lock2.begin(), id->lock2.end(), data.begin() + 12);
         const auto reply = s.security(0xBA, View(data));
@@ -261,8 +289,16 @@ void serviceWriteAndVerify(ServiceSession& s, const ProvisionIdentity* id,
       // EepromTools' 0x57 B6 frame uses 0x73 in the trailing data byte;
       // the firmware keeps the BCD pad as 0xFF in the identity block.
       data[19] = s.selector == 0x57 ? 0x73 : 0xFF;
-      const auto reply = s.security(0xB6, View(data));
-      requireSecurityAck(reply, 0xB7, s.selector, "IMEI write");
+      if (s.selector == 0x75) {
+        // The 8250 v6.04 (NSM-3D) service exchange appends 0xFF after the
+        // security-record checksum on B6; the shorter frame does not commit.
+        const std::array<uint8_t, 1> suffix = {0xFF};
+        const auto reply = s.security(0xB6, View(data), View(suffix));
+        requireSecurityAck(reply, 0xB7, s.selector, "IMEI write");
+      } else {
+        const auto reply = s.security(0xB6, View(data));
+        requireSecurityAck(reply, 0xB7, s.selector, "IMEI write");
+      }
       settle();
     };
     auto writeFaid = [&] {
@@ -281,6 +317,16 @@ void serviceWriteAndVerify(ServiceSession& s, const ProvisionIdentity* id,
   result.verified = result.imei15 == expectedImei;
   require(result.verified, "Phone did not report the requested IMEI " + std::string(expectedImei) +
                                " (got " + (result.imei15.empty() ? "(none)" : result.imei15) + ")");
+
+  if (!options.verifyOnly && options.writeImei) {
+    writeOriginalImei(s, expectedImei, say);
+    say("Verify original IMEI (CC/01)");
+    readOriginalImei(s, result);
+    result.originalVerified = result.originalImei == expectedImei;
+    require(result.originalVerified,
+            "Phone did not report the requested original IMEI " + std::string(expectedImei) +
+                " (got " + (result.originalImei.empty() ? "(none)" : result.originalImei) + ")");
+  }
 
   if (!options.verifyOnly && options.resetSettings) {
     say("Reset UI settings (65/08)");
@@ -371,7 +417,39 @@ ServiceResult readServiceIdentity(ServiceLink& link, const ServiceOptions& optio
   readMsid(s, result, nullptr, say);
   say("Read IMEI (66)");
   readImei(s, result);
+  say("Read original IMEI (CC/01)");
+  readOriginalImei(s, result);
   result.verified = !result.imei15.empty();
+  return result;
+}
+
+ServiceResult runServicePowerDown(ServiceLink& link, const ServiceOptions& options,
+                                  const std::function<void(const std::string&)>& log) {
+  ServiceSession s{link, {}, 0, options.timeoutMs, log};
+  auto say = [&](const std::string& text) {
+    if (log) log(text);
+  };
+  ServiceResult result;
+  try {
+    // The 8250 service prologue precedes 64/02 with 64/01 ("enable extended commands") on this
+    // generation before issuing test/service requests.
+    s.link.wake();
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    const auto enableFrame = mbusCommand(0x64, 0x01, true, {}, s.seq);
+    s.link.write(View(enableFrame));
+    (void)s.waitReply(0x40, 0x64);
+    runPrologue(s, result, say);
+  } catch (const Error& e) {
+    say(std::string("No MBUS service reply before power down: ") + e.what());
+    return result;
+  }
+  say("Power down (CE/1D 00 04 00 00)");
+  const std::array<uint8_t, 4> arg = {0x00, 0x04, 0x00, 0x00};
+  const auto frame = mbusCommand(0xCE, 0x1D, true, View(arg), s.seq);
+  s.link.write(View(frame));
+  // The handset may switch off before replying. Do not require a reply.
+  (void)s.link.read(300);
+  result.powerDownSent = true;
   return result;
 }
 

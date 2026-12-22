@@ -117,6 +117,7 @@ enum Control {
   Stay,
   Provision,
   Service,
+  PowerOffPhone,
   SerialMemoryMenu,
   EeRead,
   EeBackup,
@@ -149,6 +150,7 @@ enum Control {
   SvcSimlock,
   SvcVerifyOnly,
   SvcFbus,
+  SvcReset,
   FastWrite,
   VerifyFull,
   CompressRead,
@@ -174,7 +176,7 @@ constexpr bool eepromInput(Control id) {
 enum class Modal { Closed, Popup, Browser, Question, Info, Provision, Service };
 struct Completion {
   std::string error, digest, review, sourceDigest;
-  std::string cobba, imei;
+  std::string cobba, imei, msid, flashCrc;
   fs::path provisioned;
   bool cobbaForService = false;
   bool overwrite = false;
@@ -187,7 +189,7 @@ struct ProvisionForm {
 };
 struct ServiceForm {
   std::string imei, cobba, msid, flashCrc;
-  bool simlock = false, verifyOnly = false, fbus = false;
+  bool simlock = false, verifyOnly = false, fbus = false, resetSettings = true;
 };
 struct Notice {
   std::string message;

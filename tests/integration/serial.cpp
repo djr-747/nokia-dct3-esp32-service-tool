@@ -1112,6 +1112,7 @@ void runTests(const fs::path& dir, bool full, bool recovery) {
     identical(readbackTarget, readFile(dir / "fast-compress-read-result.fls"));
   }
   if (recovery) runPayloadRetries(dir);
+  require(powerdowns > 0, "Write completion did not request CCONT powerdown");
   std::cout << "PASS simulated UART, " << keys << " button starts, " << starts << " relay starts, "
             << reads << " page reads, " << sent << " verified batches, SHA-256 " << hash(image)
             << std::endl;

@@ -278,6 +278,30 @@ Bytes compose(const Model& m, View current, const std::vector<Bytes>& inputs,
     std::copy_n(raw.begin(), std::min<size_t>(raw.size(), m.preserve() - Base), out.begin());
     return out;
   }
+  if (target.scope == Scope::Eeprom) {
+    require(m.settings && m.end() > m.settings,
+            "This model has no in-flash EEPROM partition; use External EEPROM");
+    const uint32_t settingsStart = m.settings - Base;
+    const uint32_t settingsBytes = m.end() - m.settings;
+    if (raw.front() == 11 && !target.custom) {
+      auto records = addressed(m, inputs);
+      for (const auto& r : records)
+        require(r.start >= m.settings && r.end() <= m.end(),
+                "EEPROM scope accepts only settings-addressed records");
+      overlay(m, out, records, true);
+    } else {
+      require(inputs.size() == 1, "EEPROM scope needs one settings image");
+      if (raw.size() == m.size()) {
+        std::copy(raw.begin() + settingsStart, raw.end(), out.begin() + settingsStart);
+      } else {
+        require(raw.size() == settingsBytes,
+                "EEPROM image must contain the settings partition (" +
+                    hex(settingsBytes, 6) + " bytes) or a full flash image");
+        std::copy(raw.begin(), raw.end(), out.begin() + settingsStart);
+      }
+    }
+    return out;
+  }
   if (raw.front() == 11 && !target.custom) {
     auto records = addressed(m, inputs);
     auto tags = allMarkers(records);

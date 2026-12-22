@@ -7,14 +7,15 @@
 #include "../handset/board_option.h"
 namespace {
 constexpr uint32_t RS_MAGIC = 0x52533031, RS_READ = 0x52454144, RS_COBBA = 0x434f4242,
-                   RS_STOP = 0x53544f50, RS_SETUP = 0x53555450, RS_READX = 0x52445831,
-                   RS_BATCHX = 0x43334258;
+                   RS_STOP = 0x53544f50, RS_POWER = 0x504f5745, RS_SETUP = 0x53555450,
+                   RS_READX = 0x52445831, RS_BATCHX = 0x43334258;
 struct Resident {
   FamilyRequest f;
   uint32_t started = 0, sequence = 0;
   bool writing = false, eeprom = false, api = false;
   uint32_t eeNext = 0, eePass = 0;
 } live;
+bool powerDropping = false;
 // Upload finishes before NOR compression or I²C service starts.
 union ServiceBuffer {
   uint8_t frame[DCT3_XFER_HEADER + DCT3_XFER_MAX_RAW];
@@ -43,7 +44,7 @@ uint32_t receiveLoaded32(bool bootstrap = false) {
 
 bool running(esp_timer_handle_t timer) {
   return live.f.model && millis() - live.started < 7200000 && esp_timer_is_active(timer) &&
-         gpio_get_level(CHARGER) == !live.f.button;
+         (gpio_get_level(CHARGER) == !live.f.button || powerDropping);
 }
 
 // Re-arm only while the previous independent timer is still running. The
@@ -435,10 +436,34 @@ bool dispatchResident(char** args, unsigned n, esp_timer_handle_t timer) {
   if (!n) return false;
   if (!live.f.model) return n == 4 && !strcmp(args[0], "open") && startResident(args, timer);
   if (!running(timer)) return false;
-  if (n == 1 && !strcmp(args[0], "close")) {
-    if (!issue(timer, RS_STOP, live.f.button, 0) || receiveLoaded32() != RS_STOP) return false;
+  if (n >= 1 && !strcmp(args[0], "close")) {
+    bool power = false;
+    if (n == 2) {
+      if (!strcmp(args[1], "powerdown") || !strcmp(args[1], "power")) power = true;
+      else return false;
+    } else if (n != 1)
+      return false;
+    const uint32_t op = power ? RS_POWER : RS_STOP;
+    const uint32_t value = power ? 0u : (live.f.button ? 1u : 0u);
+    if (power) {
+      // Release the charger and let VCHAR decay before asking CCONT to power
+      // off; a live charger input can wake or reboot the handset immediately.
+      // Keep the station session valid across the command if a battery keeps
+      // the handset alive.
+      gpio_set_level(CHARGER, 0);
+      powerDropping = true;
+      delay(1000);
+    }
+    const bool sent = issue(timer, op, value, 0);
+    const bool ok = sent && receiveLoaded32() == op;
+    powerDropping = false;
+    if (!ok && !power) return false;
     clearPlan();
     live = Resident{};
+    if (power) {
+      const uint32_t since = millis();
+      while (pins() && millis() - since < 2000) delay(5);
+    }
     return endFamily(timer);
   }
   if (live.api && !live.eeprom && (n != 6 || strcmp(args[0], "read"))) return false;
@@ -492,7 +517,7 @@ void runResident(const char* input, esp_timer_handle_t timer) {
   }
   if (residentActive())
     Serial.printf("FAIL rs_command seq=%lu time=%lu errors=%u\n", live.sequence, age(), errors);
-  else
+  else if (n && strcmp(args[0], "open"))
     Serial.println("ERR rs_command");
   abortResident(timer);
 }

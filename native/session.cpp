@@ -1,4 +1,5 @@
 #include "link.hpp"
+#include "service.hpp"
 #include <algorithm>
 #include <array>
 #include <map>
@@ -432,6 +433,7 @@ void Session::restartResident(bool writing) {
 void Session::beginResident(bool writing, bool eeprom, bool refresh) {
   // Only retry a missed manual start. A different handset, unexpected
   // bootstrap response or explicit chip refusal must stop the operation.
+  bool triedPowerDown = false;
   for (unsigned attempt = 1;; ++attempt) {
     try {
       openResident(writing, eeprom, refresh);
@@ -441,6 +443,32 @@ void Session::beginResident(bool writing, bool eeprom, bool refresh) {
       obs.say("Button start failed (" + std::string(e.what()) + "). Retry " +
               to_string(attempt) + "/2.");
       dropResident();
+    } catch (const Error& e) {
+      if (!link.emulated() && request.power == Power::Charger && !triedPowerDown &&
+          std::string_view(e.what()).find("ERR not_rest") != std::string_view::npos &&
+          !obs.stopping()) {
+        triedPowerDown = true;
+        // Drain the station's follow-up error line from the rejected v3 open
+        // before opening the MBUS service bus.
+        for (unsigned drain = 0; drain < 3; ++drain) {
+          try {
+            (void)link.line(250);
+          } catch (const Error&) {
+            break;
+          }
+        }
+        obs.say("Phone is still powered. Sending MBUS power down (CE/1D) before restarting.");
+        BridgeServiceLink service(link, false, 0, ServiceBus::Mbus);
+        ServiceOptions options;
+        options.timeoutMs = 1000;
+        auto log = [&](const std::string& line) { obs.say(line); };
+        auto result = runServicePowerDown(service, options, log);
+        if (result.powerDownSent) {
+          link.pause(1200);
+          continue;
+        }
+      }
+      throw;
     }
   }
 }
@@ -603,9 +631,9 @@ void Session::kept(unsigned count) {
           "Unexpected resident sequence or charger state");
   sequence += count;
 }
-void Session::finish() {
+void Session::finish(bool powerDown) {
   if (!resident) return;
-  link.command("v3 close");
+  link.command(powerDown ? "v3 close powerdown" : "v3 close");
   auto closed = message();
   bool idle = true;
   if (closed != Done && closed.starts_with("DONE ")) {

@@ -2,6 +2,7 @@
 #include "eeprom.hpp"
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <sstream>
 #include <iomanip>
 
@@ -418,10 +419,16 @@ void Desktop::endTask(Completion result) {
     say(result.error, Red);
     progress = stopping ? "Stopped" : result.error;
     lastResult = stopping ? "Stopped" : "Error";
-  } else if (!result.cobba.empty()) {
-    provisionForm.cobba = result.cobba;
-    serviceForm.cobba = result.cobba;
-    say("COBBA " + result.cobba, Good);
+  } else if (!result.cobba.empty() || !result.imei.empty() || !result.msid.empty() ||
+             !result.flashCrc.empty()) {
+    if (!result.cobba.empty()) {
+      provisionForm.cobba = result.cobba;
+      serviceForm.cobba = result.cobba;
+      say("COBBA " + result.cobba, Good);
+    }
+    if (!result.imei.empty()) serviceForm.imei = result.imei;
+    if (!result.msid.empty()) serviceForm.msid = result.msid;
+    if (!result.flashCrc.empty()) serviceForm.flashCrc = result.flashCrc;
     percent = 100;
     progress = "Ready";
     lastResult = "Done";
@@ -444,11 +451,6 @@ void Desktop::endTask(Completion result) {
       progress = "Ready";
       lastResult = "Done";
     }
-  } else if (!result.imei.empty()) {
-    serviceForm.imei = result.imei;
-    percent = 100;
-    progress = "Ready";
-    lastResult = "Done";
   } else if (!result.packages.empty() && !stopping && !exitPending) {
     packages = std::move(result.packages);
     std::vector<Item> rows;
@@ -609,10 +611,13 @@ void Desktop::runService(bool write) {
     o.flashCrc = serviceForm.flashCrc;
     o.simlock = serviceForm.simlock;
     o.verifyOnly = serviceForm.verifyOnly;
+    o.resetSettings = serviceForm.resetSettings;
   }
-  modal = Modal::Closed;
-  owner = Nil;
-  setFocus(Nil);
+  if (write) {
+    modal = Modal::Closed;
+    owner = Nil;
+    setFocus(Nil);
+  }
   dirty = true;
   stopping = false;
   progress = write ? "Service identity write" : "Service identity read";
@@ -621,11 +626,22 @@ void Desktop::runService(bool write) {
   task = std::async(std::launch::async, [this, o] {
     Completion result;
     try {
-      std::string imei;
       Observer obs{
-          [this, &imei](const std::string& line) {
-            if (line.rfind("Phone IMEI ", 0) == 0) imei = line.substr(11, 15);
-            else if (line.rfind("Service IMEI ", 0) == 0) imei = line.substr(13, 15);
+          [this, &result](const std::string& line) {
+            const size_t imeiAt = line.rfind("Phone IMEI ", 0) == 0    ? 11
+                                  : line.rfind("Service IMEI ", 0) == 0 ? 13
+                                                                       : line.size();
+            if (imeiAt < line.size()) {
+              result.imei = line.substr(imeiAt, 15);
+              auto field = [&](const char* name, std::string& dst, size_t chars) {
+                auto pos = line.find(name);
+                if (pos != std::string::npos)
+                  dst = line.substr(pos + std::strlen(name), chars);
+              };
+              field("COBBA ", result.cobba, 8);
+              field("MSID ", result.msid, 26);
+              field("Flash CRC ", result.flashCrc, 8);
+            }
             emit({line});
           },
           [this](const std::string& label, uint32_t n, uint32_t total) {
@@ -633,7 +649,6 @@ void Desktop::runService(bool write) {
           },
           [this] { return stopping.load(); }};
       run(o, obs);
-      result.imei = imei;
     } catch (const std::exception& e) {
       result.error = e.what();
     }
@@ -734,6 +749,22 @@ void Desktop::doAction(Control id, int value) {
       setFocus(SvcImei);
       dirty = true;
       return;
+    case PowerOffPhone: {
+      require(!port.empty(), "Select a port");
+      require(!emulated(), "MBUS power-off needs a physical ESP32 bridge");
+      Options o = options;
+      o.command = "service";
+      o.request.port = port;
+      o.request.power = options.request.power;
+      o.request.model = options.request.model;
+      o.bus = "mbus";
+      o.powerOffService = true;
+      o.readService = false;
+      o.files.clear();
+      o.packageCode.clear();
+      launch(std::move(o), false);
+      return;
+    }
     case ProvBaseBrowse:
     case ProvMcuBrowse:
     case ProvPpmBrowse:
@@ -763,6 +794,9 @@ void Desktop::doAction(Control id, int value) {
       return;
     case SvcFbus:
       serviceForm.fbus = !serviceForm.fbus;
+      return;
+    case SvcReset:
+      serviceForm.resetSettings = !serviceForm.resetSettings;
       return;
     case FastWrite:
       options.fast = !options.fast;
@@ -924,6 +958,7 @@ void Desktop::doAction(Control id, int value) {
             "     and initial backup. Enable Verify for a complete readback.\n\n"
             "Flash > Provision image prepares a copy with the handset's identity.\n"
             "Phone > Service / identity uses MBUS or FBUS on a powered phone.\n"
+            "Phone > Power off phone (MBUS) sends the CE/1D power-down test.\n"
             "For an emulator with FLASHPORT=8210, choose Emulator and Detect.\n\n"
             "F2 ID    F3 Read    F4 Backup    F5 Plan    F6 Simulate    F7 Verify\n"
             "Drag over messages or click a status field. Ctrl+C copies the selection.\n"

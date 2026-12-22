@@ -660,8 +660,10 @@ void Desktop::paint(Canvas& c) {
     p.choice(x + 165, y + 8, SvcVerifyOnly, "Verify only", serviceForm.verifyOnly);
     p.choice(x + 320, y + 8, SvcFbus, "Use FBUS", serviceForm.fbus);
     y += 32;
+    p.choice(x, y + 8, SvcReset, "Reset settings (65/08)", serviceForm.resetSettings);
+    y += 32;
     p.word(x, y + 8,
-           clipped("Uses the selected port and power. Write sends B6/B8/BA and verifies 66.",
+           clipped("Uses the selected port and power. Write sends B6/B8/BA, verifies 66/CC and writes CD/01.",
                    right - x, c, Normal),
            Normal, Deep);
     p.word(x, y + 26,
@@ -672,7 +674,7 @@ void Desktop::paint(Canvas& c) {
            Normal, Deep);
     string svcHint =
         "COBBA and flash seed auto-derive from the handset's full B4 MSID; "
-        "the fields above are optional overrides. Write sends B6/B8/BA and verifies 66.";
+        "the fields above are optional overrides. Reset is optional.";
     p.word(x, y + 44,
            clipped(svcHint, right - x, c, Normal),
            Normal, Deep);

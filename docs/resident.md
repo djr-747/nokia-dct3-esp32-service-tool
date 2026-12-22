@@ -81,8 +81,14 @@ A failed exchange closes the current session. The host can start another
 one to repeat a failed read segment or rebuild the current sector during
 a fast write. In button mode the bridge cannot remove a fitted battery.
 On a normal close the handset service requests shutdown and the bridge
-checks that the lines have returned to rest. A host disconnect can require
-a manual switch-off on a battery-powered phone.
+checks that the lines have returned to rest. Flashing operations use the
+explicit resident `POWER` command (`v3 close powerdown`), which writes the
+CCONT watchdog register 05 as 0 after the reply so the handset powers off
+(the CTSI/ASIC watchdog I/O 0x03 is left untouched because writing 0 there
+resets the MAD instead of cutting power) even when a battery keeps it alive.
+The station drops the charger relay and waits one second for charger voltage
+to decay before sending the command, then waits for the lines to reach rest. A host disconnect can require a
+manual switch-off on a battery-powered phone.
 
 The [SRAM service](../firmware/handset/resident.c) writes `31` hex to CTSI
 and CCONT watchdog control during setup and before processing each checked

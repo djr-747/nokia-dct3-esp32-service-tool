@@ -3,6 +3,7 @@
 #include "service.hpp"
 #include <algorithm>
 #include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
@@ -75,6 +76,33 @@ struct Mapping {
       unlink(path.c_str());
   }
 };
+struct Trace {
+  FILE* file = nullptr;
+  Trace() = default;
+  Trace(const Trace&) = delete;
+  Trace& operator=(const Trace&) = delete;
+  ~Trace() {
+    if (file) fclose(file);
+  }
+  void open(const char* path) {
+    if (!path || !*path) return;
+    file = fopen(path, "w");
+    require(file != nullptr, std::string("Open bridge trace ") + path + ": " +
+                                    std::strerror(errno));
+  }
+  void tx(View data) {
+    if (!file) return;
+    for (uint8_t byte : data)
+      fprintf(file, "[mbus-bridge]   ->phone 0x%02X\n", byte);
+    fflush(file);
+  }
+  void rx(View data) {
+    if (!file) return;
+    for (uint8_t byte : data)
+      fprintf(file, "[mbus-bridge] tool<-phone 0x%02X\n", byte);
+    fflush(file);
+  }
+};
 }  // namespace
 
 void passthrough(const Options& o, const Observer& obs) {
@@ -82,6 +110,8 @@ void passthrough(const Options& o, const Observer& obs) {
   const auto speed = mbus ? B9600 : B115200;
   Terminal peer, hold;
   Mapping mapping;
+  Trace trace;
+  trace.open(std::getenv("DCT3_BRIDGE_TRACE"));
   std::string endpoint;
   if (o.tty.empty()) {
     peer.fd = posix_openpt(flags);
@@ -118,14 +148,18 @@ void passthrough(const Options& o, const Observer& obs) {
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) n = 0;
     checked(int(n), "Read serial client");
     View tx(data, size_t(n));
+    trace.tx(tx);
     if (o.echo == "local") peer.send(tx);
     // Poll even when the client is quiet. Never pass serial data to the
     // station command parser except as encoded bytes in a bus transaction.
     const auto response = phone.transfer(tx, 4);
     View received(response);
-    if (mbus && o.echo != "wire" && !tx.empty() && received.size() >= tx.size() &&
-        std::equal(tx.begin(), tx.end(), received.begin()))
-      received = received.subspan(tx.size());
+    const bool echoed = mbus && !tx.empty() && received.size() >= tx.size() &&
+                        std::equal(tx.begin(), tx.end(), received.begin());
+    if (mbus && o.echo != "wire" && echoed) received = received.subspan(tx.size());
+    // Log only the handset-facing side of a single-wire echo so the trace
+    // contains the same tool/phone frames as the emulator MBUSLOG format.
+    trace.rx(echoed ? View(response).subspan(tx.size()) : View(response));
     peer.send(received);
   }
 }

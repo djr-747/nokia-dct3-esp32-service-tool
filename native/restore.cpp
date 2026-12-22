@@ -102,10 +102,10 @@ void Session::sendJob(unsigned index, const Batch& b, const Digest& next, uint32
   obs.say("Batch " + std::to_string(shown == ~0u ? index : shown) + "  " +
           hex(b.jobs.back().address) + "  CRC OK");
 }
-void Session::saveReadback(View desired) {
+void Session::saveReadback(View desired, bool powerDown) {
   beginAudit(true);
   const auto final = capture(Base, request.model->end(), true, "Verify full flash", LCD_VERIFY);
-  finish();
+  finish(powerDown);
   evidence("END " + hash(final));
   // Keep a complete capture for diagnosis even when a byte differs.
   saveNew(request.result, final);
@@ -250,12 +250,12 @@ void Session::restore(const Pair& pair, View desired, Scope scope, const std::st
     }
   }
   if (request.verifyFull) {
-    saveReadback(desired);
+    saveReadback(desired, true);
     record("complete " + digest);
     obs.say(std::string(link.emulated() ? "Full emulator" : "Full physical") + " readback matches " +
             digest);
   } else {
-    finish();
+    finish(true);
     record("complete " + digest);
     obs.say("Write complete  " + digest + "  loader CRC verified; full readback skipped");
   }
@@ -389,12 +389,12 @@ void Session::fastWrite(View desired, Scope scope, uint32_t start, uint32_t end,
       }
     }
     if (request.verifyFull) {
-      saveReadback(desired);
+      saveReadback(desired, true);
       record("verified " + digest);
       record("complete " + digest);
       obs.say("Fast write complete  full readback matches " + digest);
     } else {
-      finish();
+      finish(true);
       record("complete " + digest);
       obs.say("Fast write complete  " + digest + "  loader CRC verified " +
               quantity(batches.size(), "batch", "es") + "; no wire readback");

@@ -86,7 +86,7 @@ struct Session {
   Session& operator=(const Session&) = delete;
   std::string status();
   Identity identify();
-  void finish();
+  void finish(bool powerDown = false);
   void pulse(unsigned ms);
   void resume();
   Bytes capture(uint32_t start, uint32_t end, bool reverse = false,
@@ -120,7 +120,7 @@ struct Session {
   void kept(unsigned count);
   unsigned segmentPages(bool reverse) const;
   void beginAudit(bool reverse);
-  void saveReadback(View desired);
+  void saveReadback(View desired, bool powerDown = false);
   uint32_t lcdTag(LcdStage stage, unsigned done, unsigned end, unsigned total,
                   unsigned units) const;
   std::string prefix() const;

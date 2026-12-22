@@ -27,9 +27,9 @@ struct ServiceResult {
   std::array<uint8_t, 4> cobba{}, flashCrc{}, hash{};
   bool haveMsid = false;
   bool msidMatched = false;
-  std::string imei15, romver;
-  bool verified = false;
-  bool resetSent = false;
+  std::string imei15, originalImei, romver;
+  bool verified = false, originalVerified = false;
+  bool resetSent = false, powerDownSent = false;
 };
 
 ServiceResult runServiceProvision(ServiceLink& link, const ProvisionIdentity& id,
@@ -42,6 +42,8 @@ ServiceResult runServiceProvision(ServiceLink& link, const Model& model, std::st
                                   const ServiceOptions& options = {},
                                   const std::function<void(const std::string&)>& log = {});
 ServiceResult readServiceIdentity(ServiceLink& link, const ServiceOptions& options = {},
+                                  const std::function<void(const std::string&)>& log = {});
+ServiceResult runServicePowerDown(ServiceLink& link, const ServiceOptions& options = {},
                                   const std::function<void(const std::string&)>& log = {});
 ServiceResult runFbusServiceProvision(ServiceLink& link, const ProvisionIdentity& id,
                                       const ServiceOptions& options = {},

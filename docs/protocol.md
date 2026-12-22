@@ -183,8 +183,11 @@ service command ends with `DONE gpio21=0 rest=0`. Read the exact binary
 length after a `PAGE` line before searching for another LF.
 
 RS01 adds `v3` one-start commands for the resident service: `v3 setup`,
-`v3 read`/`v3 readz`, `v3 bind`, `v3 job`/`v3 jobz`, `v3 cobba` and
-`v3 close`. `setup` passes the profile's BusC word, SRAM capacity and
+`v3 read`/`v3 readz`, `v3 bind`, `v3 job`/`v3 jobz`, `v3 cobba`, and
+`v3 close` / `v3 close powerdown`. The `powerdown` close sends the resident
+`POWE` opcode (`0x504f5745`), which replies and writes CCONT register 5 as
+0 for a clean power-off (the CTSI/ASIC watchdog is not written with zero,
+which resets the MAD). `setup` passes the profile's BusC word, SRAM capacity and
 boot configuration byte; `readz`/`jobz` use the `C3Z1` framed LZ4/raw
 transfer format described in [resident.md](resident.md) and
 [`xfer_codec.h`](../firmware/handset/xfer_codec.h). Raw `PAGE` and `C3B1`

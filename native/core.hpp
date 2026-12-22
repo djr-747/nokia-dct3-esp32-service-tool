@@ -97,7 +97,7 @@ void checkProduct(const Model& m, View data, bool allowUnknown = false);
 std::string firmwareWarning(const Model& hardware, View image);
 Bytes assemble(const Model& m, const std::vector<Bytes>& packs);
 std::vector<Span> addressed(const Model& m, const std::vector<Bytes>& packs);
-enum class Scope { Program, Mcu, Ppm, Range, Full, Erase };
+enum class Scope { Program, Mcu, Ppm, Eeprom, Range, Full, Erase };
 struct Target {
   Scope scope = Scope::Program;
   uint32_t start = 0, end = 0;  // end exclusive

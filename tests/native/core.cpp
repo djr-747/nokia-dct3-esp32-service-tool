@@ -366,6 +366,9 @@ void basics() {
   reject([] { (void)parse({"emu-flash", "--scope", "blank", "--start", "201000"}); },
          "missing erase end");
   reject([] { (void)parse({"write", "--port", "auto", "img.fls"}); }, "write missing base");
+  check(parse({"plan", "--model", "8210", "--scope", "eeprom", "--base", "x", "settings.bin"})
+                .target.scope == Scope::Eeprom,
+        "eeprom scope parse");
   reject([] { (void)parse({"emu-run", "--port", "emu:8210", "--port", "COM1"}); },
          "repeated option");
   reject(
@@ -410,6 +413,20 @@ void fastWrite() {
             programImage[0x3d0000 - Base] == 0x55,
         "fast program preserves settings sector");
 
+  Bytes eepromImage(c.size(), 0x55), eepromTarget = eepromImage;
+  eepromTarget[Base + 7] = 0x12;
+  eepromTarget[0x3d0000 - Base + 0x26] = 0x99;
+  auto eeprom = fastPlan(m, c, eepromTarget, Scope::Eeprom);
+  check(eeprom.sectors.size() == 10 && eeprom.eraseCount == 10 &&
+            eeprom.sectors.front().start >= m.settings,
+        "fast EEPROM plan covers only settings sectors");
+  for (auto& sec : eeprom.sectors)
+    for (auto& b : sec.batches) executeOffline(eepromImage, c, b);
+  identical(View(eepromTarget).subspan(m.settings - Base), View(eepromImage).subspan(m.settings - Base));
+  check(std::all_of(eepromImage.begin(), eepromImage.begin() + (m.settings - Base),
+                    [](uint8_t b) { return b == 0x55; }),
+        "fast EEPROM write preserves program");
+
   Bytes rangeTarget(c.size(), 0xff);
   rangeTarget[Base + 1] = 0x42;
   reject(
@@ -421,7 +438,8 @@ void fastWrite() {
     for (auto& b : sec.batches) executeOffline(rb, c, b);
   identical(View(rangeTarget).first(Main), View(rb).first(Main));
   check(rb[Main] == 0x11, "Fast partial range leaves adjacent sectors untouched");
-  check(scopeTouchesSettings(m, Scope::Full) && !scopeTouchesSettings(m, Scope::Program) &&
+  check(scopeTouchesSettings(m, Scope::Full) && scopeTouchesSettings(m, Scope::Eeprom) &&
+            !scopeTouchesSettings(m, Scope::Program) &&
             !scopeTouchesSettings(m, Scope::Range, Base, 0x3d0000) &&
             scopeTouchesSettings(m, Scope::Range, 0x3d0000, 0x3e0000),
         "settings scope detection");
@@ -555,6 +573,27 @@ void images(const fs::path& dir) {
   auto ppm = compose(m, data, {other}, {Scope::Ppm});
   check(mcu[12] == 7 && mcu[0x14d800] == 255 && ppm[12] == 255 && ppm[0x14d800] == 5,
         "actual firmware boundary");
+  auto settings = compose(m, data, {other}, {Scope::Eeprom});
+  check(settings[12] == data[12] && settings[0x14d800] == data[0x14d800] &&
+            settings[0x1d0000] == 9 && changesSettings(m, data, settings),
+        "EEPROM scope replaces only settings");
+  auto tail = View(data).subspan(m.settings - Base);
+  Bytes settingsOnly(tail.begin(), tail.end());
+  settingsOnly[0x120] = 0x44;
+  settingsOnly[0x101] = 0x55;
+  auto eepromOnly = compose(m, data, {settingsOnly}, {Scope::Eeprom});
+  check(eepromOnly[0x1d0000 + 0x120] == 0x44 &&
+            eepromOnly[0x1d0000 + 0x101] == 0x55 &&
+            std::equal(eepromOnly.begin(), eepromOnly.begin() + (m.settings - Base),
+                       data.begin()),
+        "EEPROM partition image");
+  reject([&] { (void)compose(m, data, {Bytes(123, 0)}, {Scope::Eeprom}); },
+         "EEPROM image length");
+  auto& noSettings = modelOf("5110");
+  reject([&] {
+    (void)compose(noSettings, Bytes(noSettings.size(), 0xff), {Bytes(0x1234, 0)},
+                  {Scope::Eeprom});
+  }, "EEPROM scope requires in-flash settings");
   auto withRaw = compose(m, data, {{11, 22, 33}}, {Scope::Program, 0, 0, true});
   check(withRaw[0] == 11 && withRaw[3] == data[3] && !changesSettings(m, data, withRaw),
         "arbitrary 0B prefix");
@@ -1328,6 +1367,24 @@ void provisioning(const fs::path& dir) {
     check(pa && pa->payload == slots,
           "EepromTools MBUS BA/57");
   }
+  {
+    // 8250 v6.04 selector 0x75 B6 carries an extra 0xFF byte after
+    // the security-record checksum.
+    std::array<uint8_t, 20> d{};
+    std::copy(canonical.imei.begin(), canonical.imei.end(), d.begin());
+    std::copy(canonical.imeiBcd.begin(), canonical.imeiBcd.end(), d.begin() + 12);
+    d[19] = 0xFF;
+    Bytes expected{0x00, 0x01, 0xB6, 0x75};
+    append(expected, d);
+    uint32_t sum = 0;
+    for (size_t i = 1; i < expected.size(); ++i) sum += expected[i];
+    expected.push_back(uint8_t((sum - 1) & 0xFF));
+    expected.push_back(0xFF);
+    const std::array<uint8_t, 1> suffix = {0xFF};
+    auto b6 = mbusSecurity(0xB6, View(d), 0x00, 0x75, View(suffix));
+    auto p6 = parseMbusFrame(View(b6));
+    check(p6 && p6->payload == expected, "8250 MBUS B6/75");
+  }
   auto prologue = mbusPrologue(0, 0x01);
   auto pp = parseMbusFrame(View(prologue));
   check(pp && encode(View(pp->payload)) == "00016402", "MBUS prologue 64/02");
@@ -1647,6 +1704,19 @@ class FakeServicePhone final : public ServiceLink {
         reply.push_back(0x00);
       } else if (cmd == 0xCC) {
         reply = {0x01, 0x01, 0xCC, 0x01, 0x00};
+        reply.insert(reply.end(), originalImei.begin(), originalImei.end());
+        reply.push_back(0x00);
+      } else if (cmd == 0xCD) {
+        sawOriginalImei = true;
+        if (parsed->payload.size() == 19 && parsed->payload[3] == 0x01) {
+          lastOriginalImei.assign(parsed->payload.begin() + 4, parsed->payload.end());
+          originalImei.clear();
+          for (uint8_t digit : lastOriginalImei)
+            originalImei.push_back(digit <= 9 ? char('0' + digit) : '?');
+          reply = {0x01, 0x01, 0xCD, 0x01, 0x00};
+        } else {
+          reply = {0x01, 0x01, 0xCD, 0x01, 0x01};
+        }
       } else if (cmd == 0xCA) {
         reply = {0x01, 0x01, 0xCA, 0x01, 0x00};
       } else if (cmd == 0x6E) {
@@ -1661,6 +1731,7 @@ class FakeServicePhone final : public ServiceLink {
         }
       } else if (cmd == 0xB6) {
         sawImei = true;
+        lastImeiPayload = parsed->payload;
         if (parsed->payload.size() >= 23 && parsed->payload[3] == selector_) {
           lastImeiRecord.assign(parsed->payload.begin() + 4, parsed->payload.begin() + 16);
           std::string digits;
@@ -1694,6 +1765,15 @@ class FakeServicePhone final : public ServiceLink {
           } else {
             reply = {0x01, 0x01, 0xBB, 0x00, 0x00};
           }
+        } else if (selector_ == 0x75) {
+          if (parsed->payload.size() == 30 && parsed->payload[3] == selector_ &&
+              parsed->payload[29] == 0xFF) {
+            lastSimlock.assign(parsed->payload.begin() + 4, parsed->payload.begin() + 28);
+            ++simlockSlots;
+            reply = {0x01, 0x01, 0xBB, 0x01, selector_, 0x00};
+          } else {
+            reply = {0x01, 0x01, 0xBB, 0x00, 0x00};
+          }
         } else if (parsed->payload.size() == 29 && parsed->payload[3] == selector_) {
           lastSimlock.assign(parsed->payload.begin() + 4, parsed->payload.begin() + 28);
           ++simlockSlots;
@@ -1701,6 +1781,11 @@ class FakeServicePhone final : public ServiceLink {
         } else {
           reply = {0x01, 0x01, 0xBB, 0x00, 0x00};
         }
+      } else if (cmd == 0xCE && parsed->payload.size() >= 8 &&
+                 parsed->payload[3] == 0x1D) {
+        sawPowerOff = true;
+        lastPowerOff.assign(parsed->payload.begin(), parsed->payload.end());
+        reply = {0x01, 0x01, 0xCE, 0x1D, 0x00};
       } else if (cmd == 0x65) {
         sawReset = true;
         return;
@@ -1720,7 +1805,9 @@ class FakeServicePhone final : public ServiceLink {
     return {};
   }
   bool sawImei = false, sawFaid = false, sawSimlock = false, sawReset = false;
-  std::string imei15;
+  bool sawOriginalImei = false, sawPowerOff = false;
+  std::string imei15, originalImei = "656565656565656";
+  Bytes lastImeiPayload, lastOriginalImei, lastPowerOff;
   std::vector<uint8_t> lastImeiRecord, lastFaid, lastSimlock;
   unsigned simlockSlots = 0;
   uint8_t lastSimlockSlot = 0;
@@ -1736,6 +1823,12 @@ void serviceProvisioning() {
   check(fb.bus == "fbus" && fb.readService, "service --bus fbus parse");
   auto mb = parse({"service", "--port", "/dev/null", "--model", "8210", "--read"});
   check(mb.bus == "mbus", "service defaults to MBUS");
+  auto nr = parse({"service", "--port", "/dev/null", "--model", "8210", "--imei",
+                   "490154208210015", "--no-reset"});
+  check(!nr.resetSettings, "service --no-reset parse");
+  check(parse({"service", "--port", "/dev/null", "--model", "8210", "--power-off"})
+            .powerOffService,
+        "service --power-off parse");
   reject([] { (void)parse({"service", "--bus", "can", "--read"}); }, "invalid service bus");
   auto& m = modelOf("8210");
   auto id = buildIdentity(m, "490154208210015", decode("00821042"));
@@ -1760,6 +1853,16 @@ void serviceProvisioning() {
   check(verified.verified && !verified.resetSent && !verify.sawImei && !verify.sawFaid &&
             !verify.sawSimlock && !verify.sawReset,
         "service verify-only");
+
+  FakeServicePhone noReset(id.msid);
+  noReset.imei15 = "000000000000000";
+  ServiceOptions noResetOptions;
+  noResetOptions.settleMs = 0;
+  noResetOptions.resetSettings = false;
+  auto noResetResult = runServiceProvision(noReset, id, noResetOptions);
+  check(noResetResult.verified && noResetResult.originalVerified && !noResetResult.resetSent &&
+            !noReset.sawReset,
+        "service --no-reset skips 65/08");
 
   // Selector 0x57 uses ten slots and an explicit suffix per slot.
   auto serviceId = buildIdentity(m, id.imei15, id.cobba, {}, {}, false);
@@ -1793,6 +1896,36 @@ void serviceProvisioning() {
   check(encode(eeprom5210.lastSimlock) == encode(id5210.lock1) + encode(id5210.lock2),
         "service BA/7E writes canonical ROM6 pair");
 
+  // Selector 0x75 (8250 v6.04) uses the extended B6 form with a trailing
+  // 0xFF after the security-record checksum.
+  auto& m8250 = modelOf("8250");
+  auto id8250 = buildIdentity(m8250, "350115302196359", decode("00ad4945"));
+  FakeServicePhone eeprom8250(id8250.msid, 0x75);
+  eeprom8250.imei15 = "000000000000000";
+  auto result8250 = runServiceProvision(eeprom8250, id8250, slotOptions);
+  check(result8250.msidMatched && result8250.verified && result8250.resetSent,
+        "8250 selector 0x75 provisioning result");
+  check(eeprom8250.imei15 == id8250.imei15, "8250 selector 0x75 IMEI readback");
+  Bytes expected8250{0x00, 0x01, 0xB6, 0x75};
+  append(expected8250, id8250.imei);
+  append(expected8250, id8250.imeiBcd);
+  expected8250.push_back(0xFF);
+  uint32_t sum8250 = 0;
+  for (size_t i = 1; i < expected8250.size(); ++i) sum8250 += expected8250[i];
+  expected8250.push_back(uint8_t((sum8250 - 1) & 0xFF));
+  expected8250.push_back(0xFF);
+  check(eeprom8250.lastImeiPayload == expected8250, "service B6/75 frame trailing 0xFF");
+  check(eeprom8250.sawOriginalImei && eeprom8250.originalImei == id8250.imei15 &&
+            result8250.originalVerified,
+        "service writes and verifies original IMEI with CD/01");
+  Bytes expectedCd{0x00, 0x01, 0xCD, 0x01};
+  for (char c : id8250.imei15) expectedCd.push_back(uint8_t(c - '0'));
+  check(eeprom8250.lastOriginalImei.size() + 4 == expectedCd.size() &&
+            std::equal(eeprom8250.lastOriginalImei.begin(), eeprom8250.lastOriginalImei.end(),
+                       expectedCd.begin() + 4),
+        "service CD/01 carries 15 numeric IMEI digits");
+  check(eeprom8250.simlockSlots == 1, "service BA/75 uses the trailing 0xFF form");
+
   // Online service auto-derives COBBA and flash seed from the full B4 MSID
   // without the user supplying --cobba or --flash-crc.
   FakeServicePhone autoPhone(serviceId.msid, 0x57);
@@ -1803,6 +1936,14 @@ void serviceProvisioning() {
         "Service derives COBBA and flash seed from B4 MSID");
   check(autoPhone.lastImeiRecord == eeprom.lastImeiRecord && autoPhone.lastFaid == eeprom.lastFaid,
         "Service auto-derived records match the explicit synthetic identity");
+
+  FakeServicePhone powerPhone(id.msid);
+  ServiceOptions powerOptions;
+  powerOptions.timeoutMs = 200;
+  auto power = runServicePowerDown(powerPhone, powerOptions);
+  check(power.powerDownSent && powerPhone.sawPowerOff &&
+            encode(powerPhone.lastPowerOff) == "0001ce1d00040000",
+        "MBUS CE/1D phone power down command");
 }
 }  // namespace
 int main() {
