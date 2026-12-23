@@ -208,7 +208,7 @@ void readPages(uint32_t start, unsigned pages, unsigned half, unsigned gap, uint
   }
 }
 void handleBatch(size_t count, const uint8_t* code, uint32_t id, uint32_t lcd) {
-  require(id == 0x008988c2 && lcd && code == lcdClassic008988C2 && sent < expected.size(),
+  require(id == 0x008988c2 && lcd && code == lcdWriterFor(modelOf("8210"), 0x008988c2) && sent < expected.size(),
           "Unexpected writer upload");
   const auto& batch = expected.at(sent++);
   identical(batch.encode(), View(request, count));

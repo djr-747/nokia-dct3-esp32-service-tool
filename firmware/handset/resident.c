@@ -247,36 +247,41 @@ static int readCobba(uint32_t* w0, uint32_t* w1, uint32_t* diag0, uint32_t* diag
 }
 #endif
 
-#if defined(CCONT_RAMP56) || defined(CCONT_RAMP54)
-// NSM-3 and NSM-5 CCONT setup. NSM-5 v5.40 boot trace shows the staged
-// reg-3 writes 0x0C -> 0x0D -> 0x0E, followed by regs 4..7 = 20/20/54/00.
-// Keep the clock-dependent 0x0A path and watchdog-fed settling delay used
-// by the existing NSM-3 setup. No MBUS or DSP configuration is needed here.
+#ifdef CCONT_RAMP
+// NSM-3 and NSM-5 share one CCONT setup. The staged reg-3 ramp and
+// regs 4/5/7 are identical; Ramp54 and Ramp56 differ only in reg6 bit 1
+// (0x54 vs 0x56). Keep the clock-dependent 0x0A path and watchdog-fed
+// settling delay. No MBUS or DSP configuration is needed here.
+static void settle_delay(unsigned ticks) {
+  __asm__ volatile(".syntax unified\n1: subs %0, %0, #1\n bne 1b\n"
+                   : "+l"(ticks)
+                   :
+                   : "cc");
+}
 static int settle_supply(void) {
-  for (volatile unsigned i = 0; i < 0x10000; ++i)
-    if (!(i & 0x3ff) && !watchdog(0x31)) return 0;
+  unsigned blocks = 64;
+  do {
+    if (!watchdog(0x31)) return 0;
+    settle_delay(0x400);
+  } while (--blocks);
   return 1;
 }
 static uint32_t nsm_supply(void) {
-  unsigned clock = IO(0) & 15;
-  uint32_t state = 0x43030000u | (clock << 8);
-#ifdef CCONT_RAMP56
-  // Stock NSM-3 startup advances CCONT register 6 from 0x54 to 0x56.
-  const uint8_t reg6 = 0x56;
-#else
-  const uint8_t reg6 = 0x54;
-#endif
-  // The special clock states skip the staged ramp and use reg-3 = 0x0A.
-  if (clock == 1 || clock == 3)
-    return ccont_write(3, 0x0a) && ccont_write(4, 0x20) && ccont_write(5, 0x20) &&
-                   ccont_write(6, reg6) && ccont_write(7, 0x00)
-               ? state | 0x0a
-               : 0;
-  if (!ccont_write(3, 0x0c) || !settle_supply() || !ccont_write(3, 0x0d) || !settle_supply() ||
-      !ccont_write(3, 0x0e) || !ccont_write(4, 0x20) || !ccont_write(5, 0x20) ||
-      !ccont_write(6, reg6) || !ccont_write(7, 0x00))
+  const uint8_t reg6 = (board_option & RS_RAMP56) ? 0x56 : 0x54;
+  const unsigned clock = IO(0) & 15;
+  const uint8_t mode = (clock == 1 || clock == 3) ? 0x0a : 0x0e;
+  if (mode == 0x0a) {
+    if (!ccont_write(3, 0x0a)) return 0;
+  } else {
+    for (unsigned i = 0; i < 3; ++i) {
+      if (!ccont_write(3, (uint8_t)(0x0c + i))) return 0;
+      if (i < 2 && !settle_supply()) return 0;
+    }
+  }
+  if (!ccont_write(4, 0x20) || !ccont_write(5, 0x20) || !ccont_write(6, reg6) ||
+      !ccont_write(7, 0x00))
     return 0;
-  return state | 0x0e;
+  return 0x43030000u | (clock << 8) | mode;
 }
 #endif
 
@@ -288,7 +293,7 @@ int resident_vpp_settle(void) {
     return watchdog(0x31);
   }
 #endif
-#if defined(CCONT_RAMP56) || defined(CCONT_RAMP54)
+#ifdef CCONT_RAMP
   return settle_supply();
 #else
   return 1;
@@ -455,18 +460,17 @@ void service(void) {
 #endif
 #else
   uint32_t supply = 0;
-#ifdef CCONT_RAMP56
-  if ((board_option & ~RS_INVERT_A21) == RS_RAMP56) {
+#ifdef CCONT_RAMP
+  const uint32_t ramp = board_option & RS_RAMP_MASK;
+  if (ramp) {
+    // The 5210/3610 (NSM-5-class) path reaches this loader before its
+    // normal CCONT startup, so initialize the CCONT interface first. The
+    // 8210/8250 path uses the same ramp with register 6 = 0x56.
+    if (ramp == RS_RAMP54 && (!ccont_write(0, 0x00) || !ccont_write(1, 0x00)))
+      return reject(4);
     supply = nsm_supply();
     if (!supply) return reject(4);
   }
-#endif
-#ifdef CCONT_RAMP54
-  // The 5210 (NSM-5) flash-ready path reaches this loader before its normal
-  // CCONT startup. Initialize the handset-generated flash supply before HPI
-  // reads or any NOR erase/program command.
-  if (!ccont_write(0, 0x00) || !ccont_write(1, 0x00) || !nsm_supply())
-    return reject(4);
 #endif
 
   // Read the handset COBBA identity as part of the bootstrap. This uses the

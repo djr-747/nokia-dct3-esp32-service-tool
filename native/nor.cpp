@@ -84,7 +84,8 @@ Bytes Job::encode() const {
   require(op == Op::Erase || op == Op::EraseBlind || op == Op::Program || op == Op::Verify,
           "Bad job type");
   if (op == Op::Erase || op == Op::EraseBlind)
-    require((length == Param || length == Main) && address % length == 0 && payload.empty() &&
+    require(length >= Page && length <= 4 * MiB && length % Page == 0 && address >= Base &&
+                address < Base + 4 * MiB && length <= Base + 4 * MiB - address && payload.empty() &&
                 after == crc(Bytes(length, 255)),
             "Malformed erase");
   else
@@ -165,14 +166,15 @@ Plan plan(const Chip& chip, View current, View target, uint32_t settings, uint32
   require(current.size() == chip.size() && target.size() == chip.size(),
           "Image size differs from chip");
   Plan result;
-  Bytes blank(Main, 0xff);
+  Bytes blank(chip.size(), 0xff);
   if (refresh) {
     require(refresh >= Base + Main && refresh % Main == 0 && refresh < chip.end() &&
                 chip.sectorSize(refresh, map) == Main && settings && settings <= chip.end() &&
                 refresh + Main <= settings,
             "Exercise requires a complete, non-boot program sector below known settings");
     identical(current, target);
-    require(!same(current.subspan(refresh - Base, Main), blank), "Exercise sector is already blank");
+    require(!same(current.subspan(refresh - Base, Main), View(blank).first(Main)),
+            "Exercise sector is already blank");
   }
   for (uint32_t a = Base; a < chip.end(); a += chip.sectorSize(a, map)) {
     auto n = chip.sectorSize(a, map);

@@ -2,7 +2,7 @@
 HOST := native
 WINCXX ?= x86_64-w64-mingw32-g++
 HOST_FLAGS := -std=c++20 -Wall -Wextra -Wpedantic -Werror -I$(SKETCH) -I$(HOST) -O2 -MMD -MP
-HOST_COMMON := core images fiasco nor serial emulator session restore eeprom provision service fbus cli app
+HOST_COMMON := core images fiasco nor serial emulator session restore eeprom provision imagecheck knk service fbus cli app
 HOST_UI := desktop dialogs draw main
 LX := build/host/linux
 NT := build/host/windows

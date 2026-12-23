@@ -97,6 +97,7 @@ enum Control {
   Choice,
   UpOne,
   Folder,
+  NewFolder,
   PathInput,
   SelectPath,
   Cancel,
@@ -125,6 +126,18 @@ enum Control {
   EeRepair,
   EeVerify,
   EeRestore,
+  EeProvision,
+  EepInput,
+  EepInputBrowse,
+  EepImei,
+  EepCobba,
+  EepReadCobba,
+  EepSeccode,
+  EepFlashCrc,
+  EepOutput,
+  EepReadIdentity,
+  EepFbus,
+  EepBuild,
   ProvBase,
   ProvMcu,
   ProvPpm,
@@ -139,6 +152,8 @@ enum Control {
   ProvPpmBrowse,
   ProvEepromBrowse,
   ProvReadCobba,
+  ProvReadIdentity,
+  ProvFbus,
   ProvBuild,
   SvcImei,
   SvcCobba,
@@ -154,7 +169,9 @@ enum Control {
   FastWrite,
   VerifyFull,
   CompressRead,
-  CompressWrite
+  CompressWrite,
+  ChecksumFix,
+  ChecksumContinue
 };
 struct Hit {
   Rect box;
@@ -173,23 +190,33 @@ struct Entry {
 constexpr bool eepromInput(Control id) {
   return id == EeCheck || id == EeRepair || id == EeVerify || id == EeRestore;
 }
-enum class Modal { Closed, Popup, Browser, Question, Info, Provision, Service };
+enum class Modal { Closed, Popup, Browser, Question, Info, Provision, Service, EepromProvision };
 struct Completion {
   std::string error, digest, review, sourceDigest;
-  std::string cobba, imei, msid, flashCrc;
-  fs::path provisioned;
+  std::string cobba, imei, msid, flashCrc, seccode, serial;
+  fs::path provisioned, eepromImage;
   bool cobbaForService = false;
+  bool forProvision = false;
+  bool forEepromProvision = false;
   bool overwrite = false;
   const Model* detected = nullptr;
   fs::path pair;
   std::vector<FiascoPackage> packages;
+  std::vector<std::string> checksumIssues;
+  bool checksumPrompt = false;
+  Options pending;
 };
 struct ProvisionForm {
   std::string base, mcu, ppm, eeprom, imei, cobba, seccode = "12345", serial, output;
+  bool fbus = false;
 };
 struct ServiceForm {
   std::string imei, cobba, msid, flashCrc;
   bool simlock = false, verifyOnly = false, fbus = false, resetSettings = true;
+};
+struct EepromProvisionForm {
+  std::string input, imei, cobba, seccode = "12345", flashCrc, output;
+  bool fbus = false;
 };
 struct Notice {
   std::string message;
@@ -224,6 +251,7 @@ struct Desktop {
   Control focus = Nil, down = Nil;
   int downValue = 0, caret = 0;
   bool selectedAll = false, close = false, busy = false, exitPending = false, dirty = true;
+  bool checksumQuestion = false;
   Modal modal = Modal::Closed;
   Control owner = Nil;
   Rect pop = {0, 0, 0, 0};
@@ -235,6 +263,7 @@ struct Desktop {
   std::string title, body, error, summary;
   ProvisionForm provisionForm;
   ServiceForm serviceForm;
+  EepromProvisionForm eepromForm;
   Options approved;
   std::future<Completion> task;
   std::atomic<bool> stopping = false;
@@ -273,7 +302,8 @@ struct Desktop {
   void scanRelease(const fs::path& path);
   void readCobba(bool forService);
   void buildProvision();
-  void runService(bool write);
+  void buildEepromProvision();
+  void runService(bool write, bool forProvision = false, bool forEepromProvision = false);
   void changePhone(const Model& m);
   void advise();
   void rangePreset(int v);
@@ -295,4 +325,7 @@ struct Desktop {
 std::string clipped(const std::string& s, int width, Canvas& canvas, Face face, bool tail = false);
 size_t previous(const std::string& s, size_t pos);
 size_t following(const std::string& s, size_t pos);
+void parseServiceIdentityLine(const std::string& line, Completion& result);
+void applyProvisionIdentity(ProvisionForm& form, const Completion& result);
+void applyEepromProvisionIdentity(EepromProvisionForm& form, const Completion& result);
 }  // namespace dct3::ui

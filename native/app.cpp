@@ -1,5 +1,7 @@
 #include "app.hpp"
 #include "eeprom.hpp"
+#include "imagecheck.hpp"
+#include "knk.hpp"
 #include "provision.hpp"
 #include "service.hpp"
 #include <algorithm>
@@ -158,6 +160,51 @@ void liveAllowed(const Pair& pair) {
   require(m.config && !m.externalVpp && !m.dualBankRisk, "Programming unavailable on this profile");
   require(pair.chip->stationWritable(), "No writer for the detected flash");
 }
+struct ChecksumState {
+  bool checked = false, killed = false;
+  std::vector<std::string> issues;
+};
+ChecksumState prepareImageChecksums(const Model& m, Bytes& image, const Options& o,
+                                    const Observer& obs) {
+  ChecksumState state;
+  ImageReport report;
+  try {
+    report = analyzeImage(m, image);
+  } catch (const Error&) {
+    return state;  // Unrecognised image: nothing to check.
+  }
+  state.checked = true;
+  state.killed = report.faidBypassed();
+  if (report.faidBypassed()) {
+    obs.say(report.mcuChecksumKilled
+                ? "NokiX kill_mcu_check detected: MCU checksum bypass preserved"
+                : "NokiX kill_faid_check detected: FAID bypass preserved; MCU checksum still checked");
+  }
+  auto issues = imageChecksumMismatches(report);
+  if (!issues.empty() && o.fixChecksums) {
+    ImageRepairOptions repair;
+    repair.checksums = true;
+    auto fixed = repairImage(m, image, repair);
+    for (const auto& change : fixed.changes) obs.say("Fixed image checksum: " + change);
+    image = std::move(fixed.data);
+    report = std::move(fixed.after);
+    issues = imageChecksumMismatches(report);
+    if (issues.empty()) obs.say("Image checksums repaired");
+  }
+  state.issues = std::move(issues);
+  for (const auto& issue : state.issues) obs.say("WARNING: Image checksum mismatch: " + issue);
+  if (!state.issues.empty() && o.allowChecksumMismatch)
+    obs.say("Continuing despite image checksum mismatch (--allow-checksum-mismatch)");
+  return state;
+}
+void acknowledgeChecksums(const std::vector<std::string>& issues, const Options& o,
+                          const char* command) {
+  if (issues.empty() || o.allowChecksumMismatch) return;
+  std::string detail = issues.front();
+  if (issues.size() > 1) detail += " (+" + std::to_string(issues.size() - 1) + " more)";
+  throw Error("Image checksum mismatch: " + detail + ". Use " + command +
+              " --fix-checksums to repair the image or --allow-checksum-mismatch to continue.");
+}
 void provisionCommand(const Options& o, const Observer& obs) {
   require(o.request.model, "Select a phone with --model");
   const auto& m = *o.request.model;
@@ -211,6 +258,13 @@ void provisionCommand(const Options& o, const Observer& obs) {
             hex(m.calibValue, 4));
   eeprom.assign(image.begin() + (eepromStart - Base), image.end());
 
+  bool faidKilled = false;
+  try {
+    faidKilled = analyzeImage(m, image).faidCheckKilled;
+  } catch (const Error&) {
+    // Unrecognised or partial images can still be provisioned with an explicit seed.
+  }
+
   std::array<uint8_t, 4> cobba{}, flashCrc{}, msidHash{};
   bool haveCobba = false, haveFlashCrc = false, haveHash = false;
   if (!o.msid.empty()) {
@@ -242,7 +296,11 @@ void provisionCommand(const Options& o, const Observer& obs) {
     std::copy(f.begin(), f.end(), flashCrc.begin());
     haveFlashCrc = true;
   }
-  if (!haveFlashCrc && m.settings - Base >= 4) {
+  if (!haveFlashCrc && faidKilled) {
+    flashCrc = KilledFaidFlashSeed;
+    haveFlashCrc = true;
+    obs.say("NokiX kill_faid_check detected: flash seed DEADFA1D");
+  } else if (!haveFlashCrc && m.settings - Base >= 4) {
     const auto* seed = image.data() + (m.settings - Base) - 4;
     bool nonzero = false, nonff = true;
     for (int i = 0; i < 4; ++i) {
@@ -254,6 +312,10 @@ void provisionCommand(const Options& o, const Observer& obs) {
       haveFlashCrc = true;
     }
   }
+  if (faidKilled && haveFlashCrc &&
+      !std::equal(flashCrc.begin(), flashCrc.end(), KilledFaidFlashSeed.begin()))
+    obs.say("WARNING: NokiX kill_faid_check seeds the DSP with DEADFA1D; supplied flash CRC " +
+            encode(View(flashCrc.data(), flashCrc.size())) + " differs");
   std::optional<View> crcView, hashView;
   if (haveFlashCrc) crcView = View(flashCrc.data(), flashCrc.size());
   if (haveHash) hashView = View(msidHash.data(), msidHash.size());
@@ -387,6 +449,7 @@ Review emulatorReview(const Options& o, Session& s, const Observer& obs) {
         lower(pathText(o.files.front().extension())) == ".fls")))
     target.custom = true;
   auto desired = compose(m, source.data, inputs, target);
+  auto checksums = prepareImageChecksums(m, desired, o, obs);
   auto warning = firmwareWarning(m, desired);
   if (!warning.empty()) obs.say(warning);
   if (changesSettings(m, source.data, desired)) {
@@ -402,7 +465,7 @@ Review emulatorReview(const Options& o, Session& s, const Observer& obs) {
   obs.say(changes.summary());
   obs.say("Target SHA-256 " + digest);
   return {std::move(source), false, std::move(desired), std::move(changes), std::move(digest),
-          std::move(warning)};
+          std::move(warning), std::move(checksums.issues), checksums.killed};
 }
 }  // namespace
 
@@ -418,6 +481,7 @@ Review review(const Options& o, const Observer& obs, bool physical) {
   auto source = base(o, verified, physical);
   obs.checkpoint();
   auto target = compose(m, source.data, files(o), o.target);
+  auto checksums = prepareImageChecksums(m, target, o, obs);
   auto warning = firmwareWarning(m, target);
   if (!warning.empty()) obs.say(warning);
   auto& chip = *source.chip;
@@ -457,7 +521,8 @@ Review review(const Options& o, const Observer& obs, bool physical) {
   obs.say(changes.summary());
   obs.say("Target SHA-256 " + digest);
   return {std::move(source),  verified,          std::move(target),
-          std::move(changes), std::move(digest), std::move(warning)};
+          std::move(changes), std::move(digest), std::move(warning),
+          std::move(checksums.issues), checksums.killed};
 }
 FastReview fastReview(const Options& o, const Observer& obs, const Chip* knownChip) {
   require(o.request.model, "Select a phone with --model");
@@ -493,6 +558,7 @@ FastReview fastReview(const Options& o, const Observer& obs, const Chip* knownCh
     else
       desired = compose(m, placeholder, inputs, target);
   }
+  auto checksums = prepareImageChecksums(m, desired, o, obs);
   auto warning = firmwareWarning(m, desired);
   if (!warning.empty()) obs.say(warning);
   const bool emulated = emulatorPort(o.request.port);
@@ -525,6 +591,8 @@ FastReview fastReview(const Options& o, const Observer& obs, const Chip* knownCh
   r.haveBackup = src.have;
   r.touchesSettings = scopeTouchesSettings(m, target.scope, target.start, end);
   r.emulated = emulatorPort(o.request.port);
+  r.checksumIssues = std::move(checksums.issues);
+  r.checksumKilled = checksums.killed;
   return r;
 }
 void run(Options o, const Observer& obs) {
@@ -534,6 +602,8 @@ void run(Options o, const Observer& obs) {
   if (cmd == "bridge") return passthrough(o, obs);
 #endif
   if (cmd == "eeprom") return eepromCommand(o, obs);
+  if (cmd == "image") return imageCommand(o, obs);
+  if (cmd == "knk") return knkCommand(o, obs);
   if (cmd == "provision") {
     provisionCommand(o, obs);
     return;
@@ -561,7 +631,9 @@ void run(Options o, const Observer& obs) {
   if (cmd == "layout") return showLayout(o, obs);
   if (cmd == "chips") {
     for (const auto& c : chips) {
-      auto line = hex(c.id, 8) + "  " + std::to_string(c.mib) + " MiB  " + c.name;
+      const std::string cap = c.kib ? std::to_string(c.kib) + " KiB"
+                                   : std::to_string(c.mib) + " MiB";
+      auto line = hex(c.id, 8) + "  " + cap + "  " + c.name;
       if (c.stationWritable()) {
         line += c.emulatorWritable() ? "  RS01 / emulator writer" : "  RS01 writer";
         auto tested = norBenchModels(c);
@@ -669,6 +741,7 @@ void run(Options o, const Observer& obs) {
   if (cmd == "plan" || cmd == "simulate") {
     if (!o.output.empty()) fresh(o.output);
     auto r = review(o, obs, false);
+    acknowledgeChecksums(r.checksumIssues, o, cmd.c_str());
     if (cmd == "simulate") {
       auto& image = r.source.data;
       unsigned n = 0;
@@ -716,6 +789,7 @@ void run(Options o, const Observer& obs) {
       s.request.result = file;
       s.request.verifyFull = o.verify;
       auto r = fastReview(o, obs, c);
+      acknowledgeChecksums(r.checksumIssues, o, "emu-flash");
       if (r.touchesSettings) {
         obs.say("WARNING: Fast write overwrites EEPROM. This can destroy phone identity.");
         require(req.overwrite, "Use --overwrite-eeprom to approve this change");
@@ -737,6 +811,7 @@ void run(Options o, const Observer& obs) {
     }
     s.request.result = file;
     auto r = emulatorReview(o, s, obs);
+    acknowledgeChecksums(r.checksumIssues, o, "emu-flash");
     saved(original, r.source.data, obs);
     s.restore(r.source, r.desired, o.target.scope, r.digest, false);
     obs.say("Readback  " + pathText(file));
@@ -789,6 +864,7 @@ void run(Options o, const Observer& obs) {
       }
       if (o.fast) {
         fastWriting = fastReview(o, obs);
+        acknowledgeChecksums(fastWriting->checksumIssues, o, "write");
         if (fastWriting->touchesSettings) {
           obs.say("WARNING: Fast write overwrites EEPROM. This can destroy phone identity.");
           require(req.overwrite, "Pass --overwrite-eeprom to approve replacing EEPROM");
@@ -797,6 +873,7 @@ void run(Options o, const Observer& obs) {
                 "Use --confirm with the exact SHA-256 from Plan");
       } else {
         writing = review(o, obs, true);
+        acknowledgeChecksums(writing->checksumIssues, o, "write");
         require(o.approval == writing->digest, "Use --confirm with the exact SHA-256 from Plan");
       }
     } else if (cmd == "preflight") {
@@ -812,6 +889,8 @@ void run(Options o, const Observer& obs) {
         bool pair = false;
         auto src = base(o, pair, false);
         verify = compose(m, src.data, files(o), o.target);
+        auto checksums = prepareImageChecksums(m, verify, o, obs);
+        acknowledgeChecksums(checksums.issues, o, "verify");
         req.start = Base;
         req.end = m.end();
       } else {

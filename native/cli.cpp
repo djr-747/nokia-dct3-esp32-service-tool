@@ -46,12 +46,26 @@ Offline
       "  bridge --port PORT --bus mbus|fbus [--link COM_PATH | --tty DEVICE]\n"
       "         [--echo wire|local|off]  Linux PTY for serial tools. Echo applies to MBUS.\n\n"
 #endif
-      R"(External I2C EEPROM (select a board with --model M)
+      R"(In-flash image checks (select the board with --model M)
+  image check --model M FILE           Report MCU/PPM/PMM/EEPROM checksums and identity
+  image fix   --model M FILE -o FILE   Repair checksums, security IMEI mirror and security code
+               [--fix-imei] [--fix-seccode] [--clear-seccode-counter]
+               Without --fix-* flags, checksums, IMEI mirror and security code are repaired.
+
+KNK container (16-byte little-endian KNOK header plus flat flash bytes)
+  knk info FILE                        Show start address, type, payload SHA-256
+  knk import FILE -o FLAT              Strip the header to a flat image
+  knk export --start HEX [--full] FILE -o FILE  Wrap a flat image; full must use 200000
+
+External I2C EEPROM (select a board with --model M)
   eeprom read    --port PORT -o FILE             One complete binary image
   eeprom backup  --port PORT -o DIR              Two matching reads and manifest
   eeprom verify  --port PORT FILE|DIR            Compare the complete EEPROM
   eeprom check   FILE|DIR                        Check known record checksums
   eeprom repair  FILE|DIR -o FILE                Save a corrected copy offline
+  eeprom provision --model M --imei IMEI --cobba HEX [--msid HEX] [--flash-crc HEX]
+                   [--seccode 12345] FILE|DIR -o FILE
+                                                 Write a coherent identity offline
   eeprom restore --port PORT FILE|DIR -o NEW_DIR --overwrite-eeprom --confirm SHA256
                  [--base PAIR]  Require the same phone and unchanged original bytes
   eeprom refresh --port PORT PAIR -o NEW_DIR --overwrite-eeprom --confirm SHA256
@@ -76,6 +90,10 @@ Flash options
                     No pre-flash read or backup required. --base is optional
                     and is recorded as a recovery image for restore. A failure
                     without it records a no-backup recovery marker.
+  --fix-checksums   Repair MCU/PPM/PMM/EEPROM checksums in the composed image.
+  --allow-checksum-mismatch
+                    Continue writing/verifying an image with a checksum mismatch.
+                    The GUI prompts to fix or continue instead of using this flag.
   --verify          In fast mode, also read back the full flash to the output.
   --no-verify       Skip wire readback and final full verification.
   --compress-read   LZ4-frame pages in both directions on the handset wire.
@@ -160,8 +178,8 @@ const std::map<std::string, std::string> allowed = {
     {"split", "model start output"},
     {"assemble", "model output"},
     {"join", "model output"},
-    {"plan", "model base chip scope custom start end"},
-    {"simulate", "model base chip scope custom start end output"},
+    {"plan", "model base chip scope custom start end fix-checksums allow-checksum-mismatch"},
+    {"simulate", "model base chip scope custom start end output fix-checksums allow-checksum-mismatch"},
     {"provision",
      "model base mcu ppm eeprom imei cobba msid flash-crc seccode serial output port power bt2"},
     {"cobba", "port power model bt2"},
@@ -169,6 +187,8 @@ const std::map<std::string, std::string> allowed = {
     {"bridge", "port bus tty link echo"},
 #endif
     {"eeprom", ""},
+    {"image", "model output fix-checksums fix-imei fix-seccode clear-seccode-counter"},
+    {"knk", ""},
     {"service", "port power model imei cobba msid flash-crc simlock no-reset verify-only read power-off bus"},
     {"status", "port"},
     {"pulse", "port power ms"},
@@ -179,14 +199,17 @@ const std::map<std::string, std::string> allowed = {
      "port power model output custom compress-read busc ram-kib pup-timing read-timing reply-timing bt2"},
     {"emu-flash",
      "port model start end output scope custom overwrite-eeprom stay fast verify no-verify "
-     "compress-read compress-write busc ram-kib pup-timing read-timing reply-timing"},
+     "compress-read compress-write busc ram-kib pup-timing read-timing reply-timing "
+     "fix-checksums allow-checksum-mismatch"},
     {"emu-run", "port"},
     {"verify",
-     "port power model base scope custom start end compress-read pup-timing read-timing reply-timing busc ram-kib bt2"},
+     "port power model base scope custom start end compress-read pup-timing read-timing reply-timing busc ram-kib bt2 "
+     "fix-checksums allow-checksum-mismatch"},
     {"preflight", "port power model base pup-timing read-timing reply-timing bt2"},
     {"write",
      "port power model base scope custom start end output confirm overwrite-eeprom fast verify "
-     "no-verify compress-read compress-write busc ram-kib pup-timing read-timing reply-timing bt2"}};
+     "no-verify compress-read compress-write busc ram-kib pup-timing read-timing reply-timing bt2 "
+     "fix-checksums allow-checksum-mismatch"}};
 }
 std::vector<unsigned> timingList(const std::string& text, unsigned count) {
   std::vector<unsigned> values;
@@ -232,14 +255,30 @@ Options parse(const std::vector<std::string>& args) {
     valid += "pack ";
   if (cmd == "eeprom") {
     static const std::map<std::string, std::string> argsForAction = {
-        {"check", ""}, {"repair", "output"}, {"read", "port power bt2 output"},
+        {"check", ""}, {"repair", "output"},
+        {"provision", "imei cobba msid flash-crc seccode output"},
+        {"read", "port power bt2 output"},
         {"backup", "port power bt2 output"}, {"verify", "port power bt2"},
         {"restore", "port power bt2 output overwrite-eeprom confirm base"},
         {"refresh", "port power bt2 output overwrite-eeprom confirm"}};
     require(idx < args.size() && argsForAction.contains(args[idx]),
-            "Choose eeprom read, backup, verify, check, repair, restore or refresh");
+            "Choose eeprom read, backup, verify, check, repair, provision, restore or refresh");
     o.eepromAction = args[idx++];
     valid = " model " + argsForAction.at(o.eepromAction) + " ";
+  }
+  if (cmd == "image") {
+    require(idx < args.size() && (args[idx] == "check" || args[idx] == "fix"),
+            "Choose image check or image fix");
+    o.imageAction = args[idx++];
+    valid = std::string(" model ") + (o.imageAction == "fix" ? "output " : "") +
+            " fix-checksums fix-imei fix-seccode clear-seccode-counter ";
+  }
+  if (cmd == "knk") {
+    require(idx < args.size() && (args[idx] == "info" || args[idx] == "import" ||
+                                  args[idx] == "export"),
+            "Choose knk info, knk import or knk export");
+    o.knkAction = args[idx++];
+    valid = " output start full ";
   }
   if (cmd == "id" || cmd == "read" || cmd == "backup" || cmd == "verify" ||
       (cmd == "eeprom" && (o.eepromAction == "read" || o.eepromAction == "backup" ||
@@ -284,6 +323,10 @@ Options parse(const std::vector<std::string>& args) {
       o.detailed = true;
       continue;
     }
+    if (key == "full") {
+      o.knkFull = true;
+      continue;
+    }
     if (key == "stay") {
       o.stay = true;
       continue;
@@ -294,6 +337,14 @@ Options parse(const std::vector<std::string>& args) {
     }
     if (key == "fast") {
       o.fast = true;
+      continue;
+    }
+    if (key == "fix-checksums") {
+      o.fixChecksums = true;
+      continue;
+    }
+    if (key == "allow-checksum-mismatch") {
+      o.allowChecksumMismatch = true;
       continue;
     }
     if (key == "verify" || key == "no-verify") {
@@ -323,6 +374,14 @@ Options parse(const std::vector<std::string>& args) {
     }
     if (key == "power-off") {
       o.powerOffService = true;
+      continue;
+    }
+    if (key == "fix-checksums" || key == "fix-imei" || key == "fix-seccode" ||
+        key == "clear-seccode-counter") {
+      if (key == "fix-checksums") o.imageChecksums = true;
+      else if (key == "fix-imei") o.imageImei = true;
+      else if (key == "fix-seccode") o.imageSeccode = true;
+      else o.imageClearCounter = true;
       continue;
     }
     require(++i < args.size() && !args[i].empty(), "Missing value for " + arg);
@@ -425,6 +484,27 @@ Options parse(const std::vector<std::string>& args) {
                 !seen.contains("bt2"), "Internal RAM recovery uses built-in BT2 and raw reads without LCD");
     r.lcd = false;
   }
+  if (cmd == "image") {
+    require(o.request.model, "Select a model with --model");
+    require(o.files.size() == 1, "Supply one flash image");
+    require(o.imageAction == "check" || !o.output.empty(),
+            "Use -o FILE for image fix");
+    return o;
+  }
+  if (cmd == "knk") {
+    require(o.files.size() == 1, "Supply one KNK or flat flash file");
+    if (o.knkAction == "info")
+      require(o.output.empty() && !seen.contains("start") && !seen.contains("full"),
+              "knk info takes one file and no output or export options");
+    else
+      require(!o.output.empty(), "Specify a new -o path for knk " + o.knkAction);
+    if (o.knkAction == "export")
+      require(seen.contains("start"), "Specify the flat image CPU start address with --start");
+    else
+      require(!seen.contains("start") && !seen.contains("full"),
+              "--start and --full apply only to knk export");
+    return o;
+  }
   if (cmd == "eeprom") {
     const auto& action = o.eepromAction;
     require(o.request.model && o.request.model->board.i2c.kib,
@@ -434,7 +514,7 @@ Options parse(const std::vector<std::string>& args) {
     require(o.files.size() == unsigned(input),
             input ? "Supply one binary image or backup directory" : "Unexpected EEPROM input");
     if (action != "verify" && action != "check") require(!o.output.empty(), "Specify a new -o path");
-    if (action != "check" && action != "repair")
+    if (action != "check" && action != "repair" && action != "provision")
       require(!o.request.port.empty() && !emulatorPort(o.request.port), "Choose an ESP32 --port");
     return o;
   }

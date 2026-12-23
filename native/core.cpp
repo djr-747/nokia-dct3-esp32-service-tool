@@ -233,7 +233,7 @@ const Chip& chipOf(std::string_view key) {
 }
 const Chip& exampleChip(const Model& m) {
   for (const auto& c : chips)
-    if (c.mib == m.mib && c.family == Family::C3 && !c.bottom) return c;
+    if (c.size() == m.size() && c.family == Family::C3 && !c.bottom) return c;
   throw Error("No example geometry for this flash window");
 }
 std::string panelName(Panel type) {

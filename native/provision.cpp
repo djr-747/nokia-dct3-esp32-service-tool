@@ -349,8 +349,9 @@ bool storeASum(const StoreABlock& s, uint16_t off, size_t len, uint32_t& sum) {
 void faidComplete(Bytes& eeprom, uint32_t payload, std::string_view imei14) {
   uint32_t bsum = 0;
   if (!imeiBlockSum(imei14, bsum)) return;
+  StoreABlock sa = storeAOpen(eeprom, payload);
   auto* base = eeprom.data() + payload;
-  const size_t avail = eeprom.size() - payload;
+  const size_t avail = sa.ok ? sa.flatLen : eeprom.size() - payload;
   auto get16 = [](const uint8_t* p) { return (uint32_t(p[0]) << 8) | p[1]; };
   auto put16 = [](uint8_t* p, uint32_t v) {
     p[0] = uint8_t(v >> 8);
@@ -433,11 +434,19 @@ void faidComplete(Bytes& eeprom, uint32_t payload, std::string_view imei14) {
   if (multipleCells) {
     for (size_t off : cells) {
       uint8_t* c = base + off;
-      if (get16(c) != computed) put16(c, computed);
+      if (get16(c) != computed) {
+        put16(c, computed);
+        if (sa.ok) require(storeAWrite(sa, uint16_t(off), c, 2),
+                           "Cannot update Store-A FAID completion");
+      }
     }
     return;
   }
-  if (cell && get16(cell) != computed) put16(cell, computed);
+  if (cell && get16(cell) != computed) {
+    put16(cell, computed);
+    if (sa.ok) require(storeAWrite(sa, uint16_t(cell - base), cell, 2),
+                       "Cannot update Store-A FAID completion");
+  }
 }
 void provisionVirginPairSlots(uint8_t* base, size_t avail, View pair) {
   if (avail < 0x110) return;
@@ -447,8 +456,9 @@ void provisionVirginPairSlots(uint8_t* base, size_t avail, View pair) {
     std::copy(pair.begin(), pair.end(), base + off);
 }
 void ffsRefresh(Bytes& eeprom, uint32_t payload, uint8_t algo, View cobba) {
+  StoreABlock sa = storeAOpen(eeprom, payload);
   auto* base = eeprom.data() + payload;
-  const size_t len = eeprom.size() - payload;
+  const size_t len = sa.ok ? sa.flatLen : eeprom.size() - payload;
   const auto p1 = encodeRecord(Lock1Def, algo, 2, cobba);
   const auto p2 = encodeRecord(Rom6Lock2Def, algo, 2, cobba);
   std::array<uint8_t, 24> pair{};
@@ -473,16 +483,20 @@ void ffsRefresh(Bytes& eeprom, uint32_t payload, uint8_t algo, View cobba) {
       if (j > i && !ffsSteps(part, j - stride, j)) break;
       uint8_t* pay = base + j + 4;
       View slot(pay, 24);
-      if (!allErased(slot) && !std::equal(pair.begin(), pair.end(), slot.begin()))
+      if (!allErased(slot) && !std::equal(pair.begin(), pair.end(), slot.begin())) {
         std::copy(pair.begin(), pair.end(), pay);
+        if (sa.ok) require(storeAWrite(sa, uint16_t(j + 4), pair.data(), pair.size()),
+                           "Cannot update Store-A FFS pair");
+      }
     }
     i = j;
   }
 }
 void ckdirRefresh(Bytes& eeprom, uint32_t payload, uint32_t sum) {
   static constexpr std::array<uint8_t, 4> hdr = {0x10, 0xB0, 0x01, 0x1C};
+  StoreABlock sa = storeAOpen(eeprom, payload);
   auto* base = eeprom.data() + payload;
-  const size_t avail = eeprom.size() - payload;
+  const size_t avail = sa.ok ? sa.flatLen : eeprom.size() - payload;
   if (avail < 284) return;
   const size_t cap = std::min<size_t>(avail, 0x40000);
   for (size_t i = 0; i + 8 <= cap; ++i) {
@@ -491,6 +505,8 @@ void ckdirRefresh(Bytes& eeprom, uint32_t payload, uint32_t sum) {
     if (cell[0] != 0 || cell[1] != 0) return;
     cell[2] = uint8_t(sum >> 8);
     cell[3] = uint8_t(sum);
+    if (sa.ok) require(storeAWrite(sa, uint16_t(i + 6), cell + 2, 2),
+                       "Cannot update Store-A checksum directory");
     return;
   }
 }
@@ -671,14 +687,15 @@ bool locateRom6Identity(View eeprom, uint32_t& payloadOff) {
   static constexpr std::array<uint8_t, 6> prefix = {0xF0, 0xF0, 0xFF, 0xF8, 0x00, 0x01};
   static constexpr std::array<uint8_t, 6> magic = {'E', 'E', 'P', 'R', 'O', 'M'};
   if (eeprom.size() < 0x26 + Rom6IdentitySecCsumOff + 4) return false;
+  uint32_t found = 0;
   for (size_t i = 0; i + 0x26 + Rom6IdentitySecCsumOff + 4 <= eeprom.size(); ++i) {
     if (std::equal(prefix.begin(), prefix.end(), eeprom.begin() + i) &&
-        std::equal(magic.begin(), magic.end(), eeprom.begin() + i + 6)) {
-      payloadOff = uint32_t(i + 0x26);
-      return true;
-    }
+        std::equal(magic.begin(), magic.end(), eeprom.begin() + i + 6))
+      found = uint32_t(i + 0x26);
   }
-  return false;
+  if (!found) return false;
+  payloadOff = found;  // Prefer the last/highest frame: 3610 relocates its active frame to 0x5F0000.
+  return true;
 }
 
 bool resolveRom6Field(View eeprom, uint32_t payloadOff, uint16_t off, uint8_t* out,
@@ -686,6 +703,51 @@ bool resolveRom6Field(View eeprom, uint32_t payloadOff, uint16_t off, uint8_t* o
   Bytes copy(eeprom.begin(), eeprom.end());
   StoreABlock sa = storeAOpen(copy, payloadOff);
   return storeARead(sa, off, out, len);
+}
+
+struct OrigImeiField {
+  uint16_t offset = 0;
+  explicit operator bool() const { return offset != 0; }
+};
+// Original IMEI mirror slots live in the model's resolved EEPROM identity
+// layout. The offsets are logical within the Store-A flat view. Firmware
+// writes the 8-byte encoded record (BCD14 XOR 0x65, check digit nibble plus
+// zero low nibble, XOR 0x65) directly at the service slot offset.
+OrigImeiField locateOrigImeiField(const Model& m) {
+  const std::string_view product = m.product;
+  if (product == "NSM-5" || product == "NSM-4" ||
+      product == "NAM-1" || product == "NAM-2") return {0x15C};
+  if (product == "NHM-2" || product == "NHM-3" || product == "NHM-5" ||
+      product == "NHM-6" || product == "NHM-9" || product == "NPM-5" ||
+      product == "NPE-3" || product == "NPB-1" || product == "NPB-1BB" ||
+      product == "NSB-6" || product == "NSB-7" ||
+      product == "NSM-2" || product == "NSM-3" || product == "NSM-3D")
+    return {0x13C};
+  return {};
+}
+
+// Encrypted security-code record field 0x0701: [cipher:4][00 00][FAID:2].
+// Firmware's menu verify compares this ciphertext, so it must follow both the
+// IMEI (ASCII cipher key) and the provisioned security code.
+constexpr std::array<uint8_t, 4> SecCodeKey = {0xE2, 0x16, 0x3B, 0xBC};
+struct SecCodeField {
+  uint16_t offset = 0;
+  explicit operator bool() const { return offset != 0; }
+};
+SecCodeField locateSecCodeField(const Model& m) {
+  const std::string_view product = m.product;
+  if (product == "NHM-5") return {0x66C};
+  if (product == "NHM-2") return {0x644};
+  if (product == "NHM-6" || product == "NHM-9" || product == "NPM-5") return {0x674};
+  if (product == "NAM-2") return {0x664};
+  if (product == "NSM-2" || product == "NSM-3" || product == "NSM-3D") return {0x568};
+  if (product == "NSM-5" || product == "NSM-4") return {0x680};
+  if (product == "NAM-1") return {0x674};
+  if (product == "NSB-6") return {0x56C};
+  if (product == "NSB-7") return {0x9D4};
+  if (product == "NPB-1") return {0x510};
+  if (product == "NPB-1BB") return {0x60C};
+  return {};
 }
 
 void bakeRom6Identity(Bytes& eeprom, const Model& m, const ProvisionIdentity& id,
@@ -714,7 +776,7 @@ void bakeRom6Identity(Bytes& eeprom, const Model& m, const ProvisionIdentity& id
     uint8_t exp[2]{};
     if (storeARead(sa, 0x154, exp, 2)) {
       const uint16_t limit = uint16_t(std::min<size_t>(sa.flatLen, 0x2A0u));
-      for (uint16_t field = 0x240; field + 2 <= limit; field = uint16_t(field + 2)) {
+      for (uint16_t field = 0x122; field + 2 <= limit; field = uint16_t(field + 2)) {
         uint32_t win = 0;
         uint8_t fld[2]{};
         if (!storeASum(sa, 0x120, size_t(field) - 0x120, win) ||
@@ -770,6 +832,41 @@ void bakeRom6Identity(Bytes& eeprom, const Model& m, const ProvisionIdentity& id
     syncResolved(Rom6IdentitySecCodeOff, base + Rom6IdentitySecCodeOff, 3);
     if (!serial.empty()) syncResolved(0x128, base + 0x128, 9);
   }
+  if (const OrigImeiField orig = locateOrigImeiField(m)) {
+    require(size_t(orig.offset) + 8 <= (sa.ok ? sa.flatLen : eeprom.size() - payload),
+            "EEPROM identity block is too short for the original IMEI record");
+    std::array<uint8_t, 8> encoded{};
+    for (size_t i = 0; i < 7; ++i) encoded[i] = uint8_t(id.imeiBcd[i] ^ 0x65u);
+    const int check = luhnDigit(id.imei14);
+    require(check >= 0, "IMEI must be 14 digits");
+    encoded[7] = uint8_t(uint8_t(check << 4) ^ 0x65u);
+    std::copy(encoded.begin(), encoded.end(), base + orig.offset);
+    if (sa.ok) syncResolved(orig.offset, base + orig.offset, encoded.size());
+  }
+  if (const SecCodeField secEnc = locateSecCodeField(m)) {
+    require(size_t(secEnc.offset) + 4 <= (sa.ok ? sa.flatLen : eeprom.size() - payload),
+            "EEPROM identity block is too short for the security-code record");
+    require(id.imei15.size() == 15 && seccode.size() == 5,
+            "Invalid IMEI or security code for encrypted record");
+    const std::array<uint8_t, 4> packed = {uint8_t(seccode.size()), code[0], code[1], code[2]};
+    std::array<uint8_t, 4> cipher{};
+    for (size_t i = 0; i < 4; ++i)
+      cipher[i] = uint8_t(packed[i] ^ uint8_t(id.imei15[11 + i]) ^ SecCodeKey[i]);
+    std::copy(cipher.begin(), cipher.end(), base + secEnc.offset);
+    if (sa.ok) syncResolved(secEnc.offset, base + secEnc.offset, cipher.size());
+    // The 8-byte security-state record is [cipher:4][00 00][identity ck:2].
+    // Virgin stores can leave the reserved middle bytes erased; the firmware's
+    // own write zeroes them, and some models refuse the record otherwise.
+    require(size_t(secEnc.offset) + 8 <= (sa.ok ? sa.flatLen : eeprom.size() - payload),
+            "EEPROM identity block is too short for the security-code record");
+    base[secEnc.offset + 4] = 0;
+    base[secEnc.offset + 5] = 0;
+    uint32_t identSum = 0x11;
+    for (char c : id.imei15) identSum += uint8_t(c);
+    base[secEnc.offset + 6] = uint8_t((identSum >> 8) & 0xFF);
+    base[secEnc.offset + 7] = uint8_t(identSum & 0xFF);
+    if (sa.ok) syncResolved(secEnc.offset + 4, base + secEnc.offset + 4, 4);
+  }
   for (uint16_t field : csumFields) {
     uint32_t win = 0;
     uint8_t exp[2]{};
@@ -778,6 +875,8 @@ void bakeRom6Identity(Bytes& eeprom, const Model& m, const ProvisionIdentity& id
             "Cannot sum Store-A original-IMEI region");
     const uint32_t value = (win - exp[0] - exp[1]) & 0xFFFFu;
     uint8_t be[2] = {uint8_t(value >> 8), uint8_t(value)};
+    base[field] = be[0];
+    base[field + 1] = be[1];
     require(storeAWrite(sa, field, be, 2),
             "Cannot update Store-A original-IMEI checksum");
   }
@@ -792,6 +891,7 @@ void bakeRom6Identity(Bytes& eeprom, const Model& m, const ProvisionIdentity& id
   base[Rom6IdentitySecCsumOff + 1] = uint8_t(sum >> 16);
   base[Rom6IdentitySecCsumOff + 2] = uint8_t(sum >> 8);
   base[Rom6IdentitySecCsumOff + 3] = uint8_t(sum);
+  if (sa.ok) syncResolved(Rom6IdentitySecCsumOff, base + Rom6IdentitySecCsumOff, 4);
   ckdirRefresh(eeprom, payload, sum);
   faidComplete(eeprom, payload, id.imei14);
   if (sa.ok && m.board.layout == Layout::ReservedTail) {

@@ -234,7 +234,7 @@ void familyDisplays() {
     }
     ++profiles;
     for (const auto& c : chips) {
-      if (c.mib != m.mib) continue;
+      if (c.size() != m.size()) continue;
       auto spec = string(m.name) + " charger " + hex(c.id, 8);
       require(issue("read " + spec + " " + hex(m.end() - Page) + " 1 10 20 07006401") ==
                       "DONE gpio21=0 rest=0\n" &&
@@ -259,12 +259,12 @@ void familyDisplays() {
   for (const auto& m : models) {
     if (!m.config || m.vpp() || m.dualBankRisk || m.invertedA21()) continue;
     for (const auto& c : chips) {
-      if (!c.standaloneWritable() || c.mib != m.mib) continue;
+      if (!c.standaloneWritable() || c.size() != m.size()) continue;
       ++expectedWriters;
       if (c.family == Family::Sharp) ++expectedSharp;
     }
   }
-  require(profiles == 28 && sharpWrites == expectedSharp && writes == expectedWriters,
+  require(profiles == 30 && sharpWrites == expectedSharp && writes == expectedWriters,
           "Missing family profile or writer");
 }
 void writer() {
@@ -286,10 +286,10 @@ void writer() {
   const auto finalPacket = payload(large, Digest{});
   require(issue(bind) == "BOUND\n", "Bind");
   require(issue(first, packet) == "SEND 0 4176\nDONE gpio21=0 rest=0\n" &&
-              algorithm == lcdClassic008988C2 && tag == 0x04003201,
+              algorithm == lcdWriterFor(modelOf("8210"), 0x008988c2) && tag == 0x04003201,
           "Small verify job");
   require(issue(last, finalPacket) == "SEND 1 24816\nDONE gpio21=0 rest=0\n" &&
-              algorithm == lcdClassic008988C2,
+              algorithm == lcdWriterFor(modelOf("8210"), 0x008988c2),
           "Full verify job");
   reject(last, finalPacket);
   issue(bind);

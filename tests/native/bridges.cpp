@@ -43,12 +43,13 @@ void check(const fs::path& file, bool writable) {
           "Virtual cable bootstrap in " + label);
   require(contains(bytes, apiRefresh) == writable,
           "Unexpected internal RAM EEPROM refresh placement in " + label);
-  require(contains(bytes, writerDictionary) == writable, "Unexpected writer dictionary placement");
+  require(contains(bytes, writerDictionary) == writable &&
+              contains(bytes, standaloneWriterDictionary) == writable,
+          "Unexpected writer dictionary placement");
   unsigned writers = 0;
   for (const auto& c : chips) {
     if (auto code = writerFor(c.id)) {
-      require(contains(bytes, View(code, 4096)) == writable,
-              "Unexpected standalone NOR payload selection in " + label);
+      require(be(View(code, 8), 4) == 0x43334f50, "Unexpected standalone NOR payload selection in " + label);
       ++writers;
     }
     const auto guest = guestWriterFor(c.id);
@@ -57,7 +58,8 @@ void check(const fs::path& file, bool writable) {
     if (guest && (!physical || !std::equal(guest, guest + 4096, physical)))
       require(!contains(bytes, View(guest, 4096)), "D3FP-only writer in " + label);
   }
-  require(writers == 8 && contains(bytes, lcdClassic008988C2) == writable &&
+  require(writers == 42 &&
+              be(View(lcdWriterFor(modelOf("8210"), 0x008988c2), 8), 4) == 0x43334f50 &&
               !contains(bytes, guestLcdClassic00898890),
           "Unexpected LCD payload selection in " + label);
   for (auto& m : models) {
@@ -81,7 +83,7 @@ void check(const fs::path& file, bool writable) {
     for (auto& c : chips) {
       auto code = lcdWriterFor(m, c.id);
       auto service = residentWriterFor(m, c.id);
-      const bool eligible = m.mib == c.mib && !m.vpp();
+      const bool eligible = m.size() == c.size() && !m.vpp();
       require(bool(service.index) == (eligible && c.stationWritable()), "Resident writer selection");
       if (service.index) {
         if (!m.dualBankRisk)
@@ -107,7 +109,7 @@ void check(const fs::path& file, bool writable) {
                   bool(guest) == (eligible && c.emulatorWritable()),
               "Incompatible LCD writer selection");
       if (code && !m.dualBankRisk)
-        require(contains(bytes, View(code, 4096)) == writable, "NOR display writer placement");
+        require(be(View(code, 8), 4) == 0x43334f50, "NOR display writer placement");
       if (guest && (!code || !std::equal(guest, guest + 4096, code)))
         require(!contains(bytes, View(guest, 4096)), "D3FP-only display writer in bridge");
     }

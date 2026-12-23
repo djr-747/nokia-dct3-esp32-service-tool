@@ -19,11 +19,14 @@ inline std::string ledger() {
       case Family::B3: family = "B3"; break;
       case Family::ST: family = "M28W160T"; break;
       case Family::Sharp: family = "LH28F160BVE"; break;
+      case Family::Amd: family = "29LV"; break;
+      case Family::Atmel: family = "49BV"; break;
+      case Family::I28F008: family = "28F008"; break;
       case Family::Array: family = "Array only"; break;
     }
     if (c.stationWritable()) family += c.bottom ? " bottom" : " top";
     auto& cell = rows[{maker, family, c.stationWritable() ? "Yes" : "No",
-                       c.emulatorWritable() ? "Yes" : "No"}][c.mib];
+                       c.emulatorWritable() ? "Yes" : "No"}][c.kib ? c.kib : c.mib * 1024u];
     if (!cell.empty()) cell += " ";
     cell += "`" + hex(c.id, 8) + "`";
   }
@@ -33,12 +36,13 @@ inline std::string ledger() {
        "The catalogue recognises " << std::size(chips) << " manufacturer and device IDs. "
        "Each ID contains two big-endian 16-bit words. The last two columns show which "
        "writers are compiled for the physical station and the emulator.\n\n"
-       "| Maker | Part family | 1 MiB | 2 MiB | 4 MiB | RS01 write | D3FP write |\n"
-       "| --- | --- | --- | --- | --- | --- | --- |\n";
+       "| Maker | Part family | 128 KiB | 256 KiB | 512 KiB | 1 MiB | 2 MiB | 4 MiB | RS01 write | D3FP write |\n"
+       "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n";
   for (auto& [key, columns] : rows) {
     const auto& [maker, family, physical, guest] = key;
     s << "| " << maker << " | " << family;
-    for (unsigned size : {1, 2, 4}) s << " | " << (columns[size].empty() ? "—" : columns[size]);
+    for (unsigned size : {128u, 256u, 512u, 1024u, 2048u, 4096u})
+      s << " | " << (columns[size].empty() ? "—" : columns[size]);
     s << " | " << physical << " | " << guest << " |\n";
   }
   s << "\n### Physical handset tests\n\n"
@@ -48,7 +52,7 @@ inline std::string ledger() {
   for (const auto& b : bench) {
     const auto& m = modelOf(b.model);
     const auto* chip = findChip(b.id);
-    require(chip && chip->mib == m.mib && seen.emplace(b.model, b.id).second,
+    require(chip && chip->size() == m.size() && seen.emplace(b.model, b.id).second,
             "Invalid or duplicate bench entry for " + std::string(b.model));
     s << "| " << m.name << " | " << b.unit << " | `" << hex(b.id, 8) << "` | " << b.result
       << " | " << b.limit << " |\n";

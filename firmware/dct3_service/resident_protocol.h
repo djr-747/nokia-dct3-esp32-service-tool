@@ -178,7 +178,7 @@ bool startResident(char** args, esp_timer_handle_t timer) {
   if (api) useDefaultBt2();
   if (!validFrame()) return false;
   f.chip = dct3::findChip(bigEndian(info + count - 9));
-  if (!eeprom && (!f.chip || f.chip->mib != f.model->mib || !validInfo(f.chip->id, false)))
+  if (!eeprom && (!f.chip || f.chip->size() != f.model->size() || !validInfo(f.chip->id, false)))
     return false;
   live.f.chip = f.chip;
   auto code = eeprom ? eeReadFor(*f.model) : residentReaderFor(*f.model);
@@ -197,10 +197,12 @@ bool startResident(char** args, esp_timer_handle_t timer) {
   }
 #endif
   // This is board configuration, independent of the installed firmware.
-  const bool ramp = !eeprom && f.model->board.supply == dct3::Supply::Ramp56C3 && info[1] == 0xa1 &&
-                    f.chip->family == dct3::Family::C3 && !f.chip->bottom;
+  const bool ramp54 = !eeprom && f.model->board.supply == dct3::Supply::Ramp54;
+  const bool ramp56 = !eeprom && f.model->board.supply == dct3::Supply::Ramp56C3 &&
+                      info[1] == 0xa1 && f.chip->family == dct3::Family::C3 && !f.chip->bottom;
+  const bool ramp = ramp54 || ramp56;
   const auto& mem = f.model->board.i2c;
-  const uint32_t norOption = (ramp ? RS_RAMP56 : 0) |
+  const uint32_t norOption = (ramp54 ? RS_RAMP54 : 0) | (ramp56 ? RS_RAMP56 : 0) |
                              (f.model->invertedA21() ? RS_INVERT_A21 : 0) |
                              (f.model->board.genOut1Vpp ? RS_GENOUT1_VPP : 0);
   const uint32_t option = eeprom ? EE_OPTION(mem.kib, mem.scl, mem.writeControl) : norOption;

@@ -59,6 +59,72 @@ uint32_t address(const std::string& s, const Model& m) {
   return a;
 }
 }  // namespace
+void parseServiceIdentityLine(const std::string& line, Completion& result) {
+  std::string_view text(line);
+  if (text.starts_with("FBUS ")) text.remove_prefix(5);
+  const size_t imeiAt = text.starts_with("Phone IMEI ")    ? 11
+                        : text.starts_with("Service IMEI ") ? 13
+                                                            : text.size();
+  if (imeiAt < text.size()) {
+    result.imei.assign(text.substr(imeiAt, 15));
+    auto field = [&](std::string_view name, std::string& dst, size_t chars) {
+      auto pos = text.find(name);
+      if (pos != std::string_view::npos) dst.assign(text.substr(pos + name.size(), chars));
+    };
+    field("COBBA ", result.cobba, 8);
+    field("MSID ", result.msid, 26);
+    field("Flash CRC ", result.flashCrc, 8);
+  }
+  auto tail = [&](std::string_view name, std::string& dst) {
+    if (!text.starts_with(name)) return;
+    auto value = text.substr(name.size());
+    while (!value.empty() &&
+           (value.back() == ' ' || value.back() == '\r' || value.back() == '\t'))
+      value.remove_suffix(1);
+    if (!value.empty()) dst.assign(value);
+  };
+  tail("Security code ", result.seccode);
+  tail("Product serial ", result.serial);
+}
+void applyEepromProvisionIdentity(EepromProvisionForm& form, const Completion& result) {
+  auto digits = [](std::string_view s) {
+    return !s.empty() && std::all_of(s.begin(), s.end(),
+                                     [](unsigned char c) { return c >= '0' && c <= '9'; });
+  };
+  auto hex = [](unsigned char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+  };
+  if (result.imei.size() == 15 && digits(result.imei)) form.imei = result.imei;
+  if (result.cobba.size() == 8 &&
+      std::all_of(result.cobba.begin(), result.cobba.end(),
+                  [&](unsigned char c) { return hex(c); }))
+    form.cobba = result.cobba;
+  if (result.flashCrc.size() == 8 &&
+      std::all_of(result.flashCrc.begin(), result.flashCrc.end(),
+                  [&](unsigned char c) { return hex(c); }))
+    form.flashCrc = result.flashCrc;
+  if (result.seccode.size() == 5 && digits(result.seccode)) form.seccode = result.seccode;
+}
+void applyProvisionIdentity(ProvisionForm& form, const Completion& result) {
+  auto digits = [](std::string_view s) {
+    return !s.empty() && std::all_of(s.begin(), s.end(),
+                                     [](unsigned char c) { return c >= '0' && c <= '9'; });
+  };
+  auto hex = [](unsigned char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+  };
+  if (result.imei.size() == 15 && digits(result.imei)) form.imei = result.imei;
+  if (result.cobba.size() == 8 &&
+      std::all_of(result.cobba.begin(), result.cobba.end(),
+                  [&](unsigned char c) { return hex(c); }))
+    form.cobba = result.cobba;
+  if (result.seccode.size() == 5 && digits(result.seccode)) form.seccode = result.seccode;
+  if (result.serial.size() == 9 &&
+      std::all_of(result.serial.begin(), result.serial.end(), [](unsigned char c) {
+        return (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+      }))
+    form.serial = result.serial;
+}
 Desktop::Desktop(const Options& o) : options(o) {
   auto& m = o.request.model ? *o.request.model : modelOf("8210");
   options.request.model = &m;
@@ -312,8 +378,17 @@ void Desktop::launch(Options o, bool ask) {
       if (ask) {
         if (o.fast) {
           auto r = fastReview(o, obs, nullptr);
+          if (!r.checksumIssues.empty() && !o.allowChecksumMismatch) {
+            result.checksumPrompt = true;
+            result.checksumIssues = std::move(r.checksumIssues);
+            result.pending = o;
+            return result;
+          }
           auto& p = r.changes;
           auto& m = *r.model;
+          std::string checksumNote;
+          for (const auto& issue : r.checksumIssues)
+            checksumNote += "WARNING: Image checksum mismatch: " + issue + "\n";
           result.overwrite = r.touchesSettings;
           result.digest = r.digest;
           result.review =
@@ -326,7 +401,7 @@ void Desktop::launch(Options o, bool ask) {
               (r.backupPath.empty()
                    ? "No backup image recorded; failure requires a full re-flash.\n"
                    : "Backup image  " + pathText(r.backupPath) + "\n") +
-              (r.warning.empty() ? "" : r.warning + "\n") +
+              (r.warning.empty() ? "" : r.warning + "\n") + checksumNote +
               std::string(
                   result.overwrite
                       ? "WARNING   Overwriting EEPROM can destroy the IMEI, identity and calibration."
@@ -342,8 +417,17 @@ void Desktop::launch(Options o, bool ask) {
                    : "Keep power and both cables connected until the write finishes.");
         } else {
           auto reviewData = review(o, obs, true);
+          if (!reviewData.checksumIssues.empty() && !o.allowChecksumMismatch) {
+            result.checksumPrompt = true;
+            result.checksumIssues = std::move(reviewData.checksumIssues);
+            result.pending = o;
+            return result;
+          }
           auto& p = reviewData.changes;
           auto& m = *reviewData.source.model;
+          std::string checksumNote;
+          for (const auto& issue : reviewData.checksumIssues)
+            checksumNote += "WARNING: Image checksum mismatch: " + issue + "\n";
           bool emu = reviewData.source.emulated;
           result.overwrite = changesSettings(m, reviewData.source.data, reviewData.desired);
           if (emu) result.sourceDigest = hash(reviewData.source.data);
@@ -355,7 +439,7 @@ void Desktop::launch(Options o, bool ask) {
               ScopeLabels[int(o.target.scope)] + "\n" + quantity(p.changes, "changed byte") +
               "    " + quantity(p.eraseCount, "erase") + "    " +
               quantity(p.programCount, "page") + "\n" +
-              (reviewData.warning.empty() ? "" : reviewData.warning + "\n") +
+              (reviewData.warning.empty() ? "" : reviewData.warning + "\n") + checksumNote +
               std::string(
                   result.overwrite
                       ? "WARNING   Overwriting EEPROM can destroy the IMEI, identity and calibration."
@@ -420,15 +504,25 @@ void Desktop::endTask(Completion result) {
     progress = stopping ? "Stopped" : result.error;
     lastResult = stopping ? "Stopped" : "Error";
   } else if (!result.cobba.empty() || !result.imei.empty() || !result.msid.empty() ||
-             !result.flashCrc.empty()) {
+             !result.flashCrc.empty() || !result.seccode.empty() || !result.serial.empty() ||
+             result.forProvision || result.forEepromProvision) {
     if (!result.cobba.empty()) {
       provisionForm.cobba = result.cobba;
       serviceForm.cobba = result.cobba;
+      eepromForm.cobba = result.cobba;
       say("COBBA " + result.cobba, Good);
     }
     if (!result.imei.empty()) serviceForm.imei = result.imei;
     if (!result.msid.empty()) serviceForm.msid = result.msid;
     if (!result.flashCrc.empty()) serviceForm.flashCrc = result.flashCrc;
+    if (result.forProvision) {
+      applyProvisionIdentity(provisionForm, result);
+      say("Provision identity fields updated from handset", Good);
+    }
+    if (result.forEepromProvision) {
+      applyEepromProvisionIdentity(eepromForm, result);
+      say("EEPROM provision identity fields updated from handset", Good);
+    }
     percent = 100;
     progress = "Ready";
     lastResult = "Done";
@@ -451,6 +545,11 @@ void Desktop::endTask(Completion result) {
       progress = "Ready";
       lastResult = "Done";
     }
+  } else if (!result.eepromImage.empty() && !stopping) {
+    say("EEPROM identity image ready  " + pathText(result.eepromImage), Good);
+    percent = 100;
+    progress = "Ready";
+    lastResult = "Done";
   } else if (!result.packages.empty() && !stopping && !exitPending) {
     packages = std::move(result.packages);
     std::vector<Item> rows;
@@ -460,6 +559,18 @@ void Desktop::endTask(Completion result) {
     lastResult = "Choose";
     say(quantity(packages.size(), "checked package") + ". Select a language pack.", Blue);
     popup(Package, std::move(rows), 0, std::min(760, w - 42));
+  } else if (result.checksumPrompt && !stopping) {
+    approved = std::move(result.pending);
+    checksumQuestion = true;
+    std::string lines = "Image checksum mismatch detected.\n\n";
+    for (const auto& issue : result.checksumIssues) lines += "WARNING   " + issue + "\n";
+    lines += "\nFix the checksums in the target image, or continue without fixing.\n"
+             "Continuing with a damaged image may leave the handset unbootable.";
+    title = "Image checksum mismatch";
+    body = std::move(lines);
+    modal = Modal::Question;
+    progress = "Waiting for checksum choice";
+    lastResult = "Review";
   } else if (!result.digest.empty() && !stopping) {
     approved.approval = result.digest;
     approved.reviewedSource = result.sourceDigest;
@@ -591,9 +702,61 @@ void Desktop::buildProvision() {
   busy = true;
 }
 
-void Desktop::runService(bool write) {
+void Desktop::buildEepromProvision() {
+  if (busy) return;
+  require(!eepromForm.input.empty(), "Choose an EEPROM image or backup directory");
+  require(!eepromForm.imei.empty(), "Enter the IMEI");
+  require(!eepromForm.cobba.empty(), "Enter the COBBA serial");
+  fs::path outPath =
+      eepromForm.output.empty()
+          ? fs::current_path() / "dct3-output" /
+                (std::string(model().name) + "-eeprom-provision-" + now() + ".bin")
+          : fromText(eepromForm.output);
+  require(!fs::exists(outPath), "Choose a fresh provision output path");
+  eepromForm.output = pathText(outPath);
+  Options o;
+  o.command = "eeprom";
+  o.eepromAction = "provision";
+  o.request.model = options.request.model;
+  o.request.power = options.request.power;
+  o.files = {fromText(eepromForm.input)};
+  o.imei = eepromForm.imei;
+  o.cobba = eepromForm.cobba;
+  o.flashCrc = eepromForm.flashCrc;
+  o.seccode = eepromForm.seccode.empty() ? "12345" : eepromForm.seccode;
+  o.output = outPath;
+  modal = Modal::Closed;
+  owner = Nil;
+  setFocus(Nil);
+  dirty = true;
+  stopping = false;
+  progress = "Provisioning EEPROM";
+  percent = 0;
+  lastResult = "Working";
+  task = std::async(std::launch::async, [this, o, outPath] {
+    Completion result;
+    try {
+      Observer obs{
+          [this](const std::string& line) { emit({line}); },
+          [this](const std::string& label, uint32_t n, uint32_t total) {
+            emit({label, n, total});
+          },
+          [this] { return stopping.load(); }};
+      run(o, obs);
+      result.eepromImage = outPath;
+    } catch (const std::exception& e) {
+      result.error = e.what();
+    }
+    return result;
+  });
+  busy = true;
+}
+
+void Desktop::runService(bool write, bool forProvision, bool forEepromProvision) {
   if (busy) return;
   require(!port.empty(), "Select a port");
+  if (forProvision || forEepromProvision)
+    require(!emulated(), "Read identity needs a physical ESP32 bridge");
   if (write) {
     require(!serviceForm.imei.empty(), "Enter the IMEI");
   }
@@ -602,7 +765,11 @@ void Desktop::runService(bool write) {
   o.request.port = port;
   o.request.power = options.request.power;
   o.request.model = options.request.model;
-  o.bus = serviceForm.fbus ? "fbus" : "mbus";
+  o.bus = (forProvision        ? provisionForm.fbus
+           : forEepromProvision ? eepromForm.fbus
+                                : serviceForm.fbus)
+              ? "fbus"
+              : "mbus";
   o.readService = !write;
   if (write) {
     o.imei = serviceForm.imei;
@@ -623,25 +790,14 @@ void Desktop::runService(bool write) {
   progress = write ? "Service identity write" : "Service identity read";
   percent = 0;
   lastResult = "Working";
-  task = std::async(std::launch::async, [this, o] {
+  task = std::async(std::launch::async, [this, o, forProvision, forEepromProvision] {
     Completion result;
+    result.forProvision = forProvision;
+    result.forEepromProvision = forEepromProvision;
     try {
       Observer obs{
           [this, &result](const std::string& line) {
-            const size_t imeiAt = line.rfind("Phone IMEI ", 0) == 0    ? 11
-                                  : line.rfind("Service IMEI ", 0) == 0 ? 13
-                                                                       : line.size();
-            if (imeiAt < line.size()) {
-              result.imei = line.substr(imeiAt, 15);
-              auto field = [&](const char* name, std::string& dst, size_t chars) {
-                auto pos = line.find(name);
-                if (pos != std::string::npos)
-                  dst = line.substr(pos + std::strlen(name), chars);
-              };
-              field("COBBA ", result.cobba, 8);
-              field("MSID ", result.msid, 26);
-              field("Flash CRC ", result.flashCrc, 8);
-            }
+            parseServiceIdentityLine(line, result);
             emit({line});
           },
           [this](const std::string& label, uint32_t n, uint32_t total) {
@@ -725,6 +881,7 @@ void Desktop::doAction(Control id, int value) {
                                {"Read " + size + " once", EeRead},
                                {"Check file checksums...", EeCheck},
                                {"Repair a copy...", EeRepair},
+                               {"Provision identity offline...", EeProvision},
                                {"Compare with phone...", EeVerify},
                                {"Restore entire EEPROM...", EeRestore}}, 0, 240);
       return;
@@ -738,6 +895,38 @@ void Desktop::doAction(Control id, int value) {
     case EeVerify:
     case EeRestore:
       browse(id);
+      return;
+    case EeProvision: {
+      if (eepromForm.output.empty() || fs::exists(fromText(eepromForm.output)))
+        eepromForm.output =
+            pathText(fs::current_path() / "dct3-output" /
+                     (std::string(model().name) + "-eeprom-provision-" + now() + ".bin"));
+      if (eepromForm.imei.empty())
+        eepromForm.imei = !serviceForm.imei.empty() ? serviceForm.imei : provisionForm.imei;
+      if (eepromForm.cobba.empty())
+        eepromForm.cobba = !serviceForm.cobba.empty() ? serviceForm.cobba : provisionForm.cobba;
+      if (eepromForm.flashCrc.empty() && !serviceForm.flashCrc.empty())
+        eepromForm.flashCrc = serviceForm.flashCrc;
+      modal = Modal::EepromProvision;
+      owner = Nil;
+      setFocus(EepImei);
+      dirty = true;
+      return;
+    }
+    case EepInputBrowse:
+      browse(id);
+      return;
+    case EepReadCobba:
+      readCobba(false);
+      return;
+    case EepReadIdentity:
+      runService(false, false, true);
+      return;
+    case EepFbus:
+      eepromForm.fbus = !eepromForm.fbus;
+      return;
+    case EepBuild:
+      buildEepromProvision();
       return;
     case Service:
       if (serviceForm.imei.empty() && !provisionForm.imei.empty())
@@ -773,6 +962,12 @@ void Desktop::doAction(Control id, int value) {
       return;
     case ProvReadCobba:
       readCobba(false);
+      return;
+    case ProvReadIdentity:
+      runService(false, true);
+      return;
+    case ProvFbus:
+      provisionForm.fbus = !provisionForm.fbus;
       return;
     case ProvBuild:
       buildProvision();
@@ -876,7 +1071,7 @@ void Desktop::doAction(Control id, int value) {
       int current = 0;
       for (size_t i = 0; i < std::size(chips); ++i) {
         auto& c = chips[i];
-        if (c.mib != model().mib || !c.stationWritable()) continue;
+        if (c.size() != model().size() || !c.stationWritable()) continue;
         if (options.geometry && options.geometry->id == c.id) current = int(list.size());
         list.push_back({hex(c.id, 8) + "   " + c.name, ChipList, int(i)});
       }
@@ -990,6 +1185,26 @@ void Desktop::doAction(Control id, int value) {
                 "\n\n" + m.note);
       return;
     }
+    case ChecksumFix:
+    case ChecksumContinue: {
+      if (modal != Modal::Question || !checksumQuestion) return;
+      Options next = approved;
+      if (id == ChecksumFix) {
+        next.fixChecksums = true;
+        next.allowChecksumMismatch = false;
+      } else {
+        next.fixChecksums = false;
+        next.allowChecksumMismatch = true;
+      }
+      next.approval.clear();
+      next.reviewedSource.clear();
+      modal = Modal::Closed;
+      checksumQuestion = false;
+      approved = next;
+      setFocus(Nil);
+      launch(std::move(next), true);
+      return;
+    }
     case Stop:
       if (busy && !stopping.exchange(true)) {
         say("Stopping at the next safe boundary. Keep power connected.", Red);
@@ -1021,6 +1236,16 @@ void Desktop::doAction(Control id, int value) {
     case Folder:
       chooseFile(true);
       return;
+    case NewFolder: {
+      require(!browserText.empty(), "Enter a new folder name");
+      fs::path target = folder / fromText(browserText);
+      require(!fromText(browserText).is_absolute(), "Enter a folder name, not a full path");
+      std::error_code ec;
+      require(!fs::exists(target, ec), "Folder or file already exists");
+      require(fs::create_directory(target, ec), "Cannot create folder");
+      readFolder(target);
+      return;
+    }
     case FileItem:
       if (value >= 0 && value < int(entries.size())) {
         highlight = value;

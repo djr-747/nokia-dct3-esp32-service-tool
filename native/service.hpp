@@ -28,9 +28,19 @@ struct ServiceResult {
   bool haveMsid = false;
   bool msidMatched = false;
   std::string imei15, originalImei, romver;
+  uint8_t selector = 0x4F;
+  std::string softwareVersion, productCode, languagePack, profile, mcuChecksum;
+  std::string asicVersion, cobbaVersion, dspExternal, securityCode;
+  std::string orderNumber, productSerial, basicProductCode;
+  std::string manufactureMonth, purchaseDate;
+  std::array<std::string, 4> simlock;
+  bool haveSimlock = false;
   bool verified = false, originalVerified = false;
   bool resetSent = false, powerDownSent = false;
 };
+
+std::string serviceReplyText(View payload, size_t offset);
+bool serviceParseSimlock(View data, std::array<std::string, 4>& locks);
 
 ServiceResult runServiceProvision(ServiceLink& link, const ProvisionIdentity& id,
                                   const ServiceOptions& options = {},

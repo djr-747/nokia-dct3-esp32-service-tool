@@ -18,7 +18,8 @@ struct Wire {
   bool high = true, invalid = false;
   Bytes reply, pixels, commands;
   Bytes array;
-  unsigned device = 0x88c2, mode = 0xff, probes = 0;
+  unsigned device = 0x88c2, mode = 0xff, probes = 0, jedecStep = 0;
+  uint32_t chipId = 0x008988c2;
   size_t disconnect = 0;
   unsigned clocks = 0, direction = 0, ledDirection = 0;
   Bytes backlight;
@@ -137,7 +138,9 @@ void test(uint8_t ready, bool writer = false, bool mismatch = false, size_t disc
     b.array = data;
     if (mismatch) b.array[Page + 3] ^= 1;
     b.expected = 24;
-    algorithm.assign(std::begin(lcdClassic008988C2), std::end(lcdClassic008988C2));
+    const uint8_t* classic = lcdWriterFor(modelOf("8210"), 0x008988c2);
+    require(classic != nullptr, "Missing 8210 Classic display writer");
+    algorithm.assign(classic, classic + 4096);
     append(algorithm, batch.encode());
     algorithm[16] = 4;  // CHECK
   } else {

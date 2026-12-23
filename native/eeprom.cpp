@@ -1,4 +1,5 @@
 #include "eeprom.hpp"
+#include "provision.hpp"
 #include "../firmware/handset/serial_eeprom.h"
 #include <algorithm>
 #include <sstream>
@@ -47,6 +48,155 @@ void compareEeprom(View expected, View actual) {
   require(expected.size() == actual.size(), "EEPROM readback size mismatch");
   for (size_t i = 0; i < expected.size(); ++i)
     if (expected[i] != actual[i]) throw Error("EEPROM differs at byte 0x" + hex(i, 4));
+}
+
+struct EepromProvisionMap {
+  // Record 0x0001 is the low identity/security block. Its internal layout is
+  // fixed per model; the record IDs below are from the firmware's static
+  // external-EEPROM record directory.
+  uint8_t flidOff = 0x14;       // record 0x0001 FAID/FLASH-ID record
+  uint8_t simlockOff = 0x20;    // record 0x0001 SIMlock pair area
+  uint8_t simlockPairs = 1;     // 24-byte pair slots present in this layout
+  bool verbatimSimlock = false; // no IMEI-derived transit pad in the EEPROM
+  bool recordAreaCksum = true;  // legacy 0x3E sum over 0x00..0x3D
+  uint16_t originalImeiOff = 0x5C; // encoded original IMEI inside record 0x0001
+  uint16_t secStateOff = 0;     // record 0x0701 (8 bytes; bytes 6-7 checksum)
+  uint16_t secLevelOff = 0;     // record 0x0702 security-level setting
+  bool secCodeNewKey = false;   // cipher uses E2 16 3B BC instead of 00 FF FF FF
+  uint16_t faid704 = 0;         // 5110/5110i record 0x0704 identity-derived record
+  uint16_t faid706 = 0;         // 5110/5110i record 0x0706 identity-derived record
+  uint16_t faid705 = 0;         // record 0x0705 presence marker
+  uint16_t faid707 = 0;         // record 0x0707 presence marker
+};
+
+EepromProvisionMap provisionMap(const Model& m) {
+  const std::string_view name = m.name;
+  EepromProvisionMap map;
+  if (name == "3210") {
+    map = {.flidOff = 0x14, .simlockOff = 0x20, .simlockPairs = 10,
+           .verbatimSimlock = true, .recordAreaCksum = false,
+           .originalImeiOff = 0x13C, .secStateOff = 0x6C8, .secLevelOff = 0x6EE,
+           .secCodeNewKey = false};
+  } else if (name == "5110") {
+    map = {.flidOff = 0x14, .simlockOff = 0x20, .simlockPairs = 1,
+           .verbatimSimlock = false, .recordAreaCksum = true,
+           .originalImeiOff = 0x5C, .secStateOff = 0x2A0, .secLevelOff = 0x2C7,
+           .secCodeNewKey = true, .faid704 = 0x304, .faid706 = 0x32C,
+           .faid705 = 0x334, .faid707 = 0x335};
+  } else if (name == "5110i") {
+    // NSE-2 shifts FLID to 0x18 and the 20 SIMlock pairs to 0x44; the
+    // 0x14/0x24 pair stores still guard the identity and FLID records.
+    map = {.flidOff = 0x18, .simlockOff = 0x44, .simlockPairs = 20,
+           .verbatimSimlock = true, .recordAreaCksum = true,
+           .originalImeiOff = 0x25C, .secStateOff = 0x4A0, .secLevelOff = 0x4C7,
+           .secCodeNewKey = false, .faid704 = 0x500, .faid706 = 0x528,
+           .faid705 = 0x530, .faid707 = 0x531};
+  } else if (name == "5130") {
+    map = {.flidOff = 0x14, .simlockOff = 0x20, .simlockPairs = 1,
+           .verbatimSimlock = true, .recordAreaCksum = true,
+           .originalImeiOff = 0x5C, .secStateOff = 0x2A0, .secLevelOff = 0x2C7,
+           .secCodeNewKey = true};
+  } else if (name == "5190") {
+    // NSB-1 uses ten verbatim pair slots; record 0x11C/0x11E checksum owns
+    // the whole low area instead of the legacy one-pair 0x3E sum.
+    map = {.flidOff = 0x14, .simlockOff = 0x20, .simlockPairs = 10,
+           .verbatimSimlock = true, .recordAreaCksum = false,
+           .originalImeiOff = 0x13C, .secStateOff = 0x4A8, .secLevelOff = 0x4CF,
+           .secCodeNewKey = false};
+  } else if (name == "6110") {
+    map = {.flidOff = 0x14, .simlockOff = 0x20, .simlockPairs = 1,
+           .verbatimSimlock = false, .recordAreaCksum = true,
+           .originalImeiOff = 0x5C, .secStateOff = 0x380, .secLevelOff = 0x3A7,
+           .secCodeNewKey = true};
+  } else if (name == "6130") {
+    map = {.flidOff = 0x14, .simlockOff = 0x20, .simlockPairs = 1,
+           .verbatimSimlock = false, .recordAreaCksum = true,
+           .originalImeiOff = 0x5C, .secStateOff = 0x3B0, .secLevelOff = 0x3D7,
+           .secCodeNewKey = true};
+  } else if (name == "6150") {
+    map = {.flidOff = 0x14, .simlockOff = 0x20, .simlockPairs = 1,
+           .verbatimSimlock = false, .recordAreaCksum = true,
+           .originalImeiOff = 0x5C, .secStateOff = 0x3CC, .secLevelOff = 0x3F3,
+           .secCodeNewKey = false};
+  } else if (name == "6190") {
+    map = {.flidOff = 0x14, .simlockOff = 0x20, .simlockPairs = 10,
+           .verbatimSimlock = true, .recordAreaCksum = false,
+           .originalImeiOff = 0x13C, .secStateOff = 0x4A8, .secLevelOff = 0x4CF,
+           .secCodeNewKey = false};
+  } else if (name == "8810") {
+    map = {.flidOff = 0x14, .simlockOff = 0x20, .simlockPairs = 1,
+           .verbatimSimlock = true, .recordAreaCksum = true,
+           .originalImeiOff = 0x5C, .secStateOff = 0x17F4, .secLevelOff = 0x181B,
+           .secCodeNewKey = true};
+  } else {
+    throw Error(std::string(name) + " has no external EEPROM provisioning map");
+  }
+  return map;
+}
+
+std::array<uint8_t, 12> simlockPad(View imeiRecord) {
+  std::array<uint8_t, 24> x{};
+  for (size_t i = 0; i < 12; ++i) x[i] = x[12 + i] = imeiRecord[i];
+  for (size_t i = 0; i < 12; ++i) {
+    const unsigned p = unsigned(x[2 * i]) * unsigned(x[2 * i + 1]);
+    x[2 * i] = uint8_t(p);
+    x[2 * i + 1] = uint8_t(p >> 8);
+  }
+  std::array<uint8_t, 12> pad{};
+  for (size_t j = 0; j < 12; ++j) {
+    uint8_t s = uint8_t(~x[23 - j]), r = 0;
+    for (int b = 0; b < 8; ++b)
+      if (s & (1u << b)) r |= uint8_t(1u << (7 - b));
+    pad[j] = r;
+  }
+  return pad;
+}
+
+void provisionOffline(const Options& o, const Model& m, View data, const Observer& obs) {
+  require(!o.imei.empty(), "Supply --imei with the handset IMEI");
+  std::array<uint8_t, 4> cobba{}, flashCrc{}, hash{};
+  bool haveCobba = false, haveFlashCrc = false, haveHash = false;
+  if (!o.msid.empty()) {
+    auto msid = decode(o.msid);
+    require(msid.size() == 13, "MSID must be 13 bytes");
+    decodeMsid(View(msid), flashCrc, cobba, hash);
+    haveCobba = haveFlashCrc = haveHash = true;
+    if (!o.cobba.empty()) {
+      auto c = decode(o.cobba);
+      require(c.size() == 4 && std::equal(c.begin(), c.end(), cobba.begin()),
+              "COBBA conflicts with --msid");
+    }
+  }
+  if (!o.cobba.empty()) {
+    auto c = decode(o.cobba);
+    require(c.size() == 4, "COBBA serial must be four bytes");
+    std::copy(c.begin(), c.end(), cobba.begin());
+    haveCobba = true;
+  }
+  require(haveCobba, "Supply --cobba or --msid for the external EEPROM identity");
+  if (!o.flashCrc.empty()) {
+    auto f = decode(o.flashCrc);
+    require(f.size() == 4, "Flash CRC field must be four bytes");
+    if (haveFlashCrc)
+      require(std::equal(f.begin(), f.end(), flashCrc.begin()), "Flash CRC conflicts with --msid");
+    std::copy(f.begin(), f.end(), flashCrc.begin());
+    haveFlashCrc = true;
+  }
+  std::optional<View> crcView, hashView;
+  if (haveFlashCrc) crcView = View(flashCrc.data(), flashCrc.size());
+  if (haveHash) hashView = View(hash.data(), hash.size());
+  auto id = buildIdentity(m, o.imei, View(cobba.data(), cobba.size()), crcView, hashView, false);
+  if (!o.msid.empty()) {
+    auto msid = decode(o.msid);
+    require(std::equal(msid.begin(), msid.end(), id.msid.begin()),
+            "Minted MSID does not match --msid");
+  }
+  Bytes out(data.begin(), data.end());
+  provisionEeprom(out, m, id, o.seccode.empty() ? "12345" : o.seccode);
+  saveImage(o.output, out, obs);
+  auto shown = id;
+  shown.lock2 = encodeRom6Lock2(id.algo, View(cobba.data(), cobba.size()));
+  obs.say(identitySummary(shown));
 }
 
 void offline(const Options& o, const Model& m, View data, const Observer& obs) {
@@ -119,7 +269,9 @@ EepromCheck checkEeprom(const Model& m, View data) {
       record(0x40, 0x164, 2, 0x74);
       break;
     case RecordMap::Nsb:
-      record(0, 0x3e);
+      // Ten verbatim SIMlock pairs occupy 0x20..0x10F, so the legacy 0x3E
+      // area sum is not a field on NSB. The 0x11C/0x11E checksum covers the
+      // complete low area instead.
       record(0, 0x11c, 4);
       record(0x120, 0x1fe, 2, 0x154);
       break;
@@ -130,6 +282,78 @@ EepromCheck checkEeprom(const Model& m, View data) {
     default: throw Error("No EEPROM checksum map for this board");
   }
   return report;
+}
+
+void provisionEeprom(Bytes& data, const Model& m, const ProvisionIdentity& id,
+                     std::string_view seccode) {
+  sizeCheck(m, data);
+  require(!std::all_of(data.begin(), data.end(), [&](uint8_t b) { return b == data.front(); }),
+          "Uniform EEPROM image. Restore a known backup before provisioning records.");
+  const auto map = provisionMap(m);
+  require(id.imei15.size() == 15, "Invalid IMEI for external EEPROM provisioning");
+  require(seccode.size() == 5, "Security code must be five digits");
+  std::array<uint8_t, 3> code{};
+  for (size_t i = 0; i < 5; ++i) {
+    require(seccode[i] >= '0' && seccode[i] <= '9', "Security code must be digits");
+    if (i < 4) code[i / 2] |= uint8_t((seccode[i] - '0') << (i % 2 ? 0 : 4));
+    else code[2] |= uint8_t((seccode[i] - '0') << 4);
+  }
+  const size_t pairEnd = size_t(map.simlockOff) + size_t(map.simlockPairs) * 24u;
+  require(pairEnd <= data.size() && size_t(map.originalImeiOff) + 8 <= data.size() &&
+              size_t(map.secStateOff) + 8 <= data.size() && map.secLevelOff < data.size(),
+          "External EEPROM provisioning map lies outside the image");
+  if (map.faid704 || map.faid706)
+    require(size_t(map.faid704) + 8 <= data.size() && size_t(map.faid706) + 8 <= data.size() &&
+                map.faid705 < data.size() && map.faid707 < data.size(),
+            "External EEPROM FAID record lies outside the image");
+  std::copy(id.imei.begin(), id.imei.end(), data.begin());
+  std::copy(id.imeiBcd.begin(), id.imeiBcd.end(), data.begin() + 0x0C);
+  std::copy(id.faid.begin(), id.faid.end(), data.begin() + map.flidOff);
+  const auto lock2 = encodeRom6Lock2(id.algo, View(id.cobba.data(), id.cobba.size()));
+  const auto pad = map.verbatimSimlock ? std::array<uint8_t, 12>{}
+                                       : simlockPad(View(id.imei.data(), id.imei.size()));
+  for (unsigned pair = 0; pair < map.simlockPairs; ++pair) {
+    const uint32_t off = map.simlockOff + pair * 24u;
+    for (size_t i = 0; i < 12; ++i) {
+      data[off + i] = uint8_t(id.lock1[i] ^ pad[i]);
+      data[off + 12 + i] = uint8_t(lock2[i] ^ pad[i]);
+    }
+  }
+  {
+    const int check = luhnDigit(id.imei14);
+    require(check >= 0, "IMEI must be 14 digits");
+    std::array<uint8_t, 8> encoded{};
+    for (size_t i = 0; i < 7; ++i) encoded[i] = uint8_t(id.imeiBcd[i] ^ 0x65u);
+    encoded[7] = uint8_t(uint8_t(check << 4) ^ 0x65u);
+    std::copy(encoded.begin(), encoded.end(), data.begin() + map.originalImeiOff);
+  }
+  {
+    static constexpr std::array<uint8_t, 4> oldKey = {0x00, 0xFF, 0xFF, 0xFF};
+    static constexpr std::array<uint8_t, 4> newKey = {0xE2, 0x16, 0x3B, 0xBC};
+    const auto& key = map.secCodeNewKey ? newKey : oldKey;
+    const std::array<uint8_t, 4> packed{5, code[0], code[1], code[2]};
+    std::array<uint8_t, 8> state{};
+    for (size_t i = 0; i < 4; ++i)
+      state[i] = uint8_t(packed[i] ^ uint8_t(id.imei15[11 + i]) ^ key[i]);
+    uint32_t sum = 0x11;
+    for (char c : id.imei15) sum += uint8_t(c);
+    state[6] = uint8_t((sum >> 8) & 0xFF);
+    state[7] = uint8_t(sum & 0xFF);
+    std::copy(state.begin(), state.end(), data.begin() + map.secStateOff);
+  }
+  if (map.faid704 || map.faid706) {
+    static constexpr std::array<uint8_t, 8> serial = {'9', '0', '1', '9', '8', '7', '1', 0};
+    static constexpr std::array<uint8_t, 8> key = {0x5D, 0x09, 0x16, 0x58,
+                                                   0x05, 0x0C, 0x1D, 0x18};
+    std::array<uint8_t, 8> derived{};
+    for (size_t i = 0; i < 8; ++i) derived[i] = uint8_t(data[0x0C + i] ^ serial[i] ^ key[i]);
+    std::copy(derived.begin(), derived.end(), data.begin() + map.faid704);
+    std::copy(derived.begin(), derived.end(), data.begin() + map.faid706);
+    data[map.faid705] = 1;
+    data[map.faid707] = 1;
+  }
+  auto checked = checkEeprom(m, data);
+  data = std::move(checked.corrected);
 }
 
 std::string Session::openEeprom(bool restore, bool refresh) {
@@ -222,7 +446,7 @@ void eepromCommand(const Options& o, const Observer& obs) {
   const bool refresh = action == "refresh";
   const bool restore = action == "restore" || refresh, backup = action == "backup";
   const bool read = action == "read", verify = action == "verify";
-  const bool local = action == "check" || action == "repair";
+  const bool local = action == "check" || action == "repair" || action == "provision";
   require(read || backup || verify || restore || local, "Unknown EEPROM action");
   require(o.files.size() == unsigned(!(backup || read)), "Incorrect EEPROM input count");
   if (!verify && action != "check")
@@ -235,6 +459,7 @@ void eepromCommand(const Options& o, const Observer& obs) {
     target = load(m, o.files.front());
     obs.say("Input SHA-256 " + hash(target.data));
   }
+  if (action == "provision") return provisionOffline(o, m, target.data, obs);
   if (local) return offline(o, m, target.data, obs);
   // A repaired binary has no handset metadata. The original pair can
   // constrain its use to the same phone and the same starting contents.

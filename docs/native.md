@@ -1,4 +1,4 @@
-# DCT3 Flasher 0.2.2
+# DCT3 Flasher 0.2.3
 
 The Linux and Windows desktops share a C++20 programming engine with the
 CLI. The flasher uses the MAD2 boot ROM. It works without a stock firmware
@@ -31,7 +31,8 @@ backup directory or its `pair.txt` to retain the handset check. Choosing
 a raw binary file drops that association. Files go to the selected
 output directory or a time-stamped name in `dct3-output`. The flash
 scope, selected firmware and Fast checkbox have no effect here.
-See [external EEPROM recovery](eeprom.md) for CLI commands and limits.
+See [external EEPROM recovery](eeprom.md) for CLI commands, offline identity
+provisioning and limits.
 
 ## Open the emulator and desktop
 
@@ -254,7 +255,13 @@ it.
 Security code and the separate device serial are provisioned too:
 
 - `--seccode CODE` (default `12345`) is packed as 3-byte BCD at ROM6
-  identity offset `0x110` and covered by the security checksum.
+  identity offset `0x110` and covered by the security checksum. The
+  encrypted security-state field `0x0701` (four ciphertext bytes, two zero
+  bytes and the 16-bit identity checksum) is refreshed at the same time so
+  its record follows the IMEI key and the chosen code. The logical offsets
+  are `0x66C` on 3310/3315, `0x664` on 2100, `0x674` on 3330/3350/3610/5510,
+  `0x644` on 3410, `0x568` on 8210/8250/8850, `0x680` on 5210/8855,
+  `0x56C` on 8890, `0x510` on 3390, `0x60C` on 3395 and `0x9D4` on 8290.
 - `--serial 9CHAR` writes the separate 9-character production/device
   serial (uppercase `A-Z` and `0-9`, for example `DEVICE123`) in plaintext
   at identity offset `0x128`. It is distinct from the IMEI SNR and the
@@ -266,15 +273,20 @@ writes and resolves journal fields rather than relying on flat bytes
 alone: changed security codes, serials, pair slots and identity records
 are appended as framed updates when an existing journal record shadows
 them. The firmware's original-IMEI/calibration checksum occupies a
-model-specific field `F` (observed at logical `0x252`, `0x254`, `0x256`,
-`0x270` and `0x274` across DCT3 profiles) and equals
-`sum(resolved[0x120..F-1]) - u16(resolved[0x154])`; when that field is
-coherent before provisioning, the tool recomputes it after the serial or
-identity changes. The Sec checksum is summed over the resolved view, and
+model-specific field `F` (observed at logical `0x1E0`, `0x252`, `0x254`,
+`0x256`, `0x270` and `0x274` across DCT3 profiles) and equals
+`sum(resolved[0x120..F-1]) - (resolved[0x154] + resolved[0x155])`; when a
+locally even field in the identity block matches that relation before
+provisioning, the tool recomputes it after the serial or identity changes. The Sec checksum is summed over the resolved view, and
 the `10 b0 01 1c` checksum directory is refreshed. The 5210 and 8855
 layouts additionally carry a journaled FAID expected value at logical
 `0x686` (`sum(IMEI15 ASCII) + addend`) that is updated after an IMEI
-change. Supply the complete factory EEPROM partition
+change. The original-IMEI mirror is also baked into its model-specific
+resolved slot: logical `0x13C` on the NHM-2/3/5/6/9, NPM-5, NPE-3,
+NPB-1/1BB, NSB-6/7 and NSM-2/3/3D families, and `0x15C` on NAM-1/2,
+NSM-4 and NSM-5. Both use the firmware encoding: BCD14 XOR `0x65`, then
+the Luhn check nibble in the high nibble of byte 7 (zero low nibble) XOR
+`0x65`. Supply the complete factory EEPROM partition
 (`factory-default.bin`, 512 KiB) for the 5210; the older 64 KiB compact
 NVRAM blob is not a complete bootable EEPROM.
 
@@ -285,12 +297,41 @@ checksum in the stock/virgin EEPROM (8210: `3E866C` `7B26` -> `77E2`;
 calibrated EEPROM is left unchanged. Verify the resulting image in the
 emulator with `ROM6_IDENTITY=0` before writing it to a handset.
 
+External EEPROM profiles use the offline `dct3 eeprom provision` workflow
+described in [external EEPROM recovery](eeprom.md#provision-identity-offline).
+It writes the handset identity, canonical SIMlock pair slots, original-IMEI
+mirror, security-state record and FAID-derived records per model and
+recalculates every known checksum. It was validated against emulator
+online-service exports across 3210, 5110, 5110i, 5130, 5190, 6110, 6130,
+6150, 6190 and 8810. With emulator provisioning disabled (`EE5110_RAW=1`),
+all ten offline-provisioned images booted with zero resets; their identity,
+security, original-IMEI, SIMlock and FAID fields match the online written
+state (with the offline security-state and 5110/5110i FAID-derived records
+made coherent as noted in the emulator open issues). On 6110/6130/6150 the
+cosim DSP reports COBBA `00160010` while the HLE profile reports the model
+COBBA, so use the matching MSID/COBBA when provisioning an image for cosim.
+
 The emulator booted provisioned 8210, 3310, 3350 and 5210 images.
-The 3310 reached the first-boot time prompt. The 3350 and 5210 accepted
-the live MBUS service sequence. The physical 3310 returned the complete
-provisioned v5.79 image over RS01. Its post-boot MBUS check is outstanding.
-The [bench ledger](../README.md#physical-handset-tests) records physical
-HPI and NOR results separately.
+The 3350 and 5210 accepted the live MBUS service sequence. For a
+registration check keep the emulator identity provisioner off
+(`ROM6_IDENTITY=0`), set `DSP54_COSIM=1`, provide the matching
+`DSP54_RATIO_NUM=7 DSP54_RATIO_DEN=2` and the handset COBBA registers
+(`DSP54_COBBA_REG5`/`DSP54_COBBA_REG6`, for example `0x331`/`0x042` on
+3310); without the ratio the identity-off boot stalls at BTS stage 0.
+The online MBUS-provisioned and offline-provisioned images for the
+ROM6 in-flash profiles (including 3390/3395 and the custom 3310 v6
+image) both reached `REGISTERED` with zero resets under that setup; their
+resolved identity, security, original-IMEI, SIMlock and FAID fields
+match. Some emulator-only baseline quirks remain: the 2100 firmware does
+not bring up an MBUS service stack, the 5510 emulator cannot cold-boot a
+saved runtime PMM block (clearing that block or booting the offline
+baseline registers), and 5210 provisioning from `factory-default.bin`
+needs the stock embedded-EEPROM baseline in this emulator. These are
+emulator baseline limitations rather than identity mismatches. The physical 3310 returned
+the complete provisioned v5.79 image
+over RS01. Its post-boot MBUS check is outstanding. The
+[bench ledger](../README.md#physical-handset-tests) records physical HPI
+and NOR results separately.
 
 To change the identity of an already-provisioned image without rebuilding
 the MCU/PPM area, pass an existing flat image or verified backup directory
@@ -309,15 +350,38 @@ verification still apply. On 8210 v5.31 the resulting 0x120-byte ROM6
 identity block matches the block produced by a physical EepromTool
 write with the same COBBA, IMEI and flash seed.
 
+For an image patched with NokiX `kill_faid_check`, the patch replaces the
+flash comparison/seed with `DEADFA1D` and erases the four-byte PPM-end
+seed. When `provision` detects that signature it uses `DEADFA1D` as the
+flash seed for the FAID/MSID records and reports
+`NokiX kill_faid_check detected: flash seed DEADFA1D`. An explicit
+`--flash-crc` or `--msid` still overrides it, with a warning when it
+differs from `DEADFA1D`. `kill_mcu_check` keeps the PPM-end seed, so the
+normal image-seed path applies. For the separate I²C EEPROM workflow, pass
+`--flash-crc deadfa1d` (or the handset's `--msid`) when the paired flash
+image has `kill_faid_check`.
+
 To read only the handset COBBA identity, use `dct3 cobba --port PORT
 --model M [--power charger|button]`. Direct MBUS/FBUS service commands
 are available through `dct3 service`; they use our own framing and
 provisioning records rather than external Windows tools.
 
+The desktop **Provision image...** dialog can use the service command to
+prepopulate its identity fields. Choose the ESP32 port and power mode,
+leave **Use FBUS** clear for MBUS or enable it for FBUS, then press
+**Read identity** on the powered phone. Valid IMEI, COBBA, five-digit
+security code and nine-character device serial values from the handset
+replace the corresponding form fields; missing or malformed optional
+values leave the current field unchanged. The modal stays open while the
+task runs, and **Read COBBA** still reads COBBA through the cold-start
+BT2/HPI path when preferred.
+
 ### Service command behavior
 
-`dct3 service` reads the security-record selector advertised by the
-handset (`64/02` on MBUS and the FBUS enable reply): `0x4F` for the older
+The normal MBUS service prologue sends `64/01` (enable extended
+commands) before `64/02` (enable service mode) and reads the
+security-record selector from either reply; the FBUS path negotiates the
+same selector from its enable reply. The selector is `0x4F` for the older
 NokTool and Rolis exchange, `0x57` for the 8210 v5.31 exchange used by
 EepromTool, `0x7E` on the 5210 v5.40 path, and `0x75` on the 8250 v6.04
 service exchange. `B4` MSID read, `B6` IMEI write, `B8` FAID write
@@ -329,18 +393,38 @@ not commit. `--verify-only` reads and checks the IMEI without writing;
 phone-test power-down command (also available from the desktop **Phone**
 menu). Charger-mode flash starts use it automatically if the station reports
 `ERR not_rest`, so an already-powered handset can be turned off before the
-next flash operation. For selectors `0x57` and `0x7E`, `BA` writes
-all ten EEPROM pair slots with the `ff 01..ff 0a` suffix and carries the
-canonical ROM6 SIMlock-2 record; for `0x4F`, one `BA` frame is used. The
-5210 physically rejects the generic single `BA` frame with status `0`;
-its ten-slot form is accepted. The service write order is `B6` IMEI,
-`B8` FAID, `BA` SIMlock, `66` IMEI verify, then `CD/01` original IMEI and
-`CC/01` readback. `CD/01` carries the 15 IMEI digits as numeric byte
-values (`3,5,0,...`), matching the 8250 service protocol. The final
-`65/08` UI settings reset is optional with `--no-reset` (or the desktop
-**Reset settings** checkbox). On a physical bridge use `--power button`
-when the handset is already powered on, or `--power charger` with a
-battery attached for a charger-started service session.
+next flash operation. Except for selector `0x75`, `BA` writes all ten
+EEPROM pair slots with the `ff 01..ff 0a` suffix for every advertised
+selector, including the extended-command selectors such as `0x4F`, `0x57`,
+`0x7E`, `0x46`, `0x4B`, `0x4C`, `0x58`, `0x59`, `0x5A` and `0x7D`. The
+paths carry the canonical ROM6 SIMlock-2 record (byte 8 set) on ROM6
+revisions; the generic Lock2 record leaves ROM6 firmware SIM-locked and
+non-registering. Selector `0x75` keeps its single `BA` frame with the
+trailing `0xFF`. For selector `0x4F`, if `B6`
+is rejected or its IMEI does not commit, the tool falls back to the direct
+legacy `67` write and verifies with `66`. The service write order is
+`B6` IMEI, `B8` FAID, `BA` SIMlock, `66` IMEI verify, then `CD/01`
+original IMEI and `CC/01` readback. `CD/01` carries the 15 IMEI digits as
+numeric byte values (`3,5,0,...`), matching the 8250 service protocol.
+The final `65/08` UI settings reset is optional with `--no-reset` (or the
+desktop **Reset settings** checkbox). On a physical bridge use
+`--power button` when the handset is already powered on, or `--power
+charger` with a battery attached for a charger-started service session.
+
+`service --read` reports the software version, product code, order
+number, product and basic product serials, manufacture/purchase dates,
+MCU checksum, ASIC and COBBA versions, external DSP version, language
+pack, security code and decoded SIMlock state where the handset supports
+the query. Legacy queries are best-effort so unsupported commands do not
+turn a valid read into a failure.
+
+The connected 8210 handset (running compatible 8250 v6.04 firmware) was
+re-read over both MBUS and FBUS after the prologue and decoder changes.
+Both paths negotiated selector `0x75` and returned software version
+`V 6.04`, product code, language pack, MCU checksum, ASIC, COBBA,
+internal and external DSP versions, security code, order and serial
+fields, manufacture month and four decoded SIMlock states, alongside the
+existing IMEI, original IMEI, COBBA, MSID and Flash CRC fields.
 
 For MBUS and FBUS writes, a full `B4` MSID supplies the COBBA serial,
 flash seed and free hash automatically. `--cobba`, `--msid` and
@@ -370,6 +454,64 @@ prevents the phone from receiving commands. With that fix the 8210
 receives valid `1E FF 00 D0` / `1E 14 00 F4` boot frames and answers
 FBUS D1/66. The PUP/MBUS path remains the physical flashing safety
 boundary.
+
+### In-flash image checks
+
+The offline image checker recognises the flat DCT3 in-flash layout:
+MCU block table and 16-bit MCU checksum/footer, 32-bit PPM block
+checksums, PMM linked entries with 16-bit data checksums, and the EEPROM
+frame with its two additive checksum fields. It also reports the IMEI
+security mirror, security code and PMM security-counter state.
+
+```sh
+"$d" image check --model 8210 backup.fls
+"$d" image fix --model 8210 backup.fls -o fixed.fls
+"$d" image fix --model 8210 backup.fls -o fixed.fls --fix-checksums
+"$d" image fix --model 8210 backup.fls -o fixed.fls --fix-seccode --clear-seccode-counter
+```
+
+Repair writes only the computed header fields or the exact PMM entry
+length; it never overwrites a whole PMM block. Without `--fix-*` flags,
+`image fix` repairs checksums, the security-IMEI mirror and the PMM
+security code. NokiX `kill_faid_check` (the `DEADFA1D` comparison sentinel
+and erased PPM-end seed) is recognized as an intentional FAID bypass, but
+its MCU code patch still changes the MCU checksum: `image fix --fix-checksums`
+updates the MCU header and footer checksum while preserving the sentinel and
+erased seed. NokiX `kill_mcu_check` (the `DEAD` checksum and pseudo
+block-table entry) genuinely bypasses the MCU checksum check, so its patched
+header bytes are preserved. Independent PPM/EEPROM/PMM damage is still
+checked and repaired in both cases.
+
+The normal `plan`, `simulate`, `write`, `emu-flash` and `verify --base`
+commands check the composed image with the same analyser. A mismatch
+prints each damaged checksum and stops unless `--fix-checksums` repairs the
+composed target or `--allow-checksum-mismatch` confirms continuing. The
+desktop shows an **Image checksum mismatch** dialog with **Fix checksums &
+review**, **Write anyway** and **Cancel** choices; the normal write review
+then shows the repaired image or keeps the warning if continuing. This is
+separate from the I²C EEPROM `check`/`repair` commands and from the
+transport CRC checks in the flash protocol.
+
+### KNK containers
+
+The older tools also store flat flash data in a `.KNK` file: a 16-byte
+little-endian header with the `KNOK` identifier, CPU start address, a file
+type (`1` partial or `2` full) and an 8-bit complement checksum in the low
+byte of the final word, followed by the raw flash bytes.
+
+```sh
+"$d" knk info backup.knk
+"$d" knk import backup.knk -o backup.fls
+"$d" knk export --start 200000 --full backup.fls -o backup.knk
+"$d" knk export --start 240000 backup.fls -o partial.knk
+```
+
+`knk info` and `knk import` validate the `KNOK` identifier, header checksum
+and known file type. `knk export` writes a partial container by default;
+`--full` requires start address `200000` and marks the payload as full
+flash. Export and import reject an existing output path. The KNK container
+is only a wrapper: commands such as `image check`, `plan` and `write`
+continue to consume flat images after `knk import`.
 
 ## LCD progress and lighting
 
@@ -738,15 +880,16 @@ before adding a new board.
 ## Supported scope
 
 The [shared catalogue](../firmware/dct3_service/catalogue.h) lists 29
-profiles and 45 chip IDs. See the [current bench ledger](../README.md#physical-handset-tests). Identification, array reading, erase geometry
+profiles and 58 chip IDs. See the [current bench ledger](../README.md#physical-handset-tests). Identification, array reading, erase geometry
 and programming are separate capabilities. A product tag in a file is
 evidence about its contents. It cannot prove which silicon is present.
 
 | Target | Evidence and limits |
 | --- | --- |
 | Physical hardware | See the [model and chip results](../README.md#physical-handset-tests) and the [Sharp recovery test](sharp-lh28f160bve.md). |
-| ESP32 station | RS01 uses the [flash writer catalogue](../README.md#flash-catalogue), board wiring and detected capacity. The older standalone writer requires A1. |
-| Native emulator | RAM transfers on 5110, 8210, 3330 and 5510 with 1, 2 and 4 MiB Intel top-boot B3 and C3. LCD tests on 28 profiles. |
+| ESP32 station | RS01 uses the [flash writer catalogue](../README.md#flash-catalogue), board wiring and detected capacity. Standalone and LCD writer images are packed in a dictionary for the station build. The older standalone handset path requires A1. |
+| New flash families | Source-built writers for AMD/Fujitsu 29LV, Atmel 49BV, ST M28W/M29W and older Intel 28F parts are exercised in Unicorn for erase, program, wrong-ID and wrong-sector-length rejection. No physical handset writes were added to the bench ledger. |
+| Native emulator | RAM transfers on 5110, 8210, 3330 and 5510 with 1, 2 and 4 MiB Intel top-boot B3 and C3. LCD tests on 30 profiles. |
 | 3210 | NOR reads and backups only. The external VPP circuit has yet to be built. The station has no support for it and rejects NOR writes before the first batch. |
 | 7110, dual devices | Possible second flash. Physical writes disabled. Separate bank mapping is required for a second ID. |
 | 6090 and other chips | 6090 lacks a loader configuration. Other entries may only support array reads or offline planning. |
@@ -865,8 +1008,8 @@ for the difference between an Arduino build and a merged image.
 | `make station` | `build/station/dct3_service.ino.bin`, NOR and external EEPROM station |
 | `make reader` | DR32 read-only build using the native packer |
 | `make check-bridges` | Rebuild and inspect the two family applications for the expected RAM images and excluded writers |
-| `make check-native` | Image parsing, geometry, SHA-256, scripted bridge, actual ESP32 parser with fake GPIO, UI safeguards |
-| `make check-lcd` | Execute linked big-endian DR34 and C3 verification code in Unicorn, checking the Split panel NOR mux, PUP data, LCD commands, pixels, timeout handling and an intentional verify error |
+| `make check-native` | Image parsing, per-chip sector geometry, KNK container round-trip/checksum checks, SHA-256, scripted bridge, actual ESP32 parser with fake GPIO, UI safeguards and checksum prompts |
+| `make check-lcd` | Execute linked big-endian DR34/C3 verification and standalone new-family writers in Unicorn, checking the Split panel NOR mux, PUP data, LCD commands, pixels, timeout handling, erase/program commands, wrong IDs and wrong sector lengths |
 | `make check-cli` | Exercise the USB-only CLI with simulated NOR and external EEPROM on private pseudo-terminals |
 | `make check-win-cli` | Run the same USB-only checks under Wine with a disposable test prefix |
 | `make check-serial` | Run the packaged Linux CLI against the compiled ESP32 parser on private pseudo-terminals with simulated GPIOs and in-memory NOR |

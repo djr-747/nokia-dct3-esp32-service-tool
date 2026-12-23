@@ -57,8 +57,8 @@ struct ServiceSession {
   std::function<void(const std::string&)> log;
   uint8_t selector = 0x4F;
 
-  MbusParsed waitReply(uint8_t expectedType, uint8_t expectedCmd) {
-    const auto deadline = Clock::now() + std::chrono::milliseconds(timeoutMs);
+  MbusParsed waitReply(uint8_t expectedType, uint8_t expectedCmd, unsigned overrideMs = 0) {
+    const auto deadline = Clock::now() + std::chrono::milliseconds(overrideMs ? overrideMs : timeoutMs);
     for (;;) {
       auto chunk = link.read(200);
       if (!chunk.empty()) reader.feed(View(chunk));
@@ -80,10 +80,11 @@ struct ServiceSession {
     }
   }
 
-  MbusParsed command(uint8_t cmd, uint8_t sub, bool includeSub, View arg, uint8_t expectCmd) {
+  MbusParsed command(uint8_t cmd, uint8_t sub, bool includeSub, View arg, uint8_t expectCmd,
+                     unsigned overrideMs = 0) {
     const auto frame = mbusCommand(cmd, sub, includeSub, arg, seq);
     link.write(View(frame));
-    return waitReply(0x40, expectCmd);
+    return waitReply(0x40, expectCmd, overrideMs);
   }
 
   MbusParsed security(uint8_t cmd, View data, View after = {}) {
@@ -103,6 +104,103 @@ void captureDspVersion(const MbusParsed& reply, ServiceResult& result) {
     result.romver = "(unavailable)";
   }
 }
+}  // namespace
+
+std::string serviceReplyText(View payload, size_t offset) {
+  if (payload.size() <= offset) return {};
+  std::string text;
+  for (size_t i = offset; i < payload.size(); ++i) {
+    const uint8_t c = payload[i];
+    if (!c) break;
+    if (c < 0x20 || c > 0x7e) break;
+    text.push_back(char(c));
+  }
+  while (!text.empty() && text.back() == ' ') text.pop_back();
+  return text;
+}
+
+bool serviceParseSimlock(View data, std::array<std::string, 4>& locks) {
+  if (data.size() < 16) return false;
+  const uint8_t types = data[0];
+  const uint8_t closed = data[1];
+  const View info = data.subspan(4, 12);
+  static constexpr std::array<uint8_t, 4> lengths = {5, 10, 4, 4};
+  static constexpr std::array<uint8_t, 4> positions = {0, 5, 16, 20};
+  static constexpr std::array<uint8_t, 4> indices = {0, 3, 1, 2};
+  std::array<std::string, 4> values{};
+  for (size_t i = 0; i < lengths.size(); ++i) {
+    auto& dst = values[indices[i]];
+    for (uint8_t j = 0; j < lengths[i]; ++j) {
+      const uint8_t bit = uint8_t(positions[i] + j);
+      const uint8_t b = info[bit >> 1];
+      const uint8_t nibble = (bit & 1u) ? uint8_t(b & 0x0fu) : uint8_t(b >> 4);
+      dst.push_back("0123456789ABCDEF"[nibble]);
+    }
+  }
+  for (size_t i = 0; i < 4; ++i) {
+    const bool open = !(closed & (1u << i));
+    const bool user = types & (1u << i);
+    locks[i] = std::string(user ? "user" : "factory") + " " +
+               (open ? "open" : "closed") + " " + values[i];
+  }
+  return true;
+}
+
+namespace {
+bool readOptionalText(ServiceSession& s, const std::function<void(const std::string&)>& say,
+                      uint8_t cmd, uint8_t sub, bool includeSub, uint8_t expectCmd,
+                      size_t offset, const char* label, std::string& field) {
+  try {
+    const auto reply = s.command(cmd, sub, includeSub, {}, expectCmd,
+                                 std::min(s.timeoutMs, 800u));
+    auto text = serviceReplyText(reply.payload, offset);
+    if (text.empty()) return false;
+    field = std::move(text);
+    say(std::string(label) + " " + field);
+    return true;
+  } catch (const Error&) {
+    ++s.seq;
+    return false;
+  }
+}
+
+void readExtendedInfo(ServiceSession& s, ServiceResult& result,
+                      const std::function<void(const std::string&)>& say) {
+  if (!result.romver.empty())
+    say("DSP internal " + result.romver);
+  readOptionalText(s, say, 0xC8, 0x10, true, 0xC8, 5, "Software version",
+                   result.softwareVersion);
+  readOptionalText(s, say, 0xCA, 0x01, true, 0xCA, 5, "Product code", result.productCode);
+  readOptionalText(s, say, 0xC8, 0x12, true, 0xC8, 5, "Language pack",
+                   result.languagePack);
+  readOptionalText(s, say, 0xC8, 0x02, true, 0xC8, 5, "MCU checksum", result.mcuChecksum);
+  readOptionalText(s, say, 0xC8, 0x0C, true, 0xC8, 5, "ASIC", result.asicVersion);
+  readOptionalText(s, say, 0xC8, 0x0D, true, 0xC8, 5, "COBBA", result.cobbaVersion);
+  readOptionalText(s, say, 0xC8, 0x03, true, 0xC8, 5, "DSP external", result.dspExternal);
+  readOptionalText(s, say, 0x6E, 0x01, true, 0x6E, 5, "Security code",
+                   result.securityCode);
+  readOptionalText(s, say, 0xCA, 0x02, true, 0xCA, 5, "Order number",
+                   result.orderNumber);
+  readOptionalText(s, say, 0xCA, 0x03, true, 0xCA, 5, "Product serial",
+                   result.productSerial);
+  readOptionalText(s, say, 0xCA, 0x04, true, 0xCA, 5, "Basic product code",
+                   result.basicProductCode);
+  readOptionalText(s, say, 0xCC, 0x02, true, 0xCC, 5, "Manufacture month",
+                   result.manufactureMonth);
+  readOptionalText(s, say, 0xCC, 0x04, true, 0xCC, 5, "Purchase date",
+                   result.purchaseDate);
+  try {
+    const auto reply = s.command(0x8A, 0x00, true, {}, 0x8A, std::min(s.timeoutMs, 800u));
+    if (reply.payload.size() >= 5 + 16 &&
+        serviceParseSimlock(View(reply.payload.data() + 5, 16), result.simlock)) {
+      result.haveSimlock = true;
+      for (size_t i = 0; i < result.simlock.size(); ++i)
+        say("SIMlock " + std::to_string(i + 1) + " " + result.simlock[i]);
+    }
+  } catch (const Error&) {
+    ++s.seq;
+  }
+}
 
 void runPrologue(ServiceSession& s, ServiceResult& result,
                  const std::function<void(const std::string&)>& say) {
@@ -112,6 +210,16 @@ void runPrologue(ServiceSession& s, ServiceResult& result,
   // without leaving the line stuck low; the phone ignores them until 0x1F.
   s.link.wake();
   std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  const auto selectorOf = [](const MbusParsed& reply) -> uint8_t {
+    return reply.payload.size() >= 6 && reply.payload[5] != 0x00 ? reply.payload[5] : 0;
+  };
+  uint8_t enableSelector = 0;
+  try {
+    const auto enable = s.command(0x64, 0x01, true, {}, 0x64, std::min(s.timeoutMs, 1500u));
+    enableSelector = selectorOf(enable);
+  } catch (const Error&) {
+    say("No reply to enable extended commands; continuing");
+  }
   const auto helloFrame = mbusCommand(0x64, 0x02, true, {}, s.seq);
   MbusParsed hello;
   for (unsigned attempt = 0;; ++attempt) {
@@ -125,13 +233,14 @@ void runPrologue(ServiceSession& s, ServiceResult& result,
       std::this_thread::sleep_for(std::chrono::milliseconds(150));
     }
   }
-  // The 64/02 reply advertises the security-record selector in byte 5:
-  // 0x4F on older DCT3 firmware (NokTool/Rolis 3310/3350 frames), 0x57
-  // on the 8210 v5.31 security path used by EepromTools and 0x7E on the
-  // 5210 v5.40 path. B4/B6/B8/BA must carry that same selector or the
-  // firmware rejects the operation.
-  if (hello.payload.size() >= 6 && hello.payload[5] != 0x00)
-    s.selector = hello.payload[5];
+  // The 64/01 and 64/02 replies advertise the security-record selector in
+  // byte 5: 0x4F on older DCT3 firmware, 0x57 on the 8210 v5.31 security
+  // path, 0x7E on the 5210 v5.40 path and 0x75 on the 8250 v6.04 path.
+  // Prefer the 64/02 value when present and fall back to 64/01.
+  const uint8_t helloSelector = selectorOf(hello);
+  if (helloSelector) s.selector = helloSelector;
+  else if (enableSelector) s.selector = enableSelector;
+  result.selector = s.selector;
   say("Service record selector 0x" + hex(s.selector, 2));
   if (s.selector == 0x57) {
     // Matches the physical EepromTools run on 8210 v5.31.
@@ -242,6 +351,18 @@ void serviceWriteAndVerify(ServiceSession& s, const ProvisionIdentity* id,
                            std::string_view expectedImei, const ServiceOptions& options,
                            ServiceResult& result,
                            const std::function<void(const std::string&)>& say) {
+  bool legacyImeiTried = false;
+  auto writeLegacyImei = [&] {
+    if (legacyImeiTried || s.selector != 0x4F) return;
+    legacyImeiTried = true;
+    say("Write legacy IMEI (67)");
+    std::array<uint8_t, 15> data{};
+    for (size_t i = 0; i < data.size(); ++i)
+      data[i] = uint8_t(expectedImei[i] - '0');
+    const auto reply = s.command(0x67, 0x00, false, View(data), 0x67);
+    require(reply.payload.size() >= 3 && reply.payload[2] == 0x67,
+            "Malformed legacy IMEI write reply");
+  };
   if (!options.verifyOnly) {
     require(id != nullptr, "Internal provisioning identity missing");
     auto settle = [&] {
@@ -251,32 +372,27 @@ void serviceWriteAndVerify(ServiceSession& s, const ProvisionIdentity* id,
       say("Write SIMlock (BA)");
       std::array<uint8_t, 24> data{};
       std::copy(id->lock1.begin(), id->lock1.end(), data.begin());
-      if (s.selector == 0x57 || s.selector == 0x7E) {
-        // The 8210's 0x57 EepromTools path and the 5210's 0x7E path write
-        // the 10 DCT3 SIMlock/pair slots as
-        // <24-byte pair> <checksum> ff <slot 1..10>. The 5210 physically
-        // rejects the generic single BA frame with status 0.
-        // Store the canonical ROM6 Lock2 form (the form the firmware keeps
-        // in the identity block and offline provisioner) rather than the
-        // generic Lock2 service form, which firmware leaves untouched.
-        const auto rom6Lock2 =
-            encodeRom6Lock2(id->algo, View(id->cobba.data(), id->cobba.size()));
-        std::copy(rom6Lock2.begin(), rom6Lock2.end(), data.begin() + 12);
+      const auto lock2 = id->algo == AlgoRom6
+                             ? encodeRom6Lock2(id->algo, View(id->cobba.data(), id->cobba.size()))
+                             : id->lock2;
+      if (s.selector != 0x75) {
+        // The 0x4F/0x57/0x7E and other extended-command selectors write the
+        // 10 DCT3 SIMlock/pair slots as <24-byte pair> <checksum> ff
+        // <slot 1..10>. The shorter single BA frame is rejected by newer
+        // builds with status 0. ROM6 firmware expects the canonical ROM6
+        // Lock2 form (byte 8 set); the generic form is SIM-locked.
+        std::copy(lock2.begin(), lock2.end(), data.begin() + 12);
         for (uint8_t slot = 1; slot <= 10; ++slot) {
           const std::array<uint8_t, 2> suffix = {0xFF, slot};
           const auto reply = s.security(0xBA, View(data), View(suffix));
           requireSecurityAck(reply, 0xBB, s.selector, "SIMlock write");
         }
-      } else if (s.selector == 0x75) {
+      } else {
         // The 8250 v6.04 service exchange uses the trailing 0xFF after the
         // checksum; a second plain frame is rejected as a duplicate.
-        std::copy(id->lock2.begin(), id->lock2.end(), data.begin() + 12);
+        std::copy(lock2.begin(), lock2.end(), data.begin() + 12);
         const std::array<uint8_t, 1> suffix = {0xFF};
         const auto reply = s.security(0xBA, View(data), View(suffix));
-        requireSecurityAck(reply, 0xBB, s.selector, "SIMlock write");
-      } else {
-        std::copy(id->lock2.begin(), id->lock2.end(), data.begin() + 12);
-        const auto reply = s.security(0xBA, View(data));
         requireSecurityAck(reply, 0xBB, s.selector, "SIMlock write");
       }
       settle();
@@ -289,15 +405,24 @@ void serviceWriteAndVerify(ServiceSession& s, const ProvisionIdentity* id,
       // EepromTools' 0x57 B6 frame uses 0x73 in the trailing data byte;
       // the firmware keeps the BCD pad as 0xFF in the identity block.
       data[19] = s.selector == 0x57 ? 0x73 : 0xFF;
-      if (s.selector == 0x75) {
-        // The 8250 v6.04 (NSM-3D) service exchange appends 0xFF after the
-        // security-record checksum on B6; the shorter frame does not commit.
-        const std::array<uint8_t, 1> suffix = {0xFF};
-        const auto reply = s.security(0xB6, View(data), View(suffix));
-        requireSecurityAck(reply, 0xB7, s.selector, "IMEI write");
-      } else {
-        const auto reply = s.security(0xB6, View(data));
-        requireSecurityAck(reply, 0xB7, s.selector, "IMEI write");
+      auto sendB6 = [&] {
+        if (s.selector == 0x75) {
+          // The 8250 v6.04 (NSM-3D) service exchange appends 0xFF after the
+          // security-record checksum on B6; the shorter frame does not commit.
+          const std::array<uint8_t, 1> suffix = {0xFF};
+          const auto reply = s.security(0xB6, View(data), View(suffix));
+          requireSecurityAck(reply, 0xB7, s.selector, "IMEI write");
+        } else {
+          const auto reply = s.security(0xB6, View(data));
+          requireSecurityAck(reply, 0xB7, s.selector, "IMEI write");
+        }
+      };
+      try {
+        sendB6();
+      } catch (const Error&) {
+        if (s.selector != 0x4F) throw;
+        say("B6 rejected; trying legacy IMEI write (67)");
+        writeLegacyImei();
       }
       settle();
     };
@@ -314,6 +439,12 @@ void serviceWriteAndVerify(ServiceSession& s, const ProvisionIdentity* id,
 
   say("Verify IMEI (66)");
   readImei(s, result);
+  if (!options.verifyOnly && options.writeImei && result.imei15 != expectedImei &&
+      s.selector == 0x4F && !legacyImeiTried) {
+    say("IMEI did not commit via B6; trying legacy IMEI write (67)");
+    writeLegacyImei();
+    readImei(s, result);
+  }
   result.verified = result.imei15 == expectedImei;
   require(result.verified, "Phone did not report the requested IMEI " + std::string(expectedImei) +
                                " (got " + (result.imei15.empty() ? "(none)" : result.imei15) + ")");
@@ -419,6 +550,7 @@ ServiceResult readServiceIdentity(ServiceLink& link, const ServiceOptions& optio
   readImei(s, result);
   say("Read original IMEI (CC/01)");
   readOriginalImei(s, result);
+  readExtendedInfo(s, result, say);
   result.verified = !result.imei15.empty();
   return result;
 }
@@ -431,13 +563,6 @@ ServiceResult runServicePowerDown(ServiceLink& link, const ServiceOptions& optio
   };
   ServiceResult result;
   try {
-    // The 8250 service prologue precedes 64/02 with 64/01 ("enable extended commands") on this
-    // generation before issuing test/service requests.
-    s.link.wake();
-    std::this_thread::sleep_for(std::chrono::milliseconds(30));
-    const auto enableFrame = mbusCommand(0x64, 0x01, true, {}, s.seq);
-    s.link.write(View(enableFrame));
-    (void)s.waitReply(0x40, 0x64);
     runPrologue(s, result, say);
   } catch (const Error& e) {
     say(std::string("No MBUS service reply before power down: ") + e.what());

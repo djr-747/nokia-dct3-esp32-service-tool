@@ -2,14 +2,14 @@
 #include "link.hpp"
 
 namespace dct3 {
-inline constexpr char Version[] = "DCT3 Flasher 0.2.2";
+inline constexpr char Version[] = "DCT3 Flasher 0.2.3";
 inline constexpr const char* ScopeNames[] = {"program", "mcu", "ppm", "eeprom",
                                              "raw",     "full", "blank"};
 inline constexpr const char* ScopeLabels[] = {"MCU + PPM",      "MCU only",     "PPM only",
                                               "EEPROM only",    "Raw at address", "Full flash",
                                               "Erase range"};
 struct Options {
-  std::string command = "gui", eepromAction;
+  std::string command = "gui", eepromAction, imageAction, knkAction;
   Request request;
   Target target;
   std::vector<fs::path> files;
@@ -30,7 +30,9 @@ struct Options {
   unsigned pulseMs = 0;
   bool detailed = false, stay = false, simlock = false, verifyOnly = false, readService = false;
   bool resetSettings = true, powerOffService = false;
+  bool imageChecksums = false, imageImei = false, imageSeccode = false, imageClearCounter = false;
   bool fast = false, verify = true, verifySpecified = false;
+  bool fixChecksums = false, allowChecksumMismatch = false, knkFull = false;
 };
 struct Review {
   Pair source;
@@ -39,6 +41,8 @@ struct Review {
   Plan changes;
   std::string digest;
   std::string warning;
+  std::vector<std::string> checksumIssues;
+  bool checksumKilled = false;
 };
 struct FastReview {
   const Model* model = nullptr;
@@ -50,6 +54,8 @@ struct FastReview {
   std::optional<Digest> backupDigest;
   uint32_t end = 0;
   bool haveBackup = false, touchesSettings = false, emulated = false;
+  std::vector<std::string> checksumIssues;
+  bool checksumKilled = false;
 };
 Options parse(const std::vector<std::string>& args);
 std::string help();

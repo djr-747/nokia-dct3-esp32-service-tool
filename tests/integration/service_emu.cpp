@@ -70,9 +70,11 @@ int main(int argc, char** argv) {
       require(cobba->size() == 4, "COBBA must be four bytes");
     }
     ServiceOptions options;
+    options.timeoutMs = 12000;
     for (int i = base + 5; i < argc; ++i) {
       if (!std::string_view(argv[i]).compare("verify-only")) options.verifyOnly = true;
       else if (!std::string_view(argv[i]).compare("simlock")) options.writeSimlock = true;
+      else if (!std::string_view(argv[i]).compare("no-reset")) options.resetSettings = false;
       else throw Error(std::string("Unknown option ") + argv[i]);
     }
     PtyLink link(argv[base + 1], fbus);

@@ -102,10 +102,12 @@ bool loadAlgorithm(const uint8_t* p, size_t n, unsigned a, unsigned b, const uin
     auto r = residentReaderFor(m);
     uint8_t rebuilt[PackedWriter::Limit];
     auto w = residentWriterFor(m, norChip->id).unpack(writerDictionary, rebuilt);
+    const auto rampFlag =
+        (m.board.supply == Supply::Ramp54) ? RS_RAMP54 :
+        (m.board.supply == Supply::Ramp56C3 && norChip->family == Family::C3 && !norChip->bottom)
+            ? RS_RAMP56 : 0;
     const auto flags = (m.invertedA21() ? RS_INVERT_A21 : 0) |
-        (m.board.genOut1Vpp ? RS_GENOUT1_VPP : 0) |
-        ((m.board.supply == Supply::Ramp56C3 && norChip->family == Family::C3 && !norChip->bottom)
-             ? RS_RAMP56 : 0);
+        (m.board.genOut1Vpp ? RS_GENOUT1_VPP : 0) | rampFlag;
     require(((p == r.data && n == r.size) || (w.data && n == w.size && !memcmp(p, w.data, n))) && a == flags &&
                 !b && !payload && !extra && !lcd && busc == m.busc, "Wrong resident code");
   }
@@ -118,7 +120,7 @@ bool loadAlgorithm(const uint8_t* p, size_t n, unsigned a, unsigned b, const uin
     add32(returned, apiRefreshing ? 0x41505246 : 0x41504931);
     return true;
   }
-  if (!eeBoard && (a & ~RS_INVERT_A21) == RS_RAMP56) add32(returned, 0x4303000e);
+  if (!eeBoard && (a & RS_RAMP_MASK)) add32(returned, 0x4303000e);
   add32(returned, 0x434f4242);
   add32(returned, 0x0012);
   add32(returned, staleCobba && !offsToContinue ? 0x3457 : 0x3456);

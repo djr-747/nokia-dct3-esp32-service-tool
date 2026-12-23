@@ -64,6 +64,79 @@ The tool rejects uniform images and checks the image size against the
 board profile. It writes a separate, full-size file and checks it again.
 This step runs offline.
 
+## Provision identity offline
+
+`eeprom provision` writes a complete handset identity into an existing
+external EEPROM image without a phone or service bus. It accepts a binary
+image or paired backup directory, requires a non-uniform image, leaves the
+input untouched, and verifies all known record checksums in the new file.
+Supply the target IMEI and COBBA serial. `--flash-crc` is optional and
+defaults per board; `--msid` can instead supply the handset's complete
+13-byte MSID and derive COBBA, flash CRC and hash together. The security
+code defaults to `12345`.
+
+```sh
+dct3 eeprom provision --model 5110 --imei IMEI --cobba COBBA \
+  -o dct3-output/5110-identity.bin dct3-output/5110-original
+dct3 eeprom check --model 5110 dct3-output/5110-identity.bin
+```
+
+On the desktop, open **Phone > External EEPROM > Provision identity
+offline...**. Choose the EEPROM image or backup folder, enter IMEI and
+COBBA, optionally change the security code or flash CRC, then **Build
+EEPROM file**. The new file is ready for the normal **Restore entire
+EEPROM** workflow. The dialog reuses IMEI and COBBA already entered in
+the in-flash provision or service dialogs when available. **Read identity**
+uses MBUS or FBUS on the powered phone (enable **Use FBUS** for FBUS) and
+fills IMEI, COBBA, security code and Flash CRC from the handset. **Read
+COBBA** remains available for the cold-start HPI path.
+
+For a paired flash image patched with NokiX `kill_faid_check`, pass
+`--flash-crc deadfa1d` (the desktop **Flash CRC** field accepts the same
+value) or the 13-byte `--msid` from that handset. `kill_faid_check`
+erases the flash footer seed and makes the firmware use `DEADFA1D` as its
+flash checksum, so the FLASH-ID/FAID record must be derived from that
+value. Stock flash images use the board default or the value encoded in
+their `--msid`.
+
+The mapping follows each model's external-EEPROM record directory. All
+of the low identity and security fields live inside record `0x0001`; the
+security-state record is `0x0701` and its stored checksum is also exposed
+as `0x070A`. Offsets are hexadecimal byte offsets:
+
+| Model | `0x0001` FLID | SIMlock pairs (`0x0001`) | Original IMEI (`0x0001`) | Security state `0x0701` | Derived `0x0704`/`0x0706` |
+| --- | ---: | --- | ---: | ---: | --- |
+| 3210 | 0014 | 0020–010F, 10 verbatim | 013C | 06C8 | — |
+| 5110 | 0014 | 0020, 1 masked | 005C | 02A0 | 0304/032C, markers 0334/0335 |
+| 5110i | 0018 | 0044–0223, 20 verbatim | 025C | 04A0 | 0500/0528, markers 0530/0531 |
+| 5130 | 0014 | 0020, 1 verbatim | 005C | 02A0 | — |
+| 5190 | 0014 | 0020–010F, 10 verbatim | 013C | 04A8 | — |
+| 6110 | 0014 | 0020, 1 masked | 005C | 0380 | — |
+| 6130 | 0014 | 0020, 1 masked | 005C | 03B0 | — |
+| 6150 | 0014 | 0020, 1 masked | 005C | 03CC | — |
+| 6190 | 0014 | 0020–010F, 10 verbatim | 013C | 04A8 | — |
+| 8810 | 0014 | 0020, 1 verbatim | 005C | 17F4 | — |
+
+Provisioning writes the encoded IMEI record at `0x0000` and the 7-byte
+BCD identity at `0x000C` inside record `0x0001`, the FAID/FLASH-ID record
+at the table's FLID offset, every SIMlock pair in the model's canonical
+open form (masked models XOR the IMEI-derived pad; verbatim models store
+the records directly), and the encoded original-IMEI mirror. It writes
+the 8-byte security-state record as `[cipher:4][0000][identity checksum]`
+using the per-model cipher variant and security level `0x11`, and updates
+the 5110/5110i identity-derived FAID records and markers. Finally it
+recalculates every known checksum field, including the NSB `0x011C` and
+`0x01FE` checksums and the NSE-2 complemented sums.
+
+The emulator's external-EEPROM provisioning path in `eeprom_provision.c`
+was used as the layout reference. Its per-model FAID/SIMlock checksums
+and the online MBUS `B6/B8/BA`, `CD/01` writes were compared against the
+emulator exports after a reboot. Offline output matches the settled
+identity, security, original-IMEI, SIMlock and FAID fields while also
+making the security-state record coherent with the new IMEI. The offline
+workflow writes the canonical open SIMlock-2 form directly; older online
+firmware normalizes that field on the following boot.
+
 ## Restore the whole chip
 
 Prefer the original paired directory. Check the digest printed when
@@ -165,10 +238,11 @@ checksums use the corrected values during repair.
 
 | Layout | Input bytes | Stored at | Rule |
 | --- | --- | --- | --- |
-| NSE-1, NSE-2, NSE-3, NSB, NSM-1 | 0000–003D | 003E | Sum |
+| NSE-1, NSE-2, NSE-3, NSM-1 | 0000–003D | 003E | Sum |
 | NSE-1, NSE-3 | 0040–011D | 011E | Omit 0074–0075 |
 | NSM-1 | 0040–0163 | 0164 | Omit 0074–0075 |
 | NSB, NSE-8 | 0000–011B | 011C | Low 16 bits in a 32-bit field |
+| NSB | 0020–010F | — | Ten 24-byte SIMlock pair slots; no 003E field |
 | NSB | 0120–01FD | 01FE | Omit 0154–0155 |
 | NSE-8 | 0120–0243 | 0244 | Omit 0154–0155 |
 | NSE-2 | 0000–0013, 0018–0023, 0028–003F, 0044–0223, 0228–023B | 0014, 0024, 0040, 0224, 023C | Separate 32-bit complemented sums |

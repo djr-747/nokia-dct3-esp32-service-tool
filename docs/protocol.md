@@ -167,6 +167,22 @@ restores the register and reads CFI with `98` then `FF` for array mode.
 DR32 and the writer clear the bit, check it and restore the original byte.
 An earlier hypothesis about bit 5 of `0x20072` failed on the real unit.
 
+## MBUS service handshake
+
+The service command path uses MBUS framing on the same pins as the legacy
+tools. A normal MBUS prologue sends `64/01` (enable extended commands)
+before `64/02` (enable service mode); either reply advertises the
+security-record selector at payload offset 5 (`0x4F`, `0x57`, `0x7E` or
+`0x75`). The FBUS path negotiates the same selector in its enable reply.
+Security-record writes carry that selector and the reply-status check;
+selectors `0x4F`, `0x57` and `0x7E` use the ten-slot `BA` pair suffix
+with the canonical ROM6 SIMlock-2 record, while `0x75` uses the single
+`BA` frame with trailing `FF` and a trailing `FF` on `B6`. Older `0x4F` firmware can use direct command `67` for the
+IMEI if `B6` is rejected or does not commit. Expanded `service --read`
+queries are best-effort optional commands after the normal identity
+exchange. The [native guide](native.md#service-command-behavior) lists the
+decoded fields and selector-specific order.
+
 ## Reader and USB protocol
 
 [DR32](../firmware/handset/reader.S) accepts page-aligned start and exclusive

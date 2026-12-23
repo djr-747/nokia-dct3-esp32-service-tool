@@ -15,6 +15,19 @@ During a normal start, BT2 identifies the flash chip and loads the service into 
 
 ## Changelog
 
+### [0.2.3](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/tag/v0.2.3) — 23 December 2026
+
+- MBUS service now sends `64/01` before `64/02` and accepts the security-record selector from either reply; selector `0x75` remains supported. `service --read` reports product code, order and serial numbers, basic product code, manufacture and purchase dates, ASIC, COBBA and DSP versions, language pack, security code and SIMlock state.
+- Service writes after `64/01` use the ten-slot `BA` form for every advertised selector except `0x75`; selector `0x75` keeps its single `BA`/`FF` frame. All ROM6 paths carry the canonical SIMlock-2 record so 3310-class firmware registers. Selector `0x4F` falls back to the direct `67` IMEI command if `B6` is rejected or does not commit.
+- Offline provisioning now matches the online MBUS write for the encrypted security-state field `0x0701` (ciphertext and identity checksum follow the IMEI and security code), writes the original-IMEI mirror at the model-specific `0x13C`/`0x15C` slot across the ROM6 families, refreshes checksum fields including `0x1E0` on 3390/3395/8290, and synchronizes Store-A journal checksum and FAID records. The catalogue now includes 3390 (NPB-1) and 3395 (NPB-1BB), covering all `./run` in-flash ROM6 profiles.
+- Added offline external-EEPROM identity provisioning (`eeprom provision` in the CLI and **Provision identity offline...** in the External EEPROM menu). It writes per-model IMEI, FAID, canonical SIMlock, original-IMEI, security-state and FAID-derived records plus all known checksums from a binary image or paired backup without touching the input.
+- Added offline in-flash image analysis and repair (`image check` / `image fix`) for recognisable MCU, PPM, PMM and EEPROM blocks, with targeted entry-sized checksum writes, security-IMEI mirror repair, PMM security-code sync and security-counter clear. NokiX `kill_faid_check` and `kill_mcu_check` patches are detected and preserved; `kill_faid_check` MCU code changes still have their header/footer checksum repaired while the `DEADFA1D` sentinel and erased PPM-end seed stay intact. Offline `provision` detects `kill_faid_check` and derives FAID/MSID from its `DEADFA1D` flash seed; external EEPROM `eeprom provision` accepts `--flash-crc deadfa1d` (or the handset `--msid`) for the same images.
+- Standard `plan`, `simulate`, `write`, `emu-flash` and `verify --base` accept `--fix-checksums` to repair target checksums and `--allow-checksum-mismatch` to confirm continuing. The GUI prompts with **Fix checksums & review**, **Write anyway** or **Cancel** on a mismatch.
+- Added source-built NOR writers and exact sector maps for AMD/Fujitsu 29LV, Atmel 49BV, ST M28W/M29W and older Intel 28F boot-block and uniform parts, including catalogue aliases and sub-1 MiB IDs. The station packs standalone and LCD writer images in a dictionary. Unicorn tests cover erase, program, mismatched-ID and wrong-sector-length rejection; no new physical handset writes are claimed.
+- Added optional KNK container support: `knk info` validates the legacy 16-byte little-endian KNOK header and checksum, `knk import` produces a flat image and `knk export --start HEX [--full]` wraps one. Full exports require start `200000`.
+- The desktop **Provision image** and **Provision external EEPROM** dialogs can read the handset identity over MBUS or FBUS and prepopulate their identity fields; the EEPROM dialog also has **Read COBBA** for the cold-start HPI path.
+- The desktop file chooser has a **New folder** button that creates and enters a named folder from the Name field.
+
 ### [0.2.2](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/tag/v0.2.2) — 22 December 2026
 
 - Added EEPROM-only in-flash scope in the CLI (`--scope eeprom`) and desktop. It accepts a full image or the split settings partition and requires `--overwrite-eeprom` before writing.
@@ -43,7 +56,7 @@ See the [0.2 release notes](docs/release-0.2.md) and [handset test results](#phy
 
 ## Get started
 
-Use the [0.2.2 release files](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/tag/v0.2.2) for **Linux x86-64** or **Windows x64** and the [ESP32 bridge](#install-the-esp32-bridge) from the same release. Start with the read-only `family.bin` image for backups. See the [changelog](#changelog) for changes since 0.2.
+Use the [0.2.3 release files](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/tag/v0.2.3) for **Linux x86-64** or **Windows x64** and the [ESP32 bridge](#install-the-esp32-bridge) from the same release. Start with the read-only `family.bin` image for backups. See the [changelog](#changelog) for changes since 0.2.
 
 **Windows testing was limited to Wine 10.0 on Ubuntu 26.04.1 LTS.** The Windows desktop identified and programmed a physical 6110 through the ESP32. Native Windows and its USB serial drivers remain untested.
 
@@ -93,23 +106,30 @@ The [board profiles](firmware/dct3_service/boards.inc) and [flash parts](firmwar
 <!-- BEGIN generated ledger -->
 ### Flash catalogue
 
-The catalogue recognises 45 manufacturer and device IDs. Each ID contains two big-endian 16-bit words. The last two columns show which writers are compiled for the physical station and the emulator.
+The catalogue recognises 58 manufacturer and device IDs. Each ID contains two big-endian 16-bit words. The last two columns show which writers are compiled for the physical station and the emulator.
 
-| Maker | Part family | 1 MiB | 2 MiB | 4 MiB | RS01 write | D3FP write |
-| --- | --- | --- | --- | --- | --- | --- |
-| AMD | Array only | `000122DA` `0001225B` | `000122C4` | — | No | No |
-| Atmel | Array only | `001F00A0` `001F00A3` | `001F00C0` `001F00C2` | `001F00C8` `001F00C9` | No | No |
-| Fujitsu | Array only | `000422DA` `0004225B` | — | — | No | No |
-| Intel | Array only | `0089889C` `008900A2` `00890098` `00890099` | `008988F3` `008988F4` | `80898896` | No | No |
-| Intel | B3 bottom | `00898893` | `00898891` | `00898897` | Yes | No |
-| Intel | B3 top | `00898892` | `00898890` | `00898896` | Yes | Yes |
-| Intel | C3 bottom | `008988C1` | `008988C3` | `008988C5` | Yes | No |
-| Intel | C3 top | `008988C0` | `008988C2` | `008988C4` | Yes | Yes |
-| Micron | Array only | — | `002C4492` | — | No | No |
-| ST | Array only | `00208892` | `002088CE` `00200091` | `002088BA` `002088BC` | No | No |
-| ST | M28W160T top | — | `00200090` | — | Yes | No |
-| Sharp | Array only | `00B0004A` `00B00060` `00B00061` | `00B00068` `00B000D0` `00B000E8` `00B000EA` | — | No | No |
-| Sharp | LH28F160BVE top | — | `00B00048` | — | Yes | No |
+| Maker | Part family | 128 KiB | 256 KiB | 512 KiB | 1 MiB | 2 MiB | 4 MiB | RS01 write | D3FP write |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| AMD | 29LV bottom | — | — | — | `0001225B` | — | — | Yes | No |
+| AMD | 29LV top | — | — | — | `000122DA` | `000122C4` | — | Yes | No |
+| Atmel | 49BV bottom | — | — | — | `001F00A0` | `001F00C0` | `001F00C8` | Yes | No |
+| Atmel | 49BV top | — | — | — | `001F00A3` | `001F00C2` | `001F00C9` | Yes | No |
+| Fujitsu | 29LV bottom | — | — | — | `0004225B` | — | — | Yes | No |
+| Fujitsu | 29LV top | — | — | — | `000422DA` | — | — | Yes | No |
+| Intel | 28F008 bottom | `00890095` | `0089007D` | `00890079` | `00890099` | — | — | Yes | No |
+| Intel | 28F008 top | `00890094` | `0089007C` | `00890070` `00890078` `00890089` | `00890098` `0089009C` `008900A1` `008900A2` `008900A6` `0089889C` | — | — | Yes | No |
+| Intel | Array only | — | — | — | — | — | `80898896` | No | No |
+| Intel | B3 bottom | — | — | — | `00898893` | `00898891` `008988F4` | `00898897` | Yes | No |
+| Intel | B3 top | — | — | — | `00898892` | `00898890` `008988F3` | `00898896` | Yes | Yes |
+| Intel | C3 bottom | — | — | — | `008988C1` | `008988C3` | `008988C5` | Yes | No |
+| Intel | C3 top | — | — | — | `008988C0` | `008988C2` | `008988C4` | Yes | Yes |
+| Micron | C3 top | — | — | — | — | `002C4492` | — | Yes | Yes |
+| ST | 29LV bottom | — | — | — | `0020005B` | — | — | Yes | No |
+| ST | 29LV top | — | — | — | `002000D7` | — | — | Yes | No |
+| ST | M28W160T bottom | — | — | — | — | `00200091` | — | Yes | No |
+| ST | M28W160T top | — | — | — | `00208892` | `002088CE` `00200090` | `002088BA` `002088BC` | Yes | No |
+| Sharp | Array only | — | — | — | `00B0004A` `00B00060` `00B00061` | `00B00068` `00B000D0` `00B000E8` `00B000EA` | — | No | No |
+| Sharp | LH28F160BVE top | — | — | — | — | `00B00048` | — | Yes | No |
 
 ### Physical handset tests
 
@@ -127,7 +147,7 @@ The catalogue recognises 45 manufacturer and device IDs. Each ID contains two bi
 
 In a separate **6110 test under Wine**, the Windows GUI completed a fast write. The loader confirmed all 53 batches by CRC. This run omitted full NOR readback. The subsequent 8 KiB I²C read matched the repaired EEPROM file byte for byte. The 52-batch restore in the table used Linux and included full NOR readback.
 
-Array-only entries supply a name and capacity when the handset returns the ID. Some parts may need a different ID command. Recognition alone provides no evidence of a successful hardware read or write. The station also checks ASIC support, capacity, bank count and board power control. The 7110 needs a confirmed bank map. The 6090 has no qualified bootstrap configuration.
+The catalogue includes per-part sector maps and source-built writers for the legacy NOR families listed above. Array-only entries supply a name and capacity when the handset returns the ID. Some parts may need a different ID command. Recognition alone provides no evidence of a successful hardware read or write. The station also checks ASIC support, capacity, bank count and board power control. The 7110 needs a confirmed bank map. The 6090 has no qualified bootstrap configuration. The new writers are source-built and emulator/Unicorn-verified; they are not additions to the physical handset table.
 
 > **Nokia 3210** — You can read and back up the NOR flash. Erasing and programming the NOR require an external programming voltage (VPP). We haven’t built the VPP circuit or added support for it to the tool. The charger relay only switches handset power.
 
@@ -149,7 +169,26 @@ dct3 provision --model 8210 --base dct3-output/8210-original \
 dct3 inspect dct3-output/8210-prepared.fls
 ```
 
-The command works offline and leaves the input unchanged. Review the new file before writing. The [provisioning guide](docs/native.md) also covers separate MCU, PPM and EEPROM inputs and reading COBBA during bootstrap. For phones with a separate serial EEPROM, use the commands below.
+The command works offline and leaves the input unchanged. In the desktop **Provision image** dialog, **Read identity** uses MBUS or FBUS (enable **Use FBUS** for FBUS) on the selected port and power mode to fill IMEI, COBBA, security code and device serial from a powered phone before building the image. **Read COBBA** remains available for the cold-start HPI path. Review the new file before writing. The [provisioning guide](docs/native.md) also covers separate MCU, PPM and EEPROM inputs and reading COBBA during bootstrap. For phones with a separate serial EEPROM, use `dct3 eeprom provision` or the External EEPROM menu entry described below.
+
+## Offline image checks
+
+`dct3 image check --model M FILE` inspects the in-flash MCU, PPM,
+PMM and EEPROM block checksums and identity fields. `dct3 image fix --model
+M FILE -o FIXED` repairs them in a copy with exact entry-sized writes.
+`--fix-checksums`, `--fix-imei`, `--fix-seccode` and
+`--clear-seccode-counter` narrow the repair. NokiX-killed FAID/MCU checks
+are recognised rather than treated as accidental damage; `kill_faid_check`
+still has its MCU header/footer checksum repaired while `kill_mcu_check`
+keeps its header bypass.
+The normal offline and write commands also check the composed target:
+without `--fix-checksums`, a mismatch stops with an error unless
+`--allow-checksum-mismatch` is supplied, and the desktop asks whether to fix
+the checksums or write anyway. See [native usage](docs/native.md#in-flash-image-checks).
+Older `.KNK` files carry a 16-byte little-endian `KNOK` header instead of
+raw flash bytes. Use `dct3 knk info FILE`, `dct3 knk import FILE -o FLAT`
+or `dct3 knk export --start HEX [--full] FLAT -o FILE` to inspect, strip or
+wrap the container.
 
 ## External I²C EEPROM
 
@@ -165,7 +204,7 @@ These boards hold settings in a separate chip. A NOR dump leaves that memory out
 | 32 KiB | 8810 |
 <!-- END serial capacities -->
 
-In the desktop, choose **Phone → External EEPROM…**. The menu shows the chip size. Use **Back up** to save two reads. Select the backup folder or its `pair.txt` when restoring so the tool checks the handset identity. **Repair a copy** works offline.
+In the desktop, choose **Phone → External EEPROM…**. The menu shows the chip size. Use **Back up** to save two reads. Select the backup folder or its `pair.txt` when restoring so the tool checks the handset identity. **Repair a copy** and **Provision identity offline...** work offline. Provisioning writes the handset IMEI, COBBA, security code and model-specific identity records into a new EEPROM file; see [external EEPROM](docs/eeprom.md#provision-identity-offline) for the record map and CLI example.
 
 To back up a 6110 and check its records offline, run
 
@@ -293,7 +332,7 @@ Remove IMEI, COBBA ID, serial numbers and personal data. Keep dumps, raw logs an
 
 ## Source and releases
 
-Keep phone images, device identifiers, EEPROM backups and acquisition logs outside Git. The build writes generated files to `build/` and local packages to `dist/`. Run `make source` to archive the committed source at HEAD. From a clean checkout, `make release` builds and checks the source archive, both desktop packages, the ESP32 images and `dist/SHA256SUMS`. Use `make check-release` to verify the existing packages against that checkout. See the [release notes](docs/release-0.2.2.md) and [build guide](docs/native.md#release-files).
+Keep phone images, device identifiers, EEPROM backups and acquisition logs outside Git. The build writes generated files to `build/` and local packages to `dist/`. Run `make source` to archive the committed source at HEAD. From a clean checkout, `make release` builds and checks the source archive, both desktop packages, the ESP32 images and `dist/SHA256SUMS`. Use `make check-release` to verify the existing packages against that checkout. See the [release notes](docs/release-0.2.3.md) and [build guide](docs/native.md#release-files).
 
 ## Credits
 

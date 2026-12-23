@@ -72,7 +72,7 @@ struct FbusSession {
     link.write(View(frame));
   }
 
-  Bytes exchange(uint8_t kind, View data, uint8_t expectedKind) {
+  Bytes exchange(uint8_t kind, View data, uint8_t expectedKind, unsigned overrideMs = 0) {
     const uint8_t seq = uint8_t(0x40 | (number & 7) | (number == 0 ? 0x20 : 0));
     ++number;
     Bytes body(data.begin(), data.end());
@@ -86,7 +86,8 @@ struct FbusSession {
     }
     append(wire, frame);
     link.write(View(wire));
-    const auto deadline = Clock::now() + std::chrono::milliseconds(timeoutMs);
+    const auto deadline =
+        Clock::now() + std::chrono::milliseconds(overrideMs ? overrideMs : timeoutMs);
     bool acked = false;
     for (;;) {
       auto chunk = link.read(200);
@@ -113,6 +114,13 @@ struct FbusSession {
   }
 };
 
+Bytes fbusCommand(FbusSession& s, uint8_t cmd, uint8_t sub, bool includeSub,
+                  unsigned overrideMs = 0) {
+  Bytes payload = {0x00, 0x01, cmd};
+  if (includeSub) payload.push_back(sub);
+  return s.exchange(0x40, View(payload), 0x40, overrideMs);
+}
+
 void fbusPrologue(FbusSession& s, ServiceResult& result,
                   const std::function<void(const std::string&)>& say) {
   say("FBUS version");
@@ -125,6 +133,7 @@ void fbusPrologue(FbusSession& s, ServiceResult& result,
   const auto enableReply = s.exchange(0x40, View(enable), 0x40);
   if (enableReply.size() >= 6 && enableReply[5] != 0x00)
     s.selector = enableReply[5];
+  result.selector = s.selector;
   say("FBUS record selector 0x" + hex(s.selector, 2));
 }
 
@@ -179,6 +188,62 @@ void fbusReadOriginalImei(FbusSession& s, ServiceResult& result) {
     result.originalImei.assign(reinterpret_cast<const char*>(reply.data() + 5), 15);
 }
 
+bool fbusReadOptionalText(FbusSession& s, const std::function<void(const std::string&)>& say,
+                          uint8_t cmd, uint8_t sub, bool includeSub, uint8_t expectCmd,
+                          size_t offset, const char* label, std::string& field) {
+  try {
+    const auto reply = fbusCommand(s, cmd, sub, includeSub, std::min(s.timeoutMs, 800u));
+    if (reply.size() >= 3 && reply[2] != expectCmd) return false;
+    auto text = serviceReplyText(View(reply), offset);
+    if (text.empty()) return false;
+    field = std::move(text);
+    say(std::string("FBUS ") + label + " " + field);
+    return true;
+  } catch (const Error&) {
+    return false;
+  }
+}
+
+void fbusReadExtendedInfo(FbusSession& s, ServiceResult& result,
+                          const std::function<void(const std::string&)>& say) {
+  if (!result.romver.empty())
+    say("FBUS DSP internal " + result.romver);
+  fbusReadOptionalText(s, say, 0xC8, 0x10, true, 0xC8, 5, "Software version",
+                       result.softwareVersion);
+  fbusReadOptionalText(s, say, 0xCA, 0x01, true, 0xCA, 5, "Product code",
+                       result.productCode);
+  fbusReadOptionalText(s, say, 0xC8, 0x12, true, 0xC8, 5, "Language pack",
+                       result.languagePack);
+  fbusReadOptionalText(s, say, 0xC8, 0x02, true, 0xC8, 5, "MCU checksum",
+                       result.mcuChecksum);
+  fbusReadOptionalText(s, say, 0xC8, 0x0C, true, 0xC8, 5, "ASIC", result.asicVersion);
+  fbusReadOptionalText(s, say, 0xC8, 0x0D, true, 0xC8, 5, "COBBA", result.cobbaVersion);
+  fbusReadOptionalText(s, say, 0xC8, 0x03, true, 0xC8, 5, "DSP external",
+                       result.dspExternal);
+  fbusReadOptionalText(s, say, 0x6E, 0x01, true, 0x6E, 5, "Security code",
+                       result.securityCode);
+  fbusReadOptionalText(s, say, 0xCA, 0x02, true, 0xCA, 5, "Order number",
+                       result.orderNumber);
+  fbusReadOptionalText(s, say, 0xCA, 0x03, true, 0xCA, 5, "Product serial",
+                       result.productSerial);
+  fbusReadOptionalText(s, say, 0xCA, 0x04, true, 0xCA, 5, "Basic product code",
+                       result.basicProductCode);
+  fbusReadOptionalText(s, say, 0xCC, 0x02, true, 0xCC, 5, "Manufacture month",
+                       result.manufactureMonth);
+  fbusReadOptionalText(s, say, 0xCC, 0x04, true, 0xCC, 5, "Purchase date",
+                       result.purchaseDate);
+  try {
+    const auto reply = fbusCommand(s, 0x8A, 0x00, true, std::min(s.timeoutMs, 800u));
+    if (reply.size() >= 5 + 16 &&
+        serviceParseSimlock(View(reply.data() + 5, 16), result.simlock)) {
+      result.haveSimlock = true;
+      for (size_t i = 0; i < result.simlock.size(); ++i)
+        say("FBUS SIMlock " + std::to_string(i + 1) + " " + result.simlock[i]);
+    }
+  } catch (const Error&) {
+  }
+}
+
 void fbusWriteOriginalImei(FbusSession& s, std::string_view imei15,
                            const std::function<void(const std::string&)>& say) {
   require(imei15.size() == 15, "Original IMEI must have 15 digits");
@@ -207,6 +272,16 @@ void fbusWriteAndVerify(FbusSession& s, const ProvisionIdentity* id,
                         std::string_view expectedImei, const ServiceOptions& options,
                         ServiceResult& result,
                         const std::function<void(const std::string&)>& say) {
+  bool legacyImeiTried = false;
+  auto writeLegacyImei = [&] {
+    if (legacyImeiTried || s.selector != 0x4F) return;
+    legacyImeiTried = true;
+    say("FBUS write legacy IMEI (67)");
+    Bytes payload = {0x00, 0x01, 0x67};
+    for (char c : expectedImei) payload.push_back(uint8_t(c - '0'));
+    const auto reply = s.exchange(0x40, View(payload), 0x40);
+    require(reply.size() >= 3 && reply[2] == 0x67, "Malformed FBUS legacy IMEI reply");
+  };
   if (!options.verifyOnly) {
     require(id != nullptr, "Internal provisioning identity missing");
     auto settle = [&] {
@@ -218,11 +293,17 @@ void fbusWriteAndVerify(FbusSession& s, const ProvisionIdentity* id,
       std::copy(id->imei.begin(), id->imei.end(), data.begin());
       std::copy(id->imeiBcd.begin(), id->imeiBcd.end(), data.begin() + 12);
       data[19] = s.selector == 0x57 ? 0x73 : 0xFF;
-      if (s.selector == 0x75) {
-        const std::array<uint8_t, 1> suffix = {0xFF};
-        fbusWriteSecurity(s, 0xB6, View(data), View(suffix));
-      } else {
-        fbusWriteSecurity(s, 0xB6, View(data));
+      try {
+        if (s.selector == 0x75) {
+          const std::array<uint8_t, 1> suffix = {0xFF};
+          fbusWriteSecurity(s, 0xB6, View(data), View(suffix));
+        } else {
+          fbusWriteSecurity(s, 0xB6, View(data));
+        }
+      } catch (const Error&) {
+        if (s.selector != 0x4F) throw;
+        say("FBUS B6 rejected; trying legacy IMEI write (67)");
+        writeLegacyImei();
       }
       settle();
     }
@@ -235,10 +316,14 @@ void fbusWriteAndVerify(FbusSession& s, const ProvisionIdentity* id,
       say("FBUS write SIMlock (BA)");
       std::array<uint8_t, 24> data{};
       std::copy(id->lock1.begin(), id->lock1.end(), data.begin());
-      if (s.selector == 0x57) {
-        const auto rom6Lock2 =
-            encodeRom6Lock2(id->algo, View(id->cobba.data(), id->cobba.size()));
-        std::copy(rom6Lock2.begin(), rom6Lock2.end(), data.begin() + 12);
+      if (s.selector == 0x57 || s.selector == 0x7E || s.selector == 0x4F) {
+        if (s.selector == 0x57 || s.selector == 0x7E) {
+          const auto rom6Lock2 =
+              encodeRom6Lock2(id->algo, View(id->cobba.data(), id->cobba.size()));
+          std::copy(rom6Lock2.begin(), rom6Lock2.end(), data.begin() + 12);
+        } else {
+          std::copy(id->lock2.begin(), id->lock2.end(), data.begin() + 12);
+        }
         for (uint8_t slot = 1; slot <= 10; ++slot) {
           const std::array<uint8_t, 2> suffix = {0xFF, slot};
           fbusWriteSecurity(s, 0xBA, View(data), View(suffix));
@@ -256,6 +341,12 @@ void fbusWriteAndVerify(FbusSession& s, const ProvisionIdentity* id,
   }
   say("FBUS verify IMEI (66)");
   fbusReadImei(s, result);
+  if (!options.verifyOnly && options.writeImei && result.imei15 != expectedImei &&
+      s.selector == 0x4F && !legacyImeiTried) {
+    say("FBUS IMEI did not commit via B6; trying legacy IMEI write (67)");
+    writeLegacyImei();
+    fbusReadImei(s, result);
+  }
   result.verified = result.imei15 == expectedImei;
   require(result.verified, "Phone did not report the requested IMEI " + std::string(expectedImei) +
                                " (got " + (result.imei15.empty() ? "(none)" : result.imei15) + ")");
@@ -361,6 +452,7 @@ ServiceResult readFbusServiceIdentity(ServiceLink& link, const ServiceOptions& o
   fbusReadImei(s, result);
   say("FBUS read original IMEI (CC/01)");
   fbusReadOriginalImei(s, result);
+  fbusReadExtendedInfo(s, result, say);
   result.verified = !result.imei15.empty();
   fbusDisable(s);
   return result;

@@ -4,7 +4,9 @@
 // i2c = {capacity KiB, GENIO clock bit, record layout, optional WC bit}. SDA is bit 0.
 {"2100", "NAM-2", 2, 0x65, Panel::Mirror96, 0x3f0000, {0x360000},
   false, false, "",
-  0x590f6520u, 128, {}},
+  0x590f6520u, 128,
+  // Same 5.4 V CCONT ramp family as the 5210 and 3610.
+  {.supply = Supply::Ramp54}},
 {"3210", "NSE-8", 2, 0x61, Panel::Rom4, 0x000000, {0x2f0000},
   true, false, "External VPP required for NOR programming.",
   0x6a0f6120u, 128,
@@ -22,13 +24,21 @@
 {"3350", "NHM-9", 4, 0x65, Panel::Wide, 0x530000, {0x470000},
   false, false, "",
   0x590f6520u, 256, {}},
+{"3390", "NPB-1", 2, 0x65, Panel::Split, 0x3d0000, {0x320000, 0x330000, 0x340000},
+  false, false, "",
+  0x590f6520u, 128, {}},
+{"3395", "NPB-1BB", 4, 0x65, Panel::Split, 0x550000, {0x490000},
+  false, false, "",
+  0x590f6520u, 256, {}},
 {"3410", "NHM-2", 4, 0x65, Panel::Wide, 0x570000, {0x4d0000, 0x4e0000},
   false, false, "PPM address varies with firmware.",
   // UW5 (0201852), UB4v12 sheet A5-4. D305 inverts A21 and R300 is absent.
   0xee176520u, 512, {.flash = FlashMap::Linear}},
 {"3610", "NAM-1", 4, 0x65, Panel::Mirror96, 0x550000, {0x490000},
   false, false, "",
-  0x590f6520u, 128, {}},
+  0x590f6520u, 128,
+  // Same NSM-5-class board supply as the 5210: CCONT must ramp VPP to 5.4 V.
+  {.supply = Supply::Ramp54}},
 {"5110", "NSE-1", 1, 0x61, Panel::Legacy, 0x000000, {0x2b0000},
   false, false, "",
   0x6a0f6120u, 64,
@@ -97,7 +107,8 @@
 {"8250", "NSM-3D", 2, 0x65, Panel::Classic, 0x3d0000, {0x340000},
   false, false, "",
   0x590f6520u, 256,
-  {.supply = Supply::Settle}},
+  // Same NSM-3 board supply as the 8210: CCONT ramps to 5.6 V.
+  {.supply = Supply::Ramp56C3}},
 {"8290", "NSB-7", 2, 0x65, Panel::Classic, 0x3d0000, {0x340000, 0x360000},
   false, false, "PPM moves at v5.22 in the available images.",
   0x590f6520u, 256,

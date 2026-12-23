@@ -78,14 +78,23 @@ void Desktop::popup(Control id, std::vector<Item> options, int selected, int wid
 }
 void Desktop::dismiss() {
   if (modal == Modal::Question) {
-    progress = "Write cancelled";
+    progress = checksumQuestion ? "Checksum review cancelled" : "Write cancelled";
     lastResult = "Idle";
     approved = Options{};
   }
+  checksumQuestion = false;
   if (modal == Modal::Browser &&
       (owner == ProvBaseBrowse || owner == ProvMcuBrowse || owner == ProvPpmBrowse ||
        owner == ProvEepromBrowse)) {
     modal = Modal::Provision;
+    owner = Nil;
+    error.clear();
+    setFocus(Nil);
+    dirty = true;
+    return;
+  }
+  if (modal == Modal::Browser && owner == EepInputBrowse) {
+    modal = Modal::EepromProvision;
     owner = Nil;
     error.clear();
     setFocus(Nil);
@@ -133,7 +142,8 @@ void Desktop::selectItem(int i) {
 void Desktop::browse(Control id) {
   owner = id;
   error.clear();
-  title = eepromInput(id)    ? "Select an EEPROM backup folder, pair.txt or binary image"
+  title = (eepromInput(id) || id == EepInputBrowse)
+              ? "Select an EEPROM backup folder, pair.txt or binary image"
           : id == Open         ? "Open flash image"
           : id == Package    ? "Select a FIASCO file or release folder"
           : id == Add        ? "Add another image or part"
@@ -152,6 +162,7 @@ void Desktop::browse(Control id) {
   if (id == ProvEepromBrowse && !provisionForm.eeprom.empty())
     path = fromText(provisionForm.eeprom);
   if (id == ProvBaseBrowse && !provisionForm.base.empty()) path = fromText(provisionForm.base);
+  if (id == EepInputBrowse && !eepromForm.input.empty()) path = fromText(eepromForm.input);
   if ((id == Open || id == Add || id == Package) && !options.files.empty())
     path = options.files[0].parent_path();
   if (path.empty()) path = folder.empty() ? fs::current_path() : folder;
@@ -201,6 +212,17 @@ void Desktop::chooseFile(bool useFolder) {
   auto name = pathText(path.lexically_normal());
   bool formField = owner == ProvMcuBrowse || owner == ProvPpmBrowse ||
                    owner == ProvEepromBrowse || owner == ProvBaseBrowse;
+  if (owner == EepInputBrowse) {
+    require(fs::is_directory(path) || fs::is_regular_file(path),
+            "Choose a complete EEPROM image or backup directory");
+    eepromForm.input = name;
+    modal = Modal::EepromProvision;
+    owner = Nil;
+    error.clear();
+    setFocus(Nil);
+    dirty = true;
+    return;
+  }
   if (eepromInput(owner)) {
     const auto action = owner;
     require(fs::is_directory(path) || fs::is_regular_file(path),
@@ -315,6 +337,18 @@ std::string* Desktop::editing(Control id) {
       return &serviceForm.msid;
     case SvcFlashCrc:
       return &serviceForm.flashCrc;
+    case EepInput:
+      return &eepromForm.input;
+    case EepImei:
+      return &eepromForm.imei;
+    case EepCobba:
+      return &eepromForm.cobba;
+    case EepSeccode:
+      return &eepromForm.seccode;
+    case EepFlashCrc:
+      return &eepromForm.flashCrc;
+    case EepOutput:
+      return &eepromForm.output;
     default:
       return nullptr;
   }
@@ -562,16 +596,26 @@ void Desktop::key(Key k, const std::string& s, bool ctrl, bool shift, bool alt) 
     if (k == Key::Enter) perform(Cancel);
     return;
   }
-  if (modal == Modal::Provision || modal == Modal::Service) {
+  if (modal == Modal::Provision || modal == Modal::Service ||
+      modal == Modal::EepromProvision) {
     if (k == Key::Tab) {
-      const Control ptab[] = {ProvBase,   ProvMcu,    ProvPpm,     ProvEeprom, ProvImei,
-                              ProvCobba,  ProvSeccode, ProvSerial,  ProvOutput, ProvReadCobba,
+      const Control ptab[] = {ProvBase,    ProvMcu,     ProvPpm,      ProvEeprom,
+                              ProvImei,    ProvCobba,   ProvSeccode,  ProvSerial,
+                              ProvOutput,  ProvReadCobba, ProvReadIdentity, ProvFbus,
                               ProvBuild};
       const Control stab[] = {SvcImei,  SvcCobba,    SvcMsid, SvcFlashCrc, SvcSimlock,
                               SvcVerifyOnly, SvcFbus, SvcReset, SvcReadCobba, SvcRead, SvcWrite};
-      const Control* tab = modal == Modal::Provision ? ptab : stab;
-      const int n = modal == Modal::Provision ? int(sizeof(ptab) / sizeof(ptab[0]))
-                                               : int(sizeof(stab) / sizeof(stab[0]));
+      const Control etab[] = {EepInput, EepInputBrowse, EepImei, EepCobba, EepReadCobba,
+                              EepSeccode, EepFlashCrc, EepOutput, EepReadIdentity, EepFbus,
+                              EepBuild};
+      const Control* tab = modal == Modal::Provision ? ptab
+                            : modal == Modal::EepromProvision ? etab
+                                                               : stab;
+      const int n = modal == Modal::Provision
+                        ? int(sizeof(ptab) / sizeof(ptab[0]))
+                        : modal == Modal::EepromProvision
+                              ? int(sizeof(etab) / sizeof(etab[0]))
+                              : int(sizeof(stab) / sizeof(stab[0]));
       int pos = int(std::find(tab, tab + n, focus) - tab);
       if (pos == n) pos = shift ? 0 : -1;
       setFocus(tab[(pos + (shift ? -1 : 1) + n) % n]);
@@ -579,7 +623,9 @@ void Desktop::key(Key k, const std::string& s, bool ctrl, bool shift, bool alt) 
     }
     if (k == Key::Enter) {
       if (editing(focus) || focus == Nil)
-        perform(modal == Modal::Provision ? ProvBuild : SvcWrite);
+        perform(modal == Modal::Provision ? ProvBuild
+                : modal == Modal::EepromProvision ? EepBuild
+                                                   : SvcWrite);
       else
         perform(focus);
       return;

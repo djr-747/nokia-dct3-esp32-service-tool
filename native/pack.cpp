@@ -106,8 +106,8 @@ std::string makeCatalogue() {
     std::string flags;
     switch (m.board.supply) {
       case Supply::Ramp56C3:
-      case Supply::Settle: flags = "-DCCONT_RAMP56"; break;
-      case Supply::Ramp54: flags = "-DCCONT_RAMP54"; break;
+      case Supply::Settle:
+      case Supply::Ramp54: flags = "-DCCONT_RAMP"; break;
       case Supply::Direct: break;
     }
     auto [it, added] = supply.emplace(style + size, flags);
@@ -117,25 +117,34 @@ std::string makeCatalogue() {
     if (early) out << "HPI_" << style << " := -DDCT3_HPI_EARLY\n";
   for (const auto& [key, flags] : supply) out << "SUPPLY_" << key << " := " << flags << "\n";
   for (const auto& c : chips) {
-    auto key = hex(c.id, 8), size = capacity(c.mib);
+    auto key = hex(c.id, 8);
     require(c.id && ids.insert(c.id).second, "Duplicate or empty JEDEC ID " + key);
+    require(c.mib || c.kib, "Missing capacity for " + key);
     if (!c.stationWritable()) continue;
-    lists["RS_" + size].insert(key);
-    if (c.standaloneWritable()) {
-      lists["DEVICE_IDS"].insert(key);
-      lists["BATCH_" + size].insert(key);
+    if (c.mib) {
+      auto size = capacity(c.mib);
+      if (c.size() == uint32_t(c.mib) * MiB && c.kib == 0) {
+        lists["RS_" + size].insert(key);
+        if (c.standaloneWritable()) lists["BATCH_" + size].insert(key);
+      }
     }
+    if (c.standaloneWritable()) lists["DEVICE_IDS"].insert(key);
     if (c.emulatorWritable()) {
+      auto size = capacity(c.mib);
       lists["EMU_IDS"].insert(key);
       lists["EMU_" + size].insert(key);
     }
     out << "NOR_" << key << " := -DDCT3_DEVICE=0x" << key << "u -DARRAY_SIZE=0x"
-        << hex(c.size()) << "u -DBOOT_BOTTOM=" << c.bottom;
+        << hex(c.size()) << "u -DBOOT_BOTTOM=" << c.bottom
+        << " -DSECTOR_MAP=" << unsigned(c.shape);
     switch (c.family) {
       case Family::C3: break;
       case Family::ST: out << " -DNO_LOCK_BITS"; break;
       case Family::B3: out << " -DNEEDS_RESIDENT"; [[fallthrough]];
       case Family::Sharp: out << " -DNO_LOCK_BITS -DNO_CFI"; break;
+      case Family::Amd: out << " -DNO_LOCK_BITS -DNO_CFI -DCMD_AMD"; break;
+      case Family::Atmel: out << " -DNO_LOCK_BITS -DNO_CFI -DCMD_ATMEL"; break;
+      case Family::I28F008: out << " -DNO_LOCK_BITS -DNO_CFI -DCMD_I28F008"; break;
       case Family::Array: throw Error("Missing driver for " + key);
     }
     out << "\n";
@@ -201,9 +210,11 @@ struct WriterDictionary {
 };
 // Select only compiled images. No register or pin number crosses the cable.
 enum class ProgramBus { Standalone, Resident, D3fp };
-std::string displays(const fs::path& base, ProgramBus target, bool writer) {
+std::string displays(const fs::path& base, ProgramBus target, bool writer,
+                     WriterDictionary* stationDictionary = nullptr) {
   const bool resident = target == ProgramBus::Resident;
   const bool guest = target == ProgramBus::D3fp;
+  const bool packStation = writer && !resident && !guest && stationDictionary;
   std::set<std::pair<std::string, unsigned>> types;
   for (const auto& m : models) {
     require((m.panel != Panel::None) == (m.config != 0), "Missing panel configuration");
@@ -238,7 +249,7 @@ std::string displays(const fs::path& base, ProgramBus target, bool writer) {
       };
       if (writer) {
         for (const auto& chip : chips) {
-          if (chip.mib != size || !chip.stationWritable()) continue;
+          if (chip.size() != uint32_t(size) * MiB || !chip.stationWritable()) continue;
           selector += "if(id==0x" + hex(chip.id, 8) + "u) ";
           addImage(hex(chip.id, 8));
         }
@@ -247,15 +258,23 @@ std::string displays(const fs::path& base, ProgramBus target, bool writer) {
       }
     } else if (writer) {
       for (const auto& chip : chips) {
-        if (chip.mib != size || !(guest ? chip.emulatorWritable() : chip.standaloneWritable()))
+        if (chip.size() != uint32_t(size) * MiB ||
+            !(guest ? chip.emulatorWritable() : chip.standaloneWritable()))
           continue;
         auto key = (guest ? "guestLcd" : "lcd") + style + hex(chip.id, 8);
         auto code = readFile(base / (key + ".bin"));
         require(code.size() <= 4096 && be(code) == 32 && be(code, 4) == 0x43334f50 && !be(code, 16),
                 "Invalid LCD writer " + key);
         code.resize(4096);
-        header += array(key, code);
-        selector += "if(id==0x" + hex(chip.id, 8) + "u) return " + key + ";\n";
+        if (packStation) {
+          const auto index = "lcdIndex" + style + hex(chip.id, 8);
+          header += array(index, stationDictionary->add(code));
+          selector += "if(id==0x" + hex(chip.id, 8) + "u) return stationWriterImage(" + index +
+                      ",sizeof " + index + ",4096,0x" + hex(crc(code), 8) + "u,true);\n";
+        } else {
+          header += array(key, code);
+          selector += "if(id==0x" + hex(chip.id, 8) + "u) return " + key + ";\n";
+        }
       }
     } else {
       auto key = "lcd" + style + std::to_string(size);
@@ -271,6 +290,22 @@ std::string displays(const fs::path& base, ProgramBus target, bool writer) {
     selector += "}\n";
   }
   if (resident && writer) header += array("writerDictionary", dictionary.data);
+  if (packStation) {
+    header += array("standaloneWriterDictionary", stationDictionary->data);
+    header +=
+        "inline const uint8_t* stationWriterImage(const uint8_t* index, unsigned indexSize,\n"
+        "                                        unsigned size, uint32_t checksum, bool lcd) {\n"
+        "  static uint8_t programBuffer[dct3::PackedWriter::Limit];\n"
+        "  static uint8_t lcdBuffer[dct3::PackedWriter::Limit];\n"
+        "  const dct3::PackedWriter packed{index, indexSize, size, checksum};\n"
+        "  if (lcd) {\n"
+        "    auto image = packed.unpack(standaloneWriterDictionary, lcdBuffer);\n"
+        "    return image.data;\n"
+        "  }\n"
+        "  auto image = packed.unpack(standaloneWriterDictionary, programBuffer);\n"
+        "  return image.data;\n"
+        "}\n";
+  }
   return header + selector + "return {};}\n";
 }
 }  // namespace
@@ -312,6 +347,8 @@ int main(int argc, char** argv) {
     if (task == "writers" || task == "emulator") {
       const bool guest = task == "emulator";
       const std::string prefix = guest ? "guestProgram" : "program";
+      WriterDictionary stationDictionary;
+      std::string writerSwitch;
       auto selected = [&](const Chip& c) {
         return guest ? c.emulatorWritable() : c.standaloneWritable();
       };
@@ -322,7 +359,15 @@ int main(int argc, char** argv) {
           require(code.size() <= 4096 && be(code) == 32 && be(code, 4) == 0x43334f50,
                   "Invalid ARM writer " + id);
           code.resize(4096);
-          header += array(prefix + id, code);
+          if (guest) {
+            header += array(prefix + id, code);
+            writerSwitch += "case 0x" + id + "u: return " + prefix + id + ";\n";
+          } else {
+            const auto index = "programIndex" + id;
+            header += array(index, stationDictionary.add(code));
+            writerSwitch += "case 0x" + id + "u: return stationWriterImage(" + index +
+                            ",sizeof " + index + ",4096,0x" + hex(crc(code), 8) + "u,false);\n";
+          }
           std::cout << id << "  " << hash(code) << "\n";
         }
       if (guest) {
@@ -354,16 +399,13 @@ int main(int argc, char** argv) {
         }
         header += "default:return nullptr;}}\n";
       }
-      header += displays(base, guest ? ProgramBus::D3fp : ProgramBus::Standalone, true);
+      header += displays(base, guest ? ProgramBus::D3fp : ProgramBus::Standalone, true,
+                         guest ? nullptr : &stationDictionary);
       if (!guest)
         header += displays(base, ProgramBus::Resident, true) + serialImages(base, true) +
                   apiImage(base, "apiRefresh");
       header += "inline const uint8_t* " + std::string(guest ? "guestWriterFor" : "writerFor") +
-                "(uint32_t id){switch(id){\n";
-      for (const auto& chip : chips)
-        if (selected(chip))
-          header +=
-              "case 0x" + hex(chip.id, 8) + "u: return " + prefix + hex(chip.id, 8) + ";\n";
+                "(uint32_t id){switch(id){\n" + writerSwitch;
       header += "default: return nullptr;}}\n";
       writeIfChanged(base / (guest ? "emulator_images.h" : "station_images.h"), header);
       return 0;

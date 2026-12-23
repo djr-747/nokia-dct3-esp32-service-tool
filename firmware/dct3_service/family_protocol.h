@@ -32,7 +32,7 @@ bool parseChip(const char* id, FamilyRequest& f) {
   uint32_t value;
   if (!parseNum(id, &value, true)) return false;
   f.chip = dct3::findChip(value);
-  return f.chip && f.chip->mib == f.model->mib;
+  return f.chip && f.chip->size() == f.model->size();
 }
 // Tag = stage, percentage at start, percentage at end, page/job count.
 // It cannot supply a port address, any executable bytes or a target address.

@@ -2,6 +2,8 @@
 #include "desktop.hpp"
 #include "eeprom.hpp"
 #include "provision.hpp"
+#include "imagecheck.hpp"
+#include "knk.hpp"
 #include "service.hpp"
 #include "survey.hpp"
 #include "../../firmware/handset/xfer_codec.h"
@@ -10,6 +12,7 @@
 #include <algorithm>
 #include <cstring>
 #include <fstream>
+#include <numeric>
 #include <iostream>
 #include <sstream>
 #include <thread>
@@ -82,6 +85,12 @@ void externalEeprom(const fs::path& dir) {
     reject([&] { checkEeprom(m, data); }, "Oversized EEPROM");
     reject([&] { checkEeprom(m, Bytes(memory.bytes(), 255)); }, "Uniform EEPROM");
   }
+  check(modelOf("8250").board.supply == modelOf("8210").board.supply &&
+            modelOf("8210").board.supply == Supply::Ramp56C3,
+        "8210 and 8250 share the 5.6 V supply ramp");
+  check(modelOf("2100").board.supply == modelOf("3610").board.supply &&
+            modelOf("5210").board.supply == Supply::Ramp54,
+        "2100, 3610 and 5210 share the 5.4 V supply ramp");
   check(count == 10 && modelOf("5110").board.i2c.banked() &&
             modelOf("6110").board.i2c.bytes() == 8192 && modelOf("3210").board.i2c.scl == 3 &&
             !modelOf("5510").board.i2c.kib, "External EEPROM profile sizes and clock pins");
@@ -184,6 +193,124 @@ void externalEeprom(const fs::path& dir) {
   refresh.eepromAction = "restore";
   refuseBeforePort(refresh, "no COBBA binding");
 
+  {
+    // Offline external-EEPROM provisioning maps every known external record
+    // layout, writes the stable canonical SIMlock pair, preserves the input,
+    // and reaches a checksum-clean, idempotent result.
+    struct Map {
+      const char* model;
+      uint16_t flid, simlOff, orig, faid704, faid706, faid705, faid707, sec;
+      uint8_t pairs;
+      bool verbatim, newKey;
+    };
+    static constexpr Map maps[] = {
+        {"3210", 0x14, 0x20, 0x13C, 0, 0, 0, 0, 0x6C8, 10, true, false},
+        {"5110", 0x14, 0x20, 0x5C, 0x304, 0x32C, 0x334, 0x335, 0x2A0, 1, false, true},
+        {"5110i", 0x18, 0x44, 0x25C, 0x500, 0x528, 0x530, 0x531, 0x4A0, 20, true, false},
+        {"5130", 0x14, 0x20, 0x5C, 0, 0, 0, 0, 0x2A0, 1, true, true},
+        {"5190", 0x14, 0x20, 0x13C, 0, 0, 0, 0, 0x4A8, 10, true, false},
+        {"6110", 0x14, 0x20, 0x5C, 0, 0, 0, 0, 0x380, 1, false, true},
+        {"6130", 0x14, 0x20, 0x5C, 0, 0, 0, 0, 0x3B0, 1, false, true},
+        {"6150", 0x14, 0x20, 0x5C, 0, 0, 0, 0, 0x3CC, 1, false, false},
+        {"6190", 0x14, 0x20, 0x13C, 0, 0, 0, 0, 0x4A8, 10, true, false},
+        {"8810", 0x14, 0x20, 0x5C, 0, 0, 0, 0, 0x17F4, 1, true, true},
+    };
+    const auto cobba = decode("00160010");
+    for (const auto& row : maps) {
+      const auto& model = modelOf(row.model);
+      Bytes data(model.board.i2c.bytes());
+      for (size_t i = 0; i < data.size(); ++i) data[i] = uint8_t(i * 29u + 7u);
+      const auto before = data;
+      auto id = buildIdentity(model, "490154208210015", View(cobba));
+      provisionEeprom(data, model, id, "12345");
+      check(checkEeprom(model, data).changes == 0,
+            std::string(row.model) + " offline provisioned EEPROM checksum clean");
+      check(std::equal(id.imei.begin(), id.imei.end(), data.begin()) &&
+                std::equal(id.imeiBcd.begin(), id.imeiBcd.end(), data.begin() + 0x0C) &&
+                std::equal(id.faid.begin(), id.faid.end(), data.begin() + row.flid),
+            std::string(row.model) + " offline provisioned low identity records");
+      const auto canonical2 = encodeRom6Lock2(id.algo, View(cobba));
+      if (row.verbatim)
+        check(std::equal(id.lock1.begin(), id.lock1.end(), data.begin() + row.simlOff) &&
+                  std::equal(canonical2.begin(), canonical2.end(),
+                             data.begin() + row.simlOff + 12),
+              std::string(row.model) + " offline provisioned verbatim pair");
+      else
+        check(!std::equal(id.lock1.begin(), id.lock1.end(), data.begin() + row.simlOff),
+              std::string(row.model) + " offline provisioned masked pair");
+      for (unsigned pair = 1; pair < row.pairs; ++pair)
+        check(std::equal(data.begin() + row.simlOff,
+                         data.begin() + row.simlOff + 24,
+                         data.begin() + row.simlOff + pair * 24),
+              std::string(row.model) + " offline provisioned pair slot");
+      const auto luhn = uint8_t(luhnDigit(id.imei14) << 4) ^ 0x65u;
+      bool orig = true;
+      for (size_t i = 0; i < 7; ++i)
+        orig &= data[row.orig + i] == uint8_t(id.imeiBcd[i] ^ 0x65u);
+      orig &= data[row.orig + 7] == luhn;
+      check(orig, std::string(row.model) + " offline original IMEI mirror");
+      static constexpr std::array<uint8_t, 4> oldKey = {0x00, 0xFF, 0xFF, 0xFF};
+      static constexpr std::array<uint8_t, 4> newKey = {0xE2, 0x16, 0x3B, 0xBC};
+      const auto& key = row.newKey ? newKey : oldKey;
+      const std::array<uint8_t, 4> packed{5, 0x12, 0x34, 0x50};
+      for (size_t i = 0; i < 4; ++i)
+        check(data[row.sec + i] == uint8_t(packed[i] ^ uint8_t(id.imei15[11 + i]) ^ key[i]),
+              std::string(row.model) + " offline security-state cipher");
+      check(data[row.sec + 4] == 0 && data[row.sec + 5] == 0 &&
+                be(data, row.sec + 6, 2) ==
+                    ((std::accumulate(id.imei15.begin(), id.imei15.end(), 17u)) & 0xFFFFu),
+            std::string(row.model) + " offline security-state checksum");
+      if (row.faid704) {
+        check(std::equal(data.begin() + row.faid704, data.begin() + row.faid704 + 8,
+                         data.begin() + row.faid706) && data[row.faid705] == 1 &&
+                  data[row.faid707] == 1,
+              std::string(row.model) + " offline FAID mirror records");
+      }
+      const auto once = data;
+      provisionEeprom(data, model, id, "12345");
+      check(data == once && before != data,
+            std::string(row.model) + " offline provisioning fixed point");
+      Bytes uniform(model.board.i2c.bytes(), 0x5A);
+      reject([&] { provisionEeprom(uniform, model, id, "12345"); },
+             std::string(row.model) + " rejects a uniform EEPROM");
+    }
+    auto id5110 = buildIdentity(modelOf("5110"), "490154208210015", View(cobba));
+    Bytes sample(modelOf("5110").board.i2c.bytes());
+    for (size_t i = 0; i < sample.size(); ++i) sample[i] = uint8_t(i * 7u + 3u);
+    reject([&] { provisionEeprom(sample, modelOf("5110"), id5110, "1234"); },
+           "external provisioning requires a five-digit security code");
+    const auto src = dir / "ee-provision-in.bin";
+    const auto out = dir / "ee-provision-out.bin";
+    saveNew(src, sample);
+    run(parse({"eeprom", "provision", "--model", "5110", "--imei", "490154208210015",
+               "--msid", encode(View(id5110.msid.data(), id5110.msid.size())),
+               pathText(src), "-o", pathText(out)}), {});
+    auto expected = sample;
+    provisionEeprom(expected, modelOf("5110"), id5110, "12345");
+    check(readFile(out) == expected && readFile(src) == sample &&
+              checkEeprom(modelOf("5110"), readFile(out)).changes == 0,
+          "CLI external EEPROM provisioning uses MSID and preserves input");
+    const auto deadOut = dir / "ee-provision-killed-faid.bin";
+    run(parse({"eeprom", "provision", "--model", "5110", "--imei", "490154208210015",
+               "--cobba", "00160010", "--flash-crc", "deadfa1d", pathText(src), "-o",
+               pathText(deadOut)}),
+        {});
+    auto deadId = buildIdentity(modelOf("5110"), "490154208210015", View(cobba),
+                                View(KilledFaidFlashSeed.data(), KilledFaidFlashSeed.size()));
+    check(deadId.flashCrc == KilledFaidFlashSeed &&
+              std::equal(deadId.faid.begin(), deadId.faid.end(), readFile(deadOut).begin() + 0x14) &&
+              checkEeprom(modelOf("5110"), readFile(deadOut)).changes == 0,
+          "CLI external EEPROM provisioning accepts the NokiX killed-FAID seed");
+    reject([&] { run(parse({"eeprom", "provision", "--model", "5110", "--imei",
+                            "490154208210015", "--cobba", "00160010", pathText(src),
+                            "-o", pathText(out)}), {}); },
+           "external EEPROM provisioning refuses an existing output");
+    reject([&] { parse({"eeprom", "provision", "--model", "5510", "--imei",
+                        "490154208210015", "--cobba", "00160010", pathText(src), "-o",
+                        pathText(dir / "no-i2c.bin")}); },
+           "external EEPROM provisioning rejects a flash-only model");
+  }
+
   using namespace dct3::ui;
   Desktop desktop(parse({"gui", "--model", "5110", "--port", "unused-for-review"}));
   desktop.output = pathText(dir);
@@ -191,10 +318,10 @@ void externalEeprom(const fs::path& dir) {
   desktop.options.files = {source};
   desktop.options.request.overwrite = true;
   desktop.perform(SerialMemoryMenu);
-  check(desktop.modal == Modal::Popup && desktop.items.size() == 6 &&
+  check(desktop.modal == Modal::Popup && desktop.items.size() == 7 &&
             desktop.items.front().title.find("2 KiB") != std::string::npos,
         "Desktop offers whole-chip operations for selected EEPROM size");
-  desktop.perform(Choice, 5);
+  desktop.perform(Choice, 6);
   check(desktop.modal == Modal::Browser && desktop.owner == EeRestore, "EEPROM file picker");
   desktop.browserText = pathText(fs::absolute(fixed));
   desktop.perform(SelectPath);
@@ -298,8 +425,26 @@ void basics() {
     check(bottom.find("200000-201FFF") != std::string::npos &&
           bottom.find("20E000-20FFFF") != std::string::npos &&
           bottom.find("71 sectors") != std::string::npos, "Individual bottom sectors");
-    check(layout({"--model", "6210", "--chip", "001F00C8"}).find("unconfirmed") !=
-          std::string::npos, "Array IDs do not imply erase geometry");
+    check(layout({"--model", "6210", "--chip", "001F00C8"}).find("unconfirmed") ==
+              std::string::npos &&
+              layout({"--model", "5110", "--chip", "0089889C"}).find("unconfirmed") ==
+                  std::string::npos,
+          "New flash families publish confirmed erase geometry");
+    check(layout({"--model", "6210", "--chip", "001F00C9", "--detail"}).find("71 sectors") !=
+              std::string::npos &&
+              layout({"--model", "5110", "--chip", "001F00A3", "--detail"}).find("4 sectors") !=
+                  std::string::npos,
+          "Atmel 49BV sector maps match the device geometry");
+    check(layout({"--model", "8210", "--chip", "000122C4", "--detail"}).find("35 sectors") !=
+              std::string::npos &&
+              layout({"--model", "5110", "--chip", "00890099", "--detail"}).find("11 sectors") !=
+                  std::string::npos &&
+              layout({"--model", "5110", "--chip", "008900A2", "--detail"}).find("16 sectors") !=
+                  std::string::npos,
+          "AMD 29LV160, Intel boot-block and uniform maps have exact sector counts");
+    check(layout({"--model", "5110", "--chip", "000122DA", "--detail"}).find("19 sectors") !=
+              std::string::npos,
+          "AMD 29LV800 map has 19 boot and main sectors");
     reject([&] { layout({"--model", "6210"}); }, "layout without ID");
     reject([&] { layout({"--model", "6210", "--chip", "00B00048"}); }, "wrong layout capacity");
   }
@@ -834,6 +979,17 @@ void geometry() {
     for (auto& batch : exercise.sectors.front().batches) executeOffline(b, c, batch);
     identical(a, b);
   }
+  auto expectedSectors = [](const Chip& c) -> unsigned {
+    switch (c.shape) {
+      case SectorMap::Param: return c.size() / Main + 7;
+      case SectorMap::AmdBoot: return c.size() / Main + 3;
+      case SectorMap::IntelBoot: return 3 + (c.size() - 128 * 1024) / (128 * 1024) + 1;
+      case SectorMap::IntelBoot128: return 4;
+      case SectorMap::IntelUniform: return c.size() / Main;
+      case SectorMap::Atmel8192: return 4;
+    }
+    return 0;
+  };
   for (auto& c : chips) {
     if (c.family == Family::Array && !c.stationWritable()) continue;
     unsigned sectors = 0;
@@ -842,8 +998,8 @@ void geometry() {
             "sector endpoints");
       ++sectors;
     }
-    check(sectors == c.size() / Main + 7, "parameter blocks");
-    if (c.size() == 4 * MiB) {
+    check(sectors == expectedSectors(c), "sector count follows chip geometry");
+    if (c.size() == 4 * MiB && c.shape == SectorMap::Param) {
       const uint32_t physicalParam = c.bottom ? 0x400000u : 0x3f0000u;
       const uint32_t linearParam = c.bottom ? Base : 0x5f0000u;
       check(c.sectorSize(physicalParam) == Param && c.sectorSize(linearParam, FlashMap::Linear) == Param &&
@@ -855,9 +1011,10 @@ void geometry() {
     // transition. The rest of each erased sector has to be put back.
     dest.front() = 255;
     dest.back() = 255;
-    dest[2 * Main + 3] = 0x11;
+    const uint32_t second = c.sectorStart(Base + c.sectorSize(Base));
+    dest[second - Base + 3] = 0xAA;
     auto result = plan(c, base, dest);
-    check(result.eraseCount == 2 && result.sectors.size() == 3 && result.changes == 3,
+    check(result.eraseCount == 3 && result.sectors.size() == 3 && result.changes == 3,
           "minimal erases");
     check(result.sectors.back().start == Base, "reset vectors last");
     std::vector<Batch> batches;
@@ -1403,6 +1560,16 @@ void provisioning(const fs::path& dir) {
   uint32_t payload = 0;
   check(locateRom6Identity(View(eeprom), payload) && payload == 0x10026,
         "ROM6 EEPROM block locate");
+  {
+    Bytes twin(0x30000, 0xFF);
+    std::copy(prefix.begin(), prefix.end(), twin.begin() + 0x10000);
+    std::copy(magic.begin(), magic.end(), twin.begin() + 0x10006);
+    std::copy(prefix.begin(), prefix.end(), twin.begin() + 0x20000);
+    std::copy(magic.begin(), magic.end(), twin.begin() + 0x20006);
+    uint32_t active = 0;
+    check(locateRom6Identity(View(twin), active) && active == 0x20026,
+          "ROM6 EEPROM locate prefers the last relocated active frame");
+  }
   const std::array<uint8_t, 8> nsmSkel = {0x00, 0x00, 0x01, 0x00,
                                           0x00, 0x01, 0x18, 0x00};
   const std::array<uint8_t, 3> nsmTail = {0x01, 0x01, 0x00};
@@ -1437,6 +1604,43 @@ void provisioning(const fs::path& dir) {
     reject(
         [&] { bakeRom6Identity(serialEe, m8210, bakedId, "12345", "bad"); },
         "device serial must be 9 uppercase alphanumerics");
+  }
+  {
+    // Store-A journal field 0x11c shadows the flat security checksum. The
+    // repair must append a resolved update instead of changing only flat bytes.
+    Bytes journal(0x20000, 0xFF);
+    const size_t frame = 0x10000;
+    std::copy(prefix.begin(), prefix.end(), journal.begin() + frame);
+    std::copy(magic.begin(), magic.end(), journal.begin() + frame + 6);
+    journal[frame + 0x22] = 0x06;
+    journal[frame + 0x23] = 0x00;  // flatLen 0x600
+    const uint32_t jpay = uint32_t(frame + 0x26);
+    std::copy(nsmSkel.begin(), nsmSkel.end(), journal.begin() + jpay + 0x570);
+    std::copy(nsmTail.begin(), nsmTail.end(), journal.begin() + jpay + 0x58C);
+    journal[jpay + 0x58F] = 0x11;
+    const size_t jentry = jpay + 0x600;
+    const std::array<uint8_t, 4> oldSum = {0, 0, 0, 0};
+    std::array<uint8_t, 8> rec{};
+    rec[0] = uint8_t(4 << 2);
+    rec[2] = 0x01;
+    rec[3] = 0x1c;
+    uint8_t chk = uint8_t((0x01 + 0x1c) & 0xFF);
+    for (uint8_t b : oldSum) chk = uint8_t(chk + b);
+    rec[1] = chk;
+    std::copy(oldSum.begin(), oldSum.end(), rec.begin() + 4);
+    std::copy(rec.begin(), rec.end(), journal.begin() + jentry);
+    bakeRom6Identity(journal, m8210, bakedId, "12345");
+    std::array<uint8_t, 4> resolvedSum{};
+    check(resolveRom6Field(View(journal), jpay, 0x11c, resolvedSum.data(), 4),
+          "Store-A security checksum field resolves");
+    uint32_t wantSum = 0;
+    for (uint32_t i = 0; i < Rom6IdentitySecCsumOff; ++i) {
+      uint8_t b = 0;
+      require(resolveRom6Field(View(journal), jpay, uint16_t(i), &b, 1), "Resolve store field");
+      wantSum += b;
+    }
+    check((uint32_t(resolvedSum[2]) << 8 | resolvedSum[3]) == (wantSum & 0xFFFFu),
+          "Store-A journaled security checksum is updated, not shadowed");
   }
   uint32_t blockSum = 0;
   for (char c : bakedId.imei15) blockSum += uint8_t(c);
@@ -1635,6 +1839,101 @@ void provisioning(const fs::path& dir) {
     auto dv = field(0x706, 2);
     check(dv == Bytes({uint8_t(expectSec >> 8), uint8_t(expectSec)}),
           "Store-A checksum directory updated");
+    auto enc = field(0x680, 4);
+    check(enc == Bytes({0xD7, 0x72, 0x3B, 0x9A}),
+          "5210 encrypted security-code record follows IMEI and code");
+    auto gap = field(0x684, 2);
+    check(gap == Bytes({0x00, 0x00}),
+          "5210 security-state record reserved bytes are zero");
+    auto idck = field(0x686, 2);
+    check(idck == Bytes({0x03, 0x0A}),
+          "5210 security-state record identity checksum follows IMEI");
+  }
+  // Original IMEI record offsets validated on physical hardware: NSM-3D
+  // stores the encoded 8-byte record at logical 0x13C, NAM-1 at 0x15C; both
+  // use the model's identity checksum field (0x254 / 0x274).
+  {
+    auto checkOrig = [&](const Model& model, Bytes& ee, uint32_t payload, uint16_t a8Off,
+                         uint16_t csumField, std::string_view imei, View cobba,
+                         const std::array<uint8_t, 8>& want) {
+      auto flat = [&](size_t off) { return ee.begin() + ptrdiff_t(payload + off); };
+      for (size_t i = 0; i < 0x8000; ++i) flat(i)[0] = uint8_t((i * 7 + 3) & 0xFF);
+      flat(0x154)[0] = 0xFF;
+      flat(0x154)[1] = 0xFF;
+      flat(0x13C)[0] = 0x00;
+      flat(a8Off)[0] = 0xFF;
+      flat(0x144)[0] = 0x07;
+      uint32_t oldSum = 0;
+      for (size_t i = 0x120; i < csumField; ++i) oldSum += flat(i)[0];
+      oldSum = (oldSum - flat(0x154)[0] - flat(0x154)[1]) & 0xFFFFu;
+      flat(csumField)[0] = uint8_t(oldSum >> 8);
+      flat(csumField)[1] = uint8_t(oldSum);
+      auto id = buildIdentity(model, imei, cobba);
+      bakeRom6Identity(ee, model, id, "12345", "TEST08250");
+      check(std::equal(want.begin(), want.end(), flat(a8Off)),
+            "original IMEI record written at firmware slot with check nibble");
+      uint32_t newSum = 0;
+      for (size_t i = 0x120; i < csumField; ++i) newSum += flat(i)[0];
+      newSum = (newSum - flat(0x154)[0] - flat(0x154)[1]) & 0xFFFFu;
+      check(uint32_t((flat(csumField)[0] << 8) | flat(csumField)[1]) == newSum,
+            "original IMEI checksum field follows encoded record");
+      if (a8Off != 0x144)
+        check(flat(0x144)[0] == 0x07, "adjacent original IMEI donor bytes preserved");
+    };
+    auto& m8250 = modelOf("8250");
+    Bytes ee8250(0x30000, 0xFF);
+    std::copy(prefix.begin(), prefix.end(), ee8250.begin() + 0x10000);
+    std::copy(magic.begin(), magic.end(), ee8250.begin() + 0x10006);
+    ee8250[0x10022] = 0x80;
+    ee8250[0x10023] = 0x00;
+    checkOrig(m8250, ee8250, 0x10026, 0x13C, 0x254, "350603306519981",
+              decode("00ad4945"),
+              {0x50, 0x63, 0x66, 0x55, 0x00, 0x7C, 0xFD, 0x75});
+    auto& m8210 = modelOf("8210");
+    Bytes ee8210(0x30000, 0xFF);
+    std::copy(prefix.begin(), prefix.end(), ee8210.begin() + 0x10000);
+    std::copy(magic.begin(), magic.end(), ee8210.begin() + 0x10006);
+    ee8210[0x10022] = 0x80;
+    ee8210[0x10023] = 0x00;
+    checkOrig(m8210, ee8210, 0x10026, 0x13C, 0x254, "490154208210015",
+              decode("00821042"),
+              {0x2C, 0x64, 0x31, 0x45, 0xE7, 0x75, 0x64, 0x35});
+    auto& m3610 = modelOf("3610");
+    Bytes ee3610(0xB0000, 0xFF);
+    std::copy(prefix.begin(), prefix.end(), ee3610.begin() + 0xA0000);
+    std::copy(magic.begin(), magic.end(), ee3610.begin() + 0xA0006);
+    ee3610[0xA0022] = 0x80;
+    ee3610[0xA0023] = 0x00;
+    checkOrig(m3610, ee3610, 0xA0026, 0x15C, 0x274, "490154203610011",
+              decode("00c549bb"),
+              {0x2C, 0x64, 0x31, 0x45, 0x53, 0x75, 0x64, 0x75});
+    auto& m3330 = modelOf("3330");
+    Bytes ee3330(0x30000, 0xFF);
+    std::copy(prefix.begin(), prefix.end(), ee3330.begin() + 0x10000);
+    std::copy(magic.begin(), magic.end(), ee3330.begin() + 0x10006);
+    ee3330[0x10022] = 0x80;
+    ee3330[0x10023] = 0x00;
+    checkOrig(m3330, ee3330, 0x10026, 0x13C, 0x256, "490154203330016",
+              decode("00333042"),
+              {0x2C, 0x64, 0x31, 0x45, 0x56, 0x55, 0x64, 0x05});
+    auto& m6210 = modelOf("6210");
+    Bytes ee6210(0x30000, 0xFF);
+    std::copy(prefix.begin(), prefix.end(), ee6210.begin() + 0x10000);
+    std::copy(magic.begin(), magic.end(), ee6210.begin() + 0x10006);
+    ee6210[0x10022] = 0x80;
+    ee6210[0x10023] = 0x00;
+    checkOrig(m6210, ee6210, 0x10026, 0x13C, 0x254, "490154206210017",
+              decode("00621042"),
+              {0x2C, 0x64, 0x31, 0x45, 0x07, 0x75, 0x64, 0x15});
+    auto& m3310 = modelOf("3310");
+    Bytes ee3310(0x30000, 0xFF);
+    std::copy(prefix.begin(), prefix.end(), ee3310.begin() + 0x10000);
+    std::copy(magic.begin(), magic.end(), ee3310.begin() + 0x10006);
+    ee3310[0x10022] = 0x80;
+    ee3310[0x10023] = 0x00;
+    checkOrig(m3310, ee3310, 0x10026, 0x13C, 0x256, "490154203310018",
+              decode("00331042"),
+              {0x2C, 0x64, 0x31, 0x45, 0x56, 0x75, 0x64, 0xE5});
   }
   {
     auto& m3310 = modelOf("3310");
@@ -1675,6 +1974,9 @@ void provisioning(const fs::path& dir) {
           "Store-A 0x256 checksum follows serial");
     check(((stored[0] << 8) | stored[1]) != int(oldCsum),
           "Store-A 0x256 checksum changed with serial");
+    auto enc = field(0x66C, 4);
+    check(enc == Bytes({0xD7, 0x34, 0x3E, 0xD4}),
+          "3310 encrypted security-code record follows IMEI and code");
   }
 }
 class FakeServicePhone final : public ServiceLink {
@@ -1695,17 +1997,66 @@ class FakeServicePhone final : public ServiceLink {
     } else if (parsed->payload.size() >= 3) {
       const uint8_t cmd = parsed->payload[2];
       if (cmd == 0x64) {
-        reply = {0x01, 0x01, 0x64, 0x02, 0x01, selector_};
+        const uint8_t sub = parsed->payload.size() >= 4 ? parsed->payload[3] : 0x02;
+        if (sub == 0x01) ++sawEnableExtended;
+        reply = {0x01, 0x01, 0x64, sub, 0x01,
+                 uint8_t(sub == 0x02 && selectorOnlyInEnable ? 0 : selector_)};
       } else if (cmd == 0xC8) {
-        reply = {0x01, 0x01, 0xC8, 0x09, 0x00, 0x36, 0x00};
+        const uint8_t sub = parsed->payload.size() >= 4 ? parsed->payload[3] : 0x09;
+        if (sub == 0x09) reply = {0x01, 0x01, 0xC8, 0x09, 0x00, 0x36, 0x00};
+        else if (sub == 0x10) {
+          reply = {0x01, 0x01, 0xC8, 0x10, 0x00};
+          for (char c : softwareVersion) reply.push_back(uint8_t(c));
+          reply.push_back(0);
+        } else if (sub == 0x12) {
+          reply = {0x01, 0x01, 0xC8, 0x12, 0x00};
+          for (char c : languagePack) reply.push_back(uint8_t(c));
+          reply.push_back(0);
+        } else if (sub == 0x02) {
+          reply = {0x01, 0x01, 0xC8, 0x02, 0x00};
+          for (char c : mcuChecksum) reply.push_back(uint8_t(c));
+          reply.push_back(0);
+        } else if (sub == 0x0C) {
+          reply = {0x01, 0x01, 0xC8, 0x0C, 0x00};
+          for (char c : asicVersion) reply.push_back(uint8_t(c));
+          reply.push_back(0);
+        } else if (sub == 0x0D) {
+          reply = {0x01, 0x01, 0xC8, 0x0D, 0x00};
+          for (char c : cobbaVersion) reply.push_back(uint8_t(c));
+          reply.push_back(0);
+        } else if (sub == 0x03) {
+          reply = {0x01, 0x01, 0xC8, 0x03, 0x00};
+          for (char c : dspExternal) reply.push_back(uint8_t(c));
+          reply.push_back(0);
+        }
       } else if (cmd == 0x66) {
         reply = {0x01, 0x01, 0x66, 0x01};
         reply.insert(reply.end(), imei15.begin(), imei15.end());
         reply.push_back(0x00);
       } else if (cmd == 0xCC) {
-        reply = {0x01, 0x01, 0xCC, 0x01, 0x00};
-        reply.insert(reply.end(), originalImei.begin(), originalImei.end());
-        reply.push_back(0x00);
+        const uint8_t sub = parsed->payload.size() >= 4 ? parsed->payload[3] : 0x01;
+        if (sub == 0x01) {
+          reply = {0x01, 0x01, 0xCC, 0x01, 0x00};
+          reply.insert(reply.end(), originalImei.begin(), originalImei.end());
+          reply.push_back(0x00);
+        } else {
+          const std::string value = sub == 0x02 ? manufactureMonth
+                                   : sub == 0x04 ? purchaseDate
+                                                 : std::string();
+          reply = {0x01, 0x01, 0xCC, sub, 0x00};
+          for (char c : value) reply.push_back(uint8_t(c));
+          reply.push_back(0);
+        }
+      } else if (cmd == 0x67) {
+        sawLegacyImei = true;
+        if (parsed->payload.size() == 18 && parsed->payload[3] <= 9) {
+          imei15.clear();
+          for (size_t i = 0; i < 15; ++i)
+            imei15.push_back(char('0' + parsed->payload[3 + i]));
+          reply = {0x01, 0x01, 0x67, 0x01};
+        } else {
+          reply = {0x01, 0x01, 0x67, 0x00};
+        }
       } else if (cmd == 0xCD) {
         sawOriginalImei = true;
         if (parsed->payload.size() == 19 && parsed->payload[3] == 0x01) {
@@ -1718,9 +2069,23 @@ class FakeServicePhone final : public ServiceLink {
           reply = {0x01, 0x01, 0xCD, 0x01, 0x01};
         }
       } else if (cmd == 0xCA) {
-        reply = {0x01, 0x01, 0xCA, 0x01, 0x00};
+        const uint8_t sub = parsed->payload.size() >= 4 ? parsed->payload[3] : 0x01;
+        std::string value = sub == 0x01 ? productCode
+                           : sub == 0x02 ? orderNumber
+                           : sub == 0x03 ? productSerial
+                           : sub == 0x04 ? basicProductCode
+                                         : std::string();
+        reply = {0x01, 0x01, 0xCA, sub, 0x00};
+        for (char c : value) reply.push_back(uint8_t(c));
+        reply.push_back(0);
       } else if (cmd == 0x6E) {
-        reply = {0x01, 0x01, 0x6E, 0x01, 0x00};
+        reply = {0x01, 0x01, 0x6E, 0x01, 0x01};
+        for (char c : securityCode) reply.push_back(uint8_t(c));
+        reply.push_back(0);
+      } else if (cmd == 0x8A) {
+        reply = {0x01, 0x01, 0x8A, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00};
+        reply.insert(reply.end(), simlockData.begin(), simlockData.end());
+        reply.push_back(0);
       } else if (cmd == 0xB4) {
         if (parsed->payload.size() < 4 || parsed->payload[3] != selector_) {
           reply = {0x01, 0x01, 0xB5, 0x00, 0x00};
@@ -1732,7 +2097,9 @@ class FakeServicePhone final : public ServiceLink {
       } else if (cmd == 0xB6) {
         sawImei = true;
         lastImeiPayload = parsed->payload;
-        if (parsed->payload.size() >= 23 && parsed->payload[3] == selector_) {
+        if (rejectB6) {
+          reply = {0x01, 0x01, 0xB7, 0x00, 0x00};
+        } else if (parsed->payload.size() >= 23 && parsed->payload[3] == selector_) {
           lastImeiRecord.assign(parsed->payload.begin() + 4, parsed->payload.begin() + 16);
           std::string digits;
           for (size_t i = 0; i < 7; ++i) {
@@ -1755,7 +2122,7 @@ class FakeServicePhone final : public ServiceLink {
         }
       } else if (cmd == 0xBA) {
         sawSimlock = true;
-        if (selector_ == 0x57 || selector_ == 0x7E) {
+        if (selector_ == 0x57 || selector_ == 0x7E || selector_ == 0x4F) {
           if (parsed->payload.size() == 31 && parsed->payload[3] == selector_ &&
               parsed->payload[29] == 0xFF) {
             lastSimlock.assign(parsed->payload.begin() + 4, parsed->payload.begin() + 28);
@@ -1774,10 +2141,6 @@ class FakeServicePhone final : public ServiceLink {
           } else {
             reply = {0x01, 0x01, 0xBB, 0x00, 0x00};
           }
-        } else if (parsed->payload.size() == 29 && parsed->payload[3] == selector_) {
-          lastSimlock.assign(parsed->payload.begin() + 4, parsed->payload.begin() + 28);
-          ++simlockSlots;
-          reply = {0x01, 0x01, 0xBB, 0x01, selector_, 0x00};
         } else {
           reply = {0x01, 0x01, 0xBB, 0x00, 0x00};
         }
@@ -1805,8 +2168,17 @@ class FakeServicePhone final : public ServiceLink {
     return {};
   }
   bool sawImei = false, sawFaid = false, sawSimlock = false, sawReset = false;
-  bool sawOriginalImei = false, sawPowerOff = false;
+  bool sawOriginalImei = false, sawPowerOff = false, sawLegacyImei = false;
+  unsigned sawEnableExtended = 0;
+  bool rejectB6 = false, selectorOnlyInEnable = false;
   std::string imei15, originalImei = "656565656565656";
+  std::string softwareVersion = "6.04", productCode = "0501234", languagePack = "A",
+              mcuChecksum = "ABCD", asicVersion = "000000A1", cobbaVersion = "00AD4945",
+              dspExternal = "4.0", securityCode = "12345", orderNumber = "1234567",
+              productSerial = "SN123456789", basicProductCode = "0501234",
+              manufactureMonth = "012003", purchaseDate = "15062003";
+  Bytes simlockData = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                       0x00, 0x00, 0x00, 0x00};
   Bytes lastImeiPayload, lastOriginalImei, lastPowerOff;
   std::vector<uint8_t> lastImeiRecord, lastFaid, lastSimlock;
   unsigned simlockSlots = 0;
@@ -1882,6 +2254,24 @@ void serviceProvisioning() {
   check(eeprom.simlockSlots == 10 && eeprom.lastSimlockSlot == 0x0A,
         "Service BA writes all ten 0x57 slots");
 
+  // Selector 0x4F also carries the canonical ROM6 lock pair on ROM6 models
+  // (3310 v5.79); the generic service pair leaves the phone SIM-rejected.
+  {
+    auto& m3310 = modelOf("3310");
+    auto id3310 = buildIdentity(m3310, "490154203310018", decode("00331042"), {}, {}, false);
+    auto canonical3310 = buildIdentity(m3310, id3310.imei15, id3310.cobba);
+    check(encode(View(id3310.lock2.data(), 12)) !=
+              encode(View(canonical3310.lock2.data(), 12)),
+          "3310 generic and canonical SIMlock2 differ");
+    FakeServicePhone eeprom3310(id3310.msid, 0x4F);
+    eeprom3310.imei15 = "000000000000000";
+    auto result3310 = runServiceProvision(eeprom3310, id3310, slotOptions);
+    check(result3310.verified && eeprom3310.simlockSlots == 10 &&
+              encode(eeprom3310.lastSimlock) ==
+                  encode(id3310.lock1) + encode(canonical3310.lock2),
+          "service BA/4F writes canonical ROM6 pair");
+  }
+
   // Selector 0x7E (5210 v5.40) uses the same ten-slot BA form; the generic
   // single BA frame is physically rejected by the handset with status 0.
   auto& m5210 = modelOf("5210");
@@ -1937,6 +2327,48 @@ void serviceProvisioning() {
   check(autoPhone.lastImeiRecord == eeprom.lastImeiRecord && autoPhone.lastFaid == eeprom.lastFaid,
         "Service auto-derived records match the explicit synthetic identity");
 
+  // Normal service prologue sends 64/01 before 64/02 and can take the selector
+  // from the 64/01 reply when 64/02 omits it.
+  {
+    FakeServicePhone orderPhone(id.msid);
+    orderPhone.imei15 = id.imei15;
+    orderPhone.selectorOnlyInEnable = true;
+    ServiceOptions readOptions;
+    readOptions.settleMs = 0;
+    auto read = readServiceIdentity(orderPhone, readOptions);
+    check(orderPhone.sawEnableExtended == 1, "Service prologue sends 64/01");
+    check(read.selector == 0x4F && orderPhone.selectorOnlyInEnable,
+          "Service selector falls back to 64/01 reply");
+    check(read.productCode == orderPhone.productCode &&
+              read.languagePack == orderPhone.languagePack &&
+              read.asicVersion == orderPhone.asicVersion &&
+              read.cobbaVersion == orderPhone.cobbaVersion &&
+              read.dspExternal == orderPhone.dspExternal &&
+              read.securityCode == orderPhone.securityCode &&
+              read.orderNumber == orderPhone.orderNumber &&
+              read.productSerial == orderPhone.productSerial &&
+              read.basicProductCode == orderPhone.basicProductCode &&
+              read.manufactureMonth == orderPhone.manufactureMonth &&
+              read.purchaseDate == orderPhone.purchaseDate,
+          "Service --read decodes legacy identity info");
+    check(read.haveSimlock && read.simlock[0] == "factory open 00000",
+          "Service --read decodes SIMlock state");
+  }
+
+  // Legacy selector 0x4F falls back to the direct 67 IMEI command when B6
+  // is rejected, then verifies the result through 66.
+  {
+    FakeServicePhone legacyPhone(id.msid);
+    legacyPhone.imei15 = "000000000000000";
+    legacyPhone.rejectB6 = true;
+    ServiceOptions legacyOptions;
+    legacyOptions.settleMs = 0;
+    auto legacy = runServiceProvision(legacyPhone, id, legacyOptions);
+    check(legacyPhone.sawLegacyImei && legacy.verified &&
+              legacyPhone.imei15 == id.imei15,
+          "Legacy 67 IMEI fallback writes and verifies");
+  }
+
   FakeServicePhone powerPhone(id.msid);
   ServiceOptions powerOptions;
   powerOptions.timeoutMs = 200;
@@ -1945,6 +2377,387 @@ void serviceProvisioning() {
             encode(powerPhone.lastPowerOff) == "0001ce1d00040000",
         "MBUS CE/1D phone power down command");
 }
+
+void putBE16(Bytes& b, size_t off, uint16_t v) {
+  b[off] = uint8_t(v >> 8);
+  b[off + 1] = uint8_t(v);
+}
+void putBE32(Bytes& b, size_t off, uint32_t v) {
+  b[off] = uint8_t(v >> 24);
+  b[off + 1] = uint8_t(v >> 16);
+  b[off + 2] = uint8_t(v >> 8);
+  b[off + 3] = uint8_t(v);
+}
+uint16_t imageSum16(View b, size_t start, size_t length) {
+  uint16_t s = 0;
+  for (size_t i = 0; i < length; i += 2)
+    s = uint16_t(s + uint16_t((uint16_t(b[start + i]) << 8) | b[start + i + 1]));
+  return s;
+}
+uint16_t imageSumBytes(View b, size_t start, size_t length) {
+  uint16_t s = 0;
+  for (size_t i = 0; i < length; ++i) s = uint16_t(s + b[start + i]);
+  return s;
+}
+Bytes imageTestImage() {
+  constexpr size_t imageSize = 2 * MiB;
+  Bytes d(imageSize, 0xFF);
+  // MCU header block + one MCU block.
+  d[0] = 0x20;
+  d[1] = 0x65;
+  for (size_t i = 0x24; i < 0x240000 - 0x200000; ++i)
+    d[i] = uint8_t((i * 37 + 11) & 0xFF);
+  d[0x24] = 0x20;
+  d[0x25] = 0x00;
+  d[0x26] = 0x24;
+  d[0x27] = 0x23;
+  d[0x28] = 0xFF;
+  d[0x29] = 0xFF;
+  for (size_t i = 0x2a; i < 0x30; ++i) d[i] = 0xFF;
+  d[0x23fffe - 0x200000] = 0xFF;
+  d[0x23ffff - 0x200000] = 0xFF;
+  // PPM header and one checked block, then the sentinel block.
+  const size_t ppmOff = 0x240000 - 0x200000;
+  copyAt(d, ppmOff, std::string_view("PPM\0", 4));
+  d[ppmOff + 0x28] = 'A';
+  const size_t ppmBlock = ppmOff + 44;
+  const size_t ppmCount = 0x2c1ce4 - 0x24002c;
+  putBE32(d, ppmBlock + 4, uint32_t(ppmCount));
+  putBE32(d, ppmBlock + 20, 1);
+  for (size_t i = 0; i < ppmCount; ++i)
+    if (i >= 4 && i < 8) continue;
+    else if (i >= 20 && i < 24) continue;
+    else d[ppmBlock + i] = uint8_t((i * 19 + 7) & 0xFF);
+  uint32_t ppmSum = 0;
+  for (size_t i = ppmBlock + 4; i < ppmBlock + ppmCount; i += 4)
+    ppmSum += (uint32_t(d[i]) << 24) | (uint32_t(d[i + 1]) << 16) |
+              (uint32_t(d[i + 2]) << 8) | d[i + 3];
+  putBE32(d, ppmBlock, ppmSum);
+  const size_t sentinel = ppmBlock + ppmCount;
+  putBE32(d, sentinel + 4, 0x24);
+  putBE32(d, sentinel + 20, 0);
+  // EEPROM block with identity, security IMEI mirror and checksums.
+  const size_t ee = 0x3e0000 - 0x200000;
+  copyAt(d, ee, std::string_view("\xF0\xF0\xFF\xF8" "\x00" "\x01" "EEPROM", 12));
+  for (size_t i = 0x20; i < 0x27c; ++i) d[ee + i] = uint8_t((i * 13 + 3) & 0xFF);
+  const std::array<uint8_t, 6> imei = {0x35, 0x01, 0x04, 0x20, 0x95, 0x32};
+  for (size_t i = 0; i < 6; ++i) {
+    d[ee + 0x32 + i] = imei[i];
+    d[ee + 0x162 + i] = uint8_t(imei[i] ^ 0x65u);
+  }
+  d[ee + 0x136] = 0x12;
+  d[ee + 0x137] = 0x34;
+  d[ee + 0x138] = 0x50;
+  putBE16(d, ee + 0x144, imageSumBytes(d, ee + 0x26, 0x144 - 0x26 - 1));
+  putBE16(d, ee + 0x27a,
+          uint16_t(imageSumBytes(d, ee + 0x146, 0x27a - 0x146 - 1) - 0x1FE));
+  // PMM block: security-code entry followed by an enabled counter entry.
+  const size_t pmm = 0x3f0000 - 0x200000;
+  copyAt(d, pmm, std::string_view("\xF0\xF0\xFF\xF8" "\x00" "\x02" "PMM\0", 10));
+  auto putPmm = [&](size_t off, uint8_t enable, uint8_t id, uint16_t len,
+                    uint16_t next, std::string_view value) {
+    d[pmm + off] = enable;
+    d[pmm + off + 1] = id;
+    putBE16(d, pmm + off + 4, 0x55FF);
+    putBE16(d, pmm + off + 8, len);
+    putBE16(d, pmm + off + 10, next);
+    std::copy(value.begin(), value.end(), d.begin() + ptrdiff_t(pmm + off + 12));
+    putBE16(d, pmm + off + 6,
+            imageSumBytes(d, pmm + off + 12, len));
+  };
+  putPmm(0x20, 0xF4, 0x4A, 6, 0x32, std::string_view("12345\0", 6));
+  putPmm(0x32, 0xF4, 0x48, 1, 0x3F, std::string_view("\0", 1));
+  putBE16(d, pmm + 0x3F + 4, 0xFFFF);
+  // MCU checksum and footer.
+  uint16_t mcu = imageSum16(d, 0x24, 0x240000 - 0x200024);
+  putBE16(d, 0x22, mcu);
+  const size_t footer = 0x2cfffa - 0x200000;
+  putBE16(d, footer, mcu);
+  putBE32(d, footer + 2, 0x11223344u);
+  return d;
+}
+void imageTests(const fs::path& dir) {
+  auto& model = modelOf("8210");
+  auto good = imageTestImage();
+  auto report = analyzeImage(model, good);
+  check(report.ok() && report.mcuBlocks.size() == 2 && report.ppmBlocks.size() == 1 &&
+            report.pmmBlocks.size() == 1 && report.eepromBlocks.size() == 1 &&
+            report.pmmBlocks[0].entries.size() == 2 && report.endOfPpm == 0x2d0000,
+        "Image analysis detects blocks and checksums");
+
+  // Corrupt each checksum family and repair it in place.
+  {
+    auto bad = good;
+    bad[0x200100 - 0x200000] ^= 0x5A;
+    auto r = analyzeImage(model, bad);
+    check(!r.mcuChecksumOk && !r.ok(), "Image MCU checksum mismatch detected");
+    ImageRepairOptions o;
+    o.checksums = true;
+    auto fixed = repairImage(model, bad, o);
+    check(fixed.after.ok() && fixed.after.mcuChecksumOk && fixed.data[0x200100 - 0x200000] == bad[0x200100 - 0x200000],
+          "Image MCU checksum targeted repair");
+  }
+  {
+    auto bad = good;
+    bad[0x24002c - 0x200000] ^= 0xFF;
+    auto r = analyzeImage(model, bad);
+    check(!r.ppmBlocks[0].checksumOk, "Image PPM checksum mismatch detected");
+    ImageRepairOptions o;
+    o.checksums = true;
+    auto fixed = repairImage(model, bad, o);
+    check(fixed.after.ok(), "Image PPM checksum targeted repair");
+  }
+  {
+    auto bad = good;
+    bad[0x3e0144 - 0x200000] ^= 0x11;
+    bad[0x3e027a - 0x200000] ^= 0x22;
+    auto r = analyzeImage(model, bad);
+    check(!r.eepromBlocks[0].checksum1Ok && !r.eepromBlocks[0].checksum2Ok,
+          "Image EEPROM checksums mismatch detected");
+    ImageRepairOptions o;
+    o.checksums = true;
+    auto fixed = repairImage(model, bad, o);
+    check(fixed.after.ok(), "Image EEPROM checksum targeted repair");
+  }
+  {
+    auto bad = good;
+    bad[0x3e0162 - 0x200000] ^= 0x40;
+    auto r = analyzeImage(model, bad);
+    check(!r.eepromBlocks[0].imeiMirrorOk, "Image security IMEI mirror mismatch detected");
+    ImageRepairOptions o;
+    o.checksums = o.imeiMirror = true;
+    auto fixed = repairImage(model, bad, o);
+    check(fixed.after.ok() && fixed.after.eepromBlocks[0].imeiMirrorOk,
+          "Image security IMEI mirror repair");
+  }
+  {
+    auto bad = good;
+    const size_t pos = 0x3f0000 - 0x200000 + 0x20 + 12;
+    std::copy_n("00000\0", 6, bad.begin() + ptrdiff_t(pos));
+    putBE16(bad, 0x3f0000 - 0x200000 + 0x20 + 6, imageSumBytes(bad, pos, 6));
+    auto r = analyzeImage(model, bad);
+    check(!r.eepromBlocks[0].pmmSecurityCodeOk && !r.ok(),
+          "Image PMM security code mismatch detected");
+    ImageRepairOptions o;
+    o.checksums = o.securityCode = true;
+    auto fixed = repairImage(model, bad, o);
+    check(fixed.after.ok() && std::equal(fixed.data.begin() + ptrdiff_t(pos),
+                                         fixed.data.begin() + ptrdiff_t(pos + 6),
+                                         "12345\0"),
+          "Image PMM security code repair");
+  }
+  {
+    auto bad = good;
+    const size_t pos = 0x3f0000 - 0x200000 + 0x32 + 12;
+    bad[pos] = 7;
+    putBE16(bad, 0x3f0000 - 0x200000 + 0x32 + 6, imageSumBytes(bad, pos, 1));
+    ImageRepairOptions o;
+    o.checksums = o.clearCounter = true;
+    auto fixed = repairImage(model, bad, o);
+    check(fixed.after.ok() && fixed.data[pos] == 0 && bad[pos] == 7,
+          "Image PMM security counter clear");
+  }
+  // NokiX kill_faid_check changes MCU code and erases the four-byte PPM-end
+  // flash seed, so the MCU checksum must still be repaired for real flashing.
+  // kill_mcu_check genuinely bypasses the MCU checksum check.
+  {
+    auto killed = good;
+    std::copy(KilledFaidFlashSeed.begin(), KilledFaidFlashSeed.end(),
+              killed.begin() + ptrdiff_t(0x200300 - 0x200000));
+    const size_t footer = 0x2cfffa - 0x200000;
+    std::fill(killed.begin() + ptrdiff_t(footer + 2),
+              killed.begin() + ptrdiff_t(footer + 6), uint8_t(0xFF));
+    auto r = analyzeImage(model, killed);
+    check(r.faidCheckKilled && r.faidBypassed() && !r.mcuChecksumBypassed() &&
+              !r.mcuChecksumOk && r.ppmEndChecksumKilled && !r.ok(),
+          "NokiX kill_faid_check is recognized; MCU checksum still checked");
+    auto mismatches = imageChecksumMismatches(r);
+    check(mismatches.size() == 1 && mismatches[0].find("MCU checksum") != std::string::npos,
+          "NokiX kill_faid_check reports stale MCU checksum");
+    auto fixed = repairImage(model, killed, ImageRepairOptions{true, false, false, false});
+    const std::array<uint8_t, 4> erased = {0xFF, 0xFF, 0xFF, 0xFF};
+    check(fixed.after.faidCheckKilled && fixed.after.mcuChecksumOk && fixed.after.ok() &&
+              fixed.after.footerFound &&
+              fixed.after.mcuChecksumFooter == fixed.after.mcuChecksumComputed &&
+              fixed.after.ppmEndChecksumKilled &&
+              std::equal(KilledFaidFlashSeed.begin(), KilledFaidFlashSeed.end(),
+                         fixed.data.begin() + ptrdiff_t(0x200300 - 0x200000)) &&
+              std::equal(erased.begin(), erased.end(),
+                         fixed.data.begin() + ptrdiff_t(footer + 2)),
+          "Checksum repair fixes MCU checksum and preserves FAID sentinel/erased seed");
+  }
+  {
+    auto killed = good;
+    const uint8_t killedHeader[8] = {0xDE, 0xAD, 0x20, 0x00,
+                                     0x22, 0x20, 0x00, 0x23};
+    std::copy(killedHeader, killedHeader + 8, killed.begin() + 0x22);
+    auto r = analyzeImage(model, killed);
+    check(r.mcuChecksumKilled && r.mcuChecksumBypassed() &&
+              imageChecksumMismatches(r).empty() && r.ok(),
+          "NokiX kill_mcu_check header is recognized and parsed correctly");
+    auto fixed = repairImage(model, killed, ImageRepairOptions{true, false, false, false});
+    check(fixed.data == killed && fixed.changes.empty(),
+          "Checksum repair preserves NokiX kill_mcu header patch");
+  }
+  {
+    auto killed = good;
+    std::copy(KilledFaidFlashSeed.begin(), KilledFaidFlashSeed.end(),
+              killed.begin() + ptrdiff_t(0x200300 - 0x200000));
+    killed = repairImage(model, killed, ImageRepairOptions{true, false, false, false}).data;
+    killed[0x24002c - 0x200000] ^= 0xFF;  // independent PPM checksum damage
+    auto r = analyzeImage(model, killed);
+    auto mismatches = imageChecksumMismatches(r);
+    check(r.faidCheckKilled && mismatches.size() == 1 &&
+              mismatches[0].find("PPM block") != std::string::npos,
+          "Killed FAID bypass does not hide other checksum damage");
+    ImageRepairOptions o;
+    o.checksums = true;
+    auto fixed = repairImage(model, killed, o);
+    check(fixed.after.faidCheckKilled && fixed.after.ok() &&
+              fixed.after.ppmBlocks[0].checksumOk &&
+              std::equal(fixed.data.begin() + ptrdiff_t(0x200300 - 0x200000),
+                         fixed.data.begin() + ptrdiff_t(0x200304 - 0x200000),
+                         killed.begin() + ptrdiff_t(0x200300 - 0x200000)),
+          "Killed image repair fixes independent PPM checksum only");
+  }
+  {
+    auto bad = good;
+    bad[0x200100 - 0x200000] ^= 0x5A;
+    auto badPath = dir / "workflow-bad.fls";
+    auto fixedPath = dir / "workflow-fixed.fls";
+    auto keptPath = dir / "workflow-kept.fls";
+    auto goodPath = dir / "workflow-good.fls";
+    saveNew(goodPath, good);
+    saveNew(badPath, bad);
+    reject([&] {
+      run(parse({"simulate", "--model", "8210", "--base", pathText(goodPath), "--scope", "full",
+                 "--custom", pathText(badPath)}), {});
+    }, "Standard workflow prompts/refuses a checksum mismatch");
+    run(parse({"simulate", "--model", "8210", "--base", pathText(goodPath), "--scope", "full",
+               "--custom", "--fix-checksums", pathText(badPath), "-o", pathText(fixedPath)}), {});
+    auto fixedReport = analyzeImage(model, readFile(fixedPath));
+    check(fixedReport.mcuChecksumOk && imageChecksumMismatches(fixedReport).empty() &&
+              readFile(fixedPath) != bad,
+          "Standard workflow --fix-checksums repairs the target image");
+    run(parse({"simulate", "--model", "8210", "--base", pathText(goodPath), "--scope", "full",
+               "--custom", "--allow-checksum-mismatch", pathText(badPath), "-o",
+               pathText(keptPath)}), {});
+    check(readFile(keptPath) == bad, "Standard workflow confirmation keeps the original bytes");
+    auto killed = readFile(fixedPath);
+    std::copy(KilledFaidFlashSeed.begin(), KilledFaidFlashSeed.end(),
+              killed.begin() + ptrdiff_t(0x200300 - 0x200000));
+    const size_t footer = 0x2cfffa - 0x200000;
+    std::fill(killed.begin() + ptrdiff_t(footer + 2),
+              killed.begin() + ptrdiff_t(footer + 6), uint8_t(0xFF));
+    auto killedStalePath = dir / "workflow-killed-stale.fls";
+    saveNew(killedStalePath, killed);
+    reject([&] {
+      run(parse({"simulate", "--model", "8210", "--base", pathText(killedStalePath),
+                 "--scope", "full", "--custom", pathText(killedStalePath)}), {});
+    }, "Standard workflow still checks MCU checksum on kill_faid_check image");
+    auto killedFixed = repairImage(model, killed, ImageRepairOptions{true, false, false, false});
+    auto killedPath = dir / "workflow-killed.fls";
+    saveNew(killedPath, killedFixed.data);
+    run(parse({"simulate", "--model", "8210", "--base", pathText(killedPath), "--scope", "full",
+               "--custom", pathText(killedPath)}), {});
+    auto killedProvPath = dir / "workflow-killed-provisioned.fls";
+    std::vector<std::string> provisionLog;
+    Observer provisionObs{[&](const std::string& row) { provisionLog.push_back(row); }, {}, {}};
+    run(parse({"provision", "--model", "8210", "--base", pathText(killedPath), "--imei",
+               "490154208210015", "--cobba", "00821042", "-o", pathText(killedProvPath)}),
+        provisionObs);
+    auto idDead = buildIdentity(model, "490154208210015", decode("00821042"),
+                                View(KilledFaidFlashSeed.data(), KilledFaidFlashSeed.size()));
+    auto killedImage = readFile(killedProvPath, model.size());
+    check(std::equal(idDead.faid.begin(), idDead.faid.end(),
+                     killedImage.begin() + ptrdiff_t(0x1e0026 + 0x14)) &&
+              std::any_of(provisionLog.begin(), provisionLog.end(), [](const std::string& row) {
+                return row.find("flash seed DEADFA1D") != std::string::npos;
+              }),
+          "Offline provision derives killed-FAID identity from DEADFA1D seed");
+  }
+  auto source = dir / "image.fls", fixedPath = dir / "image-fixed.fls";
+  saveNew(source, good);
+  run(parse({"image", "check", "--model", "8210", pathText(source)}), {});
+  reject([&] { parse({"image", "fix", "--model", "8210", pathText(source)}); },
+         "Image fix needs output");
+  auto bad = good;
+  bad[0x200100 - 0x200000] ^= 1;
+  auto badPath = dir / "image-bad.fls";
+  saveNew(badPath, bad);
+  reject([&] { run(parse({"image", "check", "--model", "8210", pathText(badPath)}), {}); },
+         "Image check rejects mismatch");
+  run(parse({"image", "fix", "--model", "8210", pathText(badPath), "-o", pathText(fixedPath)}), {});
+  run(parse({"image", "check", "--model", "8210", pathText(fixedPath)}), {});
+  check(readFile(fixedPath).size() == good.size(), "Image fixed image saved");
+}
+
+void knkTests(const fs::path& dir) {
+  const auto payload = bytes("KNK test payload");
+  const auto full = makeKnk(0x200000, KnkKind::Full, payload);
+  check(full.size() == KnkHeaderSize + payload.size() &&
+            std::equal(full.begin(), full.begin() + 4, "KNOK") &&
+            full[4] == 0 && full[5] == 0 && full[6] == 0x20 && full[7] == 0 &&
+            full[8] == 2 && full[9] == 0 && full[10] == 0 && full[11] == 0,
+        "KNK header layout and little-endian full address/type");
+  uint8_t sum = 0;
+  for (size_t i = 0; i < 12; ++i) sum = uint8_t(sum + full[i]);
+  check(full[12] == uint8_t(0xFF - sum) && full[13] == 0 && full[14] == 0 &&
+            full[15] == 0 && hasKnkHeader(full),
+        "KNK header complement checksum matches the legacy writer");
+  const auto parsed = parseKnk(full);
+  check(parsed.start == 0x200000 && parsed.kind == KnkKind::Full && parsed.data == payload,
+        "KNK parse round-trip");
+  check(!hasKnkHeader(payload) && !hasKnkHeader(View(full).first(15)),
+        "Non-KNK or short input is not treated as a container");
+  reject([] { parseKnk(View(std::array<uint8_t, 15>{}.data(), 15)); }, "KNK short header");
+  reject([&] { parseKnk(bytes("NOPE")); }, "KNK bad header ID");
+  {
+    auto bad = full;
+    bad[12] ^= 1;
+    reject([&] { parseKnk(bad); }, "KNK bad header checksum");
+  }
+  {
+    auto bad = full;
+    bad[8] = 3;
+    uint8_t s = 0;
+    for (size_t i = 0; i < 12; ++i) s = uint8_t(s + bad[i]);
+    bad[12] = uint8_t(0xFF - s);
+    reject([&] { parseKnk(bad); }, "KNK unknown file type");
+  }
+  auto flat = dir / "knk-flat.fls";
+  auto fullPath = dir / "knk-full.knk";
+  auto partialPath = dir / "knk-partial.knk";
+  auto imported = dir / "knk-imported.fls";
+  saveNew(flat, payload);
+  run(parse({"knk", "export", "--start", "200000", "--full", pathText(flat), "-o",
+             pathText(fullPath)}), {});
+  const auto written = parseKnk(readFile(fullPath));
+  check(written.start == 0x200000 && written.kind == KnkKind::Full && written.data == payload,
+        "KNK CLI export writes a full container");
+  run(parse({"knk", "import", pathText(fullPath), "-o", pathText(imported)}), {});
+  check(readFile(imported) == payload, "KNK CLI import strips the header");
+  run(parse({"knk", "info", pathText(fullPath)}), {});
+  run(parse({"knk", "export", "--start", "240000", pathText(flat), "-o",
+             pathText(partialPath)}), {});
+  const auto partial = parseKnk(readFile(partialPath));
+  check(partial.start == 0x240000 && partial.kind == KnkKind::Partial &&
+            partial.data == payload,
+        "KNK CLI export supports partial images at another address");
+  reject([] { parse({"knk", "export", "flat.fls", "-o", "out.knk"}); },
+         "KNK export needs --start");
+  reject([&] {
+    run(parse({"knk", "export", "--start", "240000", "--full", pathText(flat), "-o",
+               pathText(dir / "knk-bad-full.knk")}), {});
+  }, "KNK full export must start at 200000");
+  reject([] { parse({"knk", "import", "in.knk"}); }, "KNK import needs output");
+  reject([] { parse({"knk", "info", "--start", "200000", "in.knk"}); },
+         "KNK info rejects export options");
+  reject([&] {
+    run(parse({"knk", "import", pathText(fullPath), "-o", pathText(imported)}), {});
+  }, "KNK import refuses an existing output");
+}
+
 }  // namespace
 int main() {
   try {
@@ -1963,6 +2776,8 @@ int main() {
     sessions(dir);
     gui();
     provisioning(dir);
+    imageTests(dir);
+    knkTests(dir);
     serviceProvisioning();
     fs::remove_all(dir);
     std::cout << tests << " native checks passed\n";

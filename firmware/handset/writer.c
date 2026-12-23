@@ -19,7 +19,8 @@
 #if defined(NEEDS_RESIDENT) && !defined(DCT3_RESIDENT) && !defined(DCT3_D3FP)
 #error This driver needs the resident supply switch
 #endif
-_Static_assert(ARRAY_SIZE == 0x100000u || ARRAY_SIZE == 0x200000u || ARRAY_SIZE == 0x400000u,
+_Static_assert(ARRAY_SIZE == 0x20000u || ARRAY_SIZE == 0x40000u || ARRAY_SIZE == 0x80000u ||
+               ARRAY_SIZE == 0x100000u || ARRAY_SIZE == 0x200000u || ARRAY_SIZE == 0x400000u,
                "Unsupported flash window");
 _Static_assert(BOOT_BOTTOM == 0 || BOOT_BOTTOM == 1, "Missing parameter-block map");
 #define EXPECTED_MAKER (DCT3_DEVICE >> 16)
@@ -31,8 +32,11 @@ _Static_assert(BOOT_BOTTOM == 0 || BOOT_BOTTOM == 1, "Missing parameter-block ma
 #define EXPECTED_MAKER (DCT3_LEGACY_JEDEC >> 16)
 #define EXPECTED_ID (DCT3_LEGACY_JEDEC & 0xffffu)
 #endif
+#ifndef SECTOR_MAP
+#define SECTOR_MAP 0
+#endif
 #define ARRAY_END (ARRAY_BASE + ARRAY_SIZE)
-#define MUX_MASK (ARRAY_SIZE == 0x100000u ? 0u : ARRAY_SIZE == 0x200000u ? 4u : 12u)
+#define MUX_MASK (ARRAY_SIZE <= 0x100000u ? 0u : ARRAY_SIZE == 0x200000u ? 4u : 12u)
 #define TOP_START (ARRAY_END - 0x10000u)
 #define PAGE 4096u
 #define IO73 (*(volatile uint8_t*)0x20073u)
@@ -111,9 +115,9 @@ static uint32_t array_crc(Flash p, uint32_t size) {
   return ~c;
 }
 
-static uint32_t block_size(uint32_t a) {
+static uint32_t chip_offset(uint32_t a) {
 #ifdef DCT3_D3FP
-  const uint32_t offset = a - ARRAY_BASE;
+  return a - ARRAY_BASE;
 #else
   // Some boards put an inverter between CPU A21 and flash word A20.
   // It swaps the two 2 MiB halves of a directly wired 4 MiB array.
@@ -121,11 +125,114 @@ static uint32_t block_size(uint32_t a) {
 #if defined(DCT3_RESIDENT) && ARRAY_SIZE == 0x400000u
   if (board_option & RS_INVERT_A21) offset ^= 0x200000u;
 #endif
+  return offset;
 #endif
-  return (BOOT_BOTTOM ? offset < 0x10000u : offset >= ARRAY_SIZE - 0x10000u)
+}
+static uint32_t block_size(uint32_t a) {
+  const uint32_t offset = chip_offset(a);
+  const uint32_t total = ARRAY_SIZE;
+#if SECTOR_MAP == 1  // Am29LV boot-sector map: 16K + 2x8K + 32K + 64K main.
+  if (BOOT_BOTTOM) {
+    if (offset < 0x4000u) return 0x4000u;
+    if (offset < 0x6000u) return 0x2000u;
+    if (offset < 0x8000u) return 0x2000u;
+    if (offset < 0x10000u) return 0x8000u;
+    return 0x10000u;
+  }
+  if (offset < total - 0x10000u) return 0x10000u;
+  {
+    const uint32_t tail = offset - (total - 0x10000u);
+    if (tail < 0x8000u) return 0x8000u;
+    if (tail < 0xA000u) return 0x2000u;
+    if (tail < 0xC000u) return 0x2000u;
+    return 0x4000u;
+  }
+#elif SECTOR_MAP == 2  // Intel boot-block map: 16K + 2x8K + 96K + 128K main.
+  if (BOOT_BOTTOM) {
+    if (offset < 0x4000u) return 0x4000u;
+    if (offset < 0x6000u) return 0x2000u;
+    if (offset < 0x8000u) return 0x2000u;
+    if (offset < 0x20000u) return 0x18000u;
+    return 0x20000u;
+  }
+  if (offset >= total - 0x4000u) return 0x4000u;
+  if (offset >= total - 0x6000u) return 0x2000u;
+  if (offset >= total - 0x8000u) return 0x2000u;
+  if (offset >= total - 0x20000u) return 0x18000u;
+  return 0x20000u;
+#elif SECTOR_MAP == 3  // Intel 28F001: 8K boot + 2x4K + 112K main.
+  if (BOOT_BOTTOM) {
+    if (offset < 0x2000u) return 0x2000u;
+    if (offset < 0x3000u) return 0x1000u;
+    if (offset < 0x4000u) return 0x1000u;
+    return 0x1C000u;
+  }
+  if (offset >= total - 0x2000u) return 0x2000u;
+  if (offset >= total - 0x3000u) return 0x1000u;
+  if (offset >= total - 0x4000u) return 0x1000u;
+  return 0x1C000u;
+#elif SECTOR_MAP == 4  // Intel 28F008SA/SC uniform 64K blocks.
+  (void)offset;
+  (void)total;
+  return 0x10000u;
+#elif SECTOR_MAP == 5  // Atmel 49BV8192: 16K boot + 2x16K parameter + 976K main.
+  if (BOOT_BOTTOM) {
+    if (offset < 0x4000u) return 0x4000u;
+    if (offset < 0x8000u) return 0x4000u;
+    if (offset < 0xC000u) return 0x4000u;
+    return total - 0xC000u;
+  }
+  if (offset >= total - 0x4000u) return 0x4000u;
+  if (offset >= total - 0x8000u) return 0x4000u;
+  if (offset >= total - 0xC000u) return 0x4000u;
+  return total - 0xC000u;
+#else
+  return (BOOT_BOTTOM ? offset < 0x10000u : offset >= total - 0x10000u)
              ? 0x2000u
              : 0x10000u;
+#endif
 }
+static uint32_t block_start(uint32_t a) {
+#if SECTOR_MAP == 0 || SECTOR_MAP == 4
+  return a & ~(block_size(a) - 1u);
+#else
+  for (uint32_t cur = ARRAY_BASE; cur < ARRAY_END;) {
+    const uint32_t n = block_size(cur);
+    if (!n) return cur;
+    if (a < cur + n) return cur;
+    cur += n;
+  }
+  return ARRAY_END;
+#endif
+}
+#if defined(CMD_AMD) || defined(CMD_ATMEL)
+#if SECTOR_MAP == 5
+#define UNLOCK1 0x5555u
+#define UNLOCK2 0x2AAAu
+#else
+#define UNLOCK1 0x555u
+#define UNLOCK2 0x2AAu
+#endif
+static void jedec_unlock(Flash base) {
+  base[UNLOCK1] = 0xAA;
+  base[UNLOCK2] = 0x55;
+}
+static unsigned jedec_poll(Flash p, uint16_t expected, unsigned budget) {
+  while (budget--) {
+    const uint16_t v = *p;
+    if ((v & 0x80u) == (expected & 0x80u)) return NOR_OK;
+    if (v & 0x20u) return NOR_SR_ERROR | (v & 0xffu);
+  }
+  return NOR_TIMEOUT;
+}
+static void jedec_read_id(Flash base, uint16_t* maker, uint16_t* device) {
+  jedec_unlock(base);
+  base[UNLOCK1] = 0x90;
+  *maker = base[0];
+  *device = base[1];
+  base[0] = 0xF0;
+}
+#endif
 
 #if defined(DCT3_DEVICE) && !defined(NO_CFI)
 // Intel C3 CFI bytes, read on the low byte of each x16 word. Require the
@@ -151,7 +258,8 @@ static int valid(const struct Request* q) {
   if (q->magic != 0x43334a31 || q->address < ARRAY_BASE || q->address >= ARRAY_END) return 0;
   uint32_t target = ~0u;
   if (q->op == ERASE || q->op == ERASE_BLIND) {
-    if (q->length != block_size(q->address) || (q->address & (q->length - 1)) || q->data_length)
+    if (q->length != block_size(q->address) || block_start(q->address) != q->address ||
+        q->data_length)
       return 0;
     for (unsigned i = 0; i < q->length; ++i) target = update(target, 0xff);
   } else if (q->op == PROGRAM || q->op == VERIFY) {
@@ -179,6 +287,7 @@ static int set_lock(Flash block, unsigned locked) {
 }
 #endif
 
+#if !defined(CMD_AMD) && !defined(CMD_ATMEL)
 static unsigned wait_ready(Flash p, unsigned budget) {
   // Budget counts polls, not elapsed milliseconds. The bridge also has
   // a wall-clock cutoff. Never send commands to a busy or suspended chip.
@@ -192,6 +301,7 @@ static unsigned wait_ready(Flash p, unsigned budget) {
   }
   return NOR_TIMEOUT;
 }
+#endif
 
 static unsigned mutate(const struct Request* q, Flash p, Flash block) {
   if (q->op == PROGRAM) {
@@ -199,6 +309,27 @@ static unsigned mutate(const struct Request* q, Flash p, Flash block) {
     for (unsigned i = 0; i < PAGE / 2; ++i)
       if ((p[i] & q->words[i]) != q->words[i]) return NOR_REQUIRES_ERASE;
   }
+#if defined(CMD_AMD) || defined(CMD_ATMEL)
+  Flash base = (Flash)ARRAY_BASE;
+  unsigned status = NOR_OK;
+  if (q->op == ERASE || q->op == ERASE_BLIND) {
+    jedec_unlock(base);
+    base[UNLOCK1] = 0x80;
+    jedec_unlock(base);
+    *block = 0x30;
+    status = jedec_poll(block, 0xffffu, 32000000u);
+  } else {
+    for (unsigned i = 0; i < PAGE / 2; ++i) {
+      if (p[i] == q->words[i]) continue;
+      jedec_unlock(base);
+      base[UNLOCK1] = 0xA0;
+      p[i] = q->words[i];
+      status = jedec_poll(p + i, q->words[i], 128000u);
+      if (status != NOR_OK) break;
+    }
+  }
+  return status;
+#else
 #ifndef NO_LOCK_BITS
   unsigned initial = lock_bits(block);
   if (initial & 2) return NOR_PROTECTED;
@@ -225,16 +356,22 @@ static unsigned mutate(const struct Request* q, Flash p, Flash block) {
   if (initial && !set_lock(block, 1)) return NOR_LOCK_FAILURE;
 #endif
   return status;
+#endif
 }
 
 static unsigned run(const struct Request* q, struct Reply* r) {
   if (IO73 & MUX_MASK) return NOR_BAD_MAP;
   Flash base = (Flash)ARRAY_BASE;
   Flash p = (Flash)q->address;
-  Flash block = (Flash)(q->address & ~(block_size(q->address) - 1));
+  Flash block = (Flash)block_start(q->address);
+#if defined(CMD_AMD) || defined(CMD_ATMEL)
+  uint16_t maker = 0, device = 0;
+  jedec_read_id(base, &maker, &device);
+#else
   *base = 0x90;
   uint16_t maker = base[0], device = base[1];
   *base = 0xff;
+#endif
   if (maker != EXPECTED_MAKER || device != EXPECTED_ID) return NOR_WRONG_DEVICE;
 #if defined(DCT3_DEVICE) && !defined(NO_CFI)
   if (!cfi_matches(base)) return NOR_WRONG_DEVICE;
@@ -279,7 +416,7 @@ static unsigned batch_run(const struct Batch* b, struct Reply* r) {
     const struct Request* q = &b->jobs[i];
     if (!valid(q) ||
 #ifdef DCT3_DEVICE
-        ((q->address ^ first) & ~(block_size(first) - 1)) ||
+        block_start(q->address) != block_start(first) ||
 #else
         q->address >= TOP_START || (q->address >> 16) != (first >> 16) ||
 #endif

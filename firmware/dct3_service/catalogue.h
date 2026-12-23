@@ -112,19 +112,30 @@ struct Model {
 constexpr Model models[] = {
 #include "boards.inc"
 };
-enum class Family : uint8_t { C3, B3, ST, Sharp, Array };
+enum class Family : uint8_t { C3, B3, ST, Sharp, Amd, Atmel, I28F008, Array };
+enum class SectorMap : uint8_t {
+  Param,        // 8 x 8 KiB boot/parameter blocks + 64 KiB main blocks
+  AmdBoot,      // 16 KiB + 2 x 8 KiB + 32 KiB + 64 KiB main blocks
+  IntelBoot,    // 16 KiB boot + 2 x 8 KiB + 96 KiB + 128 KiB main blocks
+  IntelBoot128, // 8 KiB boot + 2 x 4 KiB + 112 KiB main (28F001)
+  IntelUniform, // 64 KiB uniform blocks (28F008SA family)
+  Atmel8192     // 16 KiB boot + 2 x 16 KiB parameter + 976 KiB main
+};
 struct Chip {
   uint32_t id;
   const char* name;
   uint8_t mib;
   Family family;
   bool bottom;
-  constexpr uint32_t size() const { return uint32_t(mib) * MiB; }
+  SectorMap shape = SectorMap::Param;
+  uint16_t kib = 0;  // exact capacity for sub-1 MiB catalogue IDs
+  constexpr uint32_t size() const { return kib ? uint32_t(kib) * 1024u : uint32_t(mib) * MiB; }
   constexpr uint32_t end() const { return Base + size(); }
   // The older per-batch bridge has no B3 algorithm. RS01 links the
   // detected chip's algorithm to the selected board's panel and VPP driver.
   constexpr bool standaloneWritable() const {
-    return family == Family::C3 || family == Family::ST || family == Family::Sharp;
+    return family == Family::C3 || family == Family::ST || family == Family::Sharp ||
+           family == Family::Amd || family == Family::Atmel || family == Family::I28F008;
   }
   constexpr bool stationWritable() const { return standaloneWritable() || family == Family::B3; }
   constexpr bool emulatorWritable() const {
@@ -133,12 +144,88 @@ struct Chip {
   constexpr uint32_t chipOffset(uint32_t a, FlashMap map) const {
     return map == FlashMap::Linear ? a - Base : a & (size() - 1u);
   }
+  constexpr uint32_t sectorSizeOffset(uint32_t offset) const {
+    const uint32_t total = size();
+    switch (shape) {
+      case SectorMap::Param:
+        return (bottom ? offset < Main : offset >= total - Main) ? Param : Main;
+      case SectorMap::AmdBoot:
+        if (bottom) {
+          if (offset < 0x4000u) return 0x4000u;
+          if (offset < 0x6000u) return 0x2000u;
+          if (offset < 0x8000u) return 0x2000u;
+          if (offset < 0x10000u) return 0x8000u;
+          return Main;
+        } else {
+          if (offset < total - 0x10000u) return Main;
+          const uint32_t tail = offset - (total - 0x10000u);
+          if (tail < 0x8000u) return 0x8000u;
+          if (tail < 0xA000u) return 0x2000u;
+          if (tail < 0xC000u) return 0x2000u;
+          return 0x4000u;
+        }
+      case SectorMap::IntelBoot:
+        if (bottom) {
+          if (offset < 0x4000u) return 0x4000u;
+          if (offset < 0x6000u) return 0x2000u;
+          if (offset < 0x8000u) return 0x2000u;
+          if (offset < 0x20000u) return 0x18000u;
+          return 0x20000u;
+        } else {
+          if (offset >= total - 0x4000u) return 0x4000u;
+          if (offset >= total - 0x6000u) return 0x2000u;
+          if (offset >= total - 0x8000u) return 0x2000u;
+          if (offset >= total - 0x20000u) return 0x18000u;
+          return 0x20000u;
+        }
+      case SectorMap::IntelBoot128:
+        if (bottom) {
+          if (offset < 0x2000u) return 0x2000u;
+          if (offset < 0x3000u) return 0x1000u;
+          if (offset < 0x4000u) return 0x1000u;
+          return 0x1C000u;
+        } else {
+          if (offset >= total - 0x2000u) return 0x2000u;
+          if (offset >= total - 0x3000u) return 0x1000u;
+          if (offset >= total - 0x4000u) return 0x1000u;
+          return 0x1C000u;
+        }
+      case SectorMap::IntelUniform:
+        return Main;
+      case SectorMap::Atmel8192:
+        if (bottom) {
+          if (offset < 0x4000u) return 0x4000u;
+          if (offset < 0x8000u) return 0x4000u;
+          if (offset < 0xC000u) return 0x4000u;
+          return total - 0xC000u;
+        } else {
+          if (offset >= total - 0x4000u) return 0x4000u;
+          if (offset >= total - 0x8000u) return 0x4000u;
+          if (offset >= total - 0xC000u) return 0x4000u;
+          return total - 0xC000u;
+        }
+    }
+    return Main;
+  }
+  constexpr uint32_t sectorStartOffset(uint32_t offset) const {
+    uint32_t at = 0;
+    while (at < size()) {
+      const uint32_t n = sectorSizeOffset(at);
+      if (offset < at + n) return at;
+      at += n;
+    }
+    return at;
+  }
+  constexpr uint32_t offsetFromChip(uint32_t offset, FlashMap map) const {
+    if (map == FlashMap::Linear) return Base + offset;
+    const uint32_t base = Base % size();
+    return Base + (offset + size() - base) % size();
+  }
   constexpr uint32_t sectorSize(uint32_t a, FlashMap map = FlashMap::Direct) const {
-    const uint32_t offset = chipOffset(a, map);
-    return (bottom ? offset < Main : offset >= size() - Main) ? Param : Main;
+    return sectorSizeOffset(chipOffset(a, map));
   }
   constexpr uint32_t sectorStart(uint32_t a, FlashMap map = FlashMap::Direct) const {
-    return a & ~(sectorSize(a, map) - 1u);
+    return offsetFromChip(sectorStartOffset(chipOffset(a, map)), map);
   }
 };
 constexpr Chip chips[] = {

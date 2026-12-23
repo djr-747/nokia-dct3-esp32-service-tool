@@ -2,6 +2,8 @@
 // the peripheral register interfaces. No special-case host RAM patches.
 #include "core.hpp"
 #include "../../firmware/handset/xfer_codec.h"
+#include "../../firmware/handset/nor_status.h"
+#include "../../firmware/handset/board_option.h"
 #include <algorithm>
 #include <iostream>
 #include <unicorn/unicorn.h>
@@ -27,7 +29,8 @@ struct Step {
   Bytes output;
 };
 struct Wire {
-  unsigned device = 0, mode = 0xff, probes = 0;
+  unsigned device = 0, mode = 0xff, probes = 0, jedecStep = 0;
+  uint32_t chipId = 0;
   Bytes array, commands, pixels, ccont, kicks;
   std::vector<Step> steps{{{}, 16, {}}};
   unsigned rx = 0, index = 0, bits = 0, byte = 0, busy = 0;
@@ -293,7 +296,7 @@ void run(const Model& m, const Chip* chip, bool dark = false, bool corrupt = fal
   require(image.data && image.size <= 8192, "Missing RS01 code");
   Wire b;
   b.stopPowerOff = powerDown;
-  if (clock >= 0) b.steps.front().length = 20;
+  if (clock >= 0 || m.board.supply == Supply::Ramp54) b.steps.front().length = 20;
   const auto p = m.panel;
   b.legacy = p == Panel::Legacy;
   b.split = p == Panel::Split;
@@ -301,9 +304,12 @@ void run(const Model& m, const Chip* chip, bool dark = false, bool corrupt = fal
   const bool lights = p != Panel::Rom4 && p != Panel::Navi;
   b.lightRegister = b.legacy ? 0x20020 : 0x20033;
   b.lightMask = !lights ? 0 : b.legacy ? 0x40 : p == Panel::Business ? 0x20 : 2;
-  b.array.resize(2 * Page);
+  // Enough space for JEDEC unlock addresses (Atmel 8192 uses word 0x5555)
+  // and the two pages used by the read/verify exchange.
+  b.array.resize(0x10000);
   for (unsigned i = 0; i < b.array.size(); ++i) b.array[i] = uint8_t(i * 53 + (i >> 8));
   b.device = chip ? chip->id & 65535 : 0;
+  b.chipId = chip ? chip->id : 0;
   auto batch = probeBatch(b.array, Base, 1);
   auto packet = batch.encode();
   auto first = b.command(readOp, Base, dark ? 0 : 0x01003201, 4108);
@@ -326,10 +332,12 @@ void run(const Model& m, const Chip* chip, bool dark = false, bool corrupt = fal
   uc(uc_mem_write(arm, 0, image.data, image.size));
   uc(uc_mem_write(arm, Base, b.array.data(), b.array.size()));
   auto put = [&](unsigned addr, uint8_t v) { uc(uc_mem_write(arm, addr, &v, 1)); };
-  if (clock >= 0) {
-    for (unsigned i = 0; i < 4; ++i) put(4 + i, "NSM3"[i]);
-    put(0x20000, uint8_t(0xa0 | clock));
-  }
+  uint32_t boardOpt = (m.invertedA21() ? RS_INVERT_A21 : 0) |
+                      (m.board.genOut1Vpp ? RS_GENOUT1_VPP : 0);
+  if (m.board.supply == Supply::Ramp54) boardOpt |= RS_RAMP54;
+  else if (clock >= 0 && m.board.supply == Supply::Ramp56C3) boardOpt |= RS_RAMP56;
+  for (unsigned i = 0; i < 4; ++i) put(4 + i, uint8_t(boardOpt >> (24 - 8 * i)));
+  if (clock >= 0) put(0x20000, uint8_t(0xa0 | clock));
   put(0x2000d, 0xa1);
   const uint8_t initialMux = 0x2f;
   put(0x20073, initialMux);
@@ -353,7 +361,9 @@ void run(const Model& m, const Chip* chip, bool dark = false, bool corrupt = fal
   uc(result);
 
   require(!b.invalid && b.index && be(b.steps[0].output) == hello, "Bad RS01 handshake");
-  const auto offset = clock >= 0 ? 8u : 4u;
+  const bool ramp54 = m.board.supply == Supply::Ramp54;
+  const bool ramp56 = clock >= 0 && m.board.supply == Supply::Ramp56C3;
+  const auto offset = (ramp54 || ramp56) ? 8u : 4u;
   require(be(b.steps[0].output, offset) == 0x434f4242 &&
               be(b.steps[0].output, offset + 4) == 0x12 &&
               be(b.steps[0].output, offset + 8) == 0x3456,
@@ -369,8 +379,8 @@ void run(const Model& m, const Chip* chip, bool dark = false, bool corrupt = fal
   uint8_t mux;
   uc(uc_mem_read(arm, 0x20073, &mux, 1));
   require((mux & 0x0c) == (initialMux & 0x0c), "RS01 changed the saved NOR mux");
-  const bool nsm5 = p == Panel::Mirror84 && m.mib == 4;
-  const bool ramp = nsm5 || (clock >= 0 && clock != 1 && clock != 3);
+  const bool hasRamp = ramp54 || ramp56;
+  const bool staged = hasRamp && clock != 1 && clock != 3;
   Bytes expectedCcont, expectedKicks;
   auto watchdog = [&](uint8_t value) {
     append(expectedCcont, Bytes{0x28, value});
@@ -382,17 +392,17 @@ void run(const Model& m, const Chip* chip, bool dark = false, bool corrupt = fal
     append(expectedCcont, Bytes{uint8_t(reg << 3), value});
   };
   watchdog(0x31);
-  if (nsm5) {
+  if (ramp54) {
     supplyWrite(0, 0);
     supplyWrite(1, 0);
   }
   if (clock >= 0) {
-    require(
-        be(b.steps.front().output, 4) == (0x43030000u | unsigned(clock << 8) | (ramp ? 14u : 10u)),
-        "Wrong clock or CCONT report");
+    require(be(b.steps.front().output, 4) ==
+                (0x43030000u | unsigned(clock << 8) | (staged ? 14u : 10u)),
+            "Wrong clock or CCONT report");
   }
-  if (clock >= 0 || nsm5) {
-    if (!ramp) {
+  if (hasRamp) {
+    if (!staged) {
       supplyWrite(3, 0x0a);
     } else {
       supplyWrite(3, 0x0c);
@@ -403,7 +413,7 @@ void run(const Model& m, const Chip* chip, bool dark = false, bool corrupt = fal
     }
     supplyWrite(4, 0x20);
     watchdog(0x20);
-    supplyWrite(6, nsm5 ? 0x54 : 0x56);
+    supplyWrite(6, ramp54 ? 0x54 : 0x56);
     supplyWrite(7, 0x00);
   }
   for (unsigned i = 1; i < b.index - 1; ++i) watchdog(0x31);
@@ -422,7 +432,7 @@ void run(const Model& m, const Chip* chip, bool dark = false, bool corrupt = fal
   };
   match(1, 0, first);
   if (chip) {
-    const unsigned probes = b.device == 0x0048 || chip->family == Family::B3 ? 0 : 1;
+    const unsigned probes = chip->family == Family::C3 || chip->family == Family::ST ? 1 : 0;
     require(b.probes == probes && be(b.steps[2].output) == job, "Unexpected flash probe");
     batch.validate(View(b.steps[2].output).subspan(4));
   }
@@ -464,6 +474,7 @@ void runXfer(const Model& m, const Chip& chip, bool mirror = false) {
   for (unsigned i = 0; i < b.array.size(); ++i)
     b.array[i] = uint8_t(i * 37u + (i >> 7) + 11u);
   b.device = chip.id & 65535;
+  b.chipId = chip.id;
   b.legacy = m.panel == Panel::Legacy;
   b.split = m.panel == Panel::Split;
   b.expectedCfg = expectedGensio(m.panel);
@@ -562,6 +573,250 @@ void runXfer(const Model& m, const Chip& chip, bool mirror = false) {
   require(be(b.steps[4].output) == close && be(b.steps[4].output, 4) == stopOp,
           "Bad compressed resident stop");
 }
+struct ProgRun {
+  unsigned status = 0;
+  Bytes array;
+  bool valid = false;
+};
+struct ProgBus {
+  const Chip* chip = nullptr;
+  Bytes array;
+  uint32_t reportedId = 0;
+  unsigned mode = 0xff, state = 0, pending = 0, pendingOffset = 0;
+  bool invalid = false;
+  unsigned u1 = 0, u2 = 0;
+};
+void progBus(uc_engine* arm, uc_mem_type type, uint64_t a, int n, int64_t raw, void* ctx) {
+  auto& b = *static_cast<ProgBus*>(ctx);
+  const unsigned off = unsigned(a - Base);
+  b.invalid |= n != 2 || (a & 1) || off + 2 > b.array.size();
+  if (b.invalid) return;
+  const uint16_t value = uint16_t(raw);
+  const bool jedec = b.chip->family == Family::Amd || b.chip->family == Family::Atmel;
+  if (b.chip->family == Family::Atmel && b.chip->shape == SectorMap::Atmel8192) {
+    b.u1 = 0xAAAA;
+    b.u2 = 0x5554;
+  } else if (jedec) {
+    b.u1 = 0x0AAA;
+    b.u2 = 0x0554;
+  }
+  if (type == UC_MEM_READ) {
+    uint16_t word = 0;
+    if (b.mode == 0x90) {
+      if (off == 0)
+        word = uint16_t(b.reportedId >> 16);
+      else if (off == 2)
+        word = uint16_t(b.reportedId);
+      else {
+        b.invalid = true;
+        return;
+      }
+    } else if (b.mode == 0x98) {
+      uint8_t cfi[] = {'Q', 'R', 'Y', 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                                 0,   0,   0,   0, 21, 1, 0, 0, 0, 2, 30, 0, 0, 1, 7, 0, 32, 0};
+      const uint32_t total = b.chip->size();
+      const unsigned logMiB = total == 1 * MiB ? 0u : total == 2 * MiB ? 1u : 2u;
+      cfi[0x27 - 0x10] = uint8_t(20 + logMiB);
+      cfi[0x2d - 0x10] = uint8_t(total / 0x10000u - 2);
+      if (b.chip->bottom) std::swap_ranges(cfi + 0x1d, cfi + 0x21, cfi + 0x21);
+      const unsigned index = off / 2;
+      if (index < 0x10 || index >= 0x10 + sizeof cfi) {
+        b.invalid = true;
+        return;
+      }
+      word = uint16_t(cfi[index - 0x10]);
+    } else if (b.mode == 0x80 || b.mode == 0x81) {
+      word = 0x0080;
+    } else {
+      word = uint16_t((uint16_t(b.array[off]) << 8) | b.array[off + 1]);
+    }
+    uint8_t bytes[2] = {uint8_t(word >> 8), uint8_t(word)};
+    if (uc_mem_write(arm, a, bytes, 2) != UC_ERR_OK) b.invalid = true;
+    return;
+  }
+  // Writes: emulate the command state machine for the selected family.
+  if (jedec) {
+    if (off == 0 && value == 0xF0) {
+      b.mode = 0xff;
+      b.state = 0;
+      return;
+    }
+    if (off == b.u1 && value == 0xAA) {
+      b.state = b.state == 3 ? 4 : 1;
+      return;
+    }
+    if (off == b.u2 && value == 0x55 && (b.state == 1 || b.state == 4)) {
+      b.state = b.state == 1 ? 2 : 5;
+      return;
+    }
+    if (off == b.u1 && value == 0x90 && b.state == 2) {
+      b.mode = 0x90;
+      b.state = 0;
+      return;
+    }
+    if (off == b.u1 && value == 0x80 && b.state == 2) {
+      b.state = 3;
+      return;
+    }
+    if (off == b.u1 && value == 0xA0 && b.state == 2) {
+      b.state = 6;
+      return;
+    }
+    if (value == 0x30 && b.state == 5) {
+      const uint32_t cpu = Base + off;
+      const uint32_t start = b.chip->sectorStart(cpu, FlashMap::Direct) - Base;
+      const uint32_t size = b.chip->sectorSize(cpu, FlashMap::Direct);
+      if (start != off) {
+        b.invalid = true;
+        return;
+      }
+      std::fill_n(b.array.begin() + ptrdiff_t(start), size, uint8_t(0xFF));
+      b.mode = 0xff;
+      b.state = 0;
+      return;
+    }
+    if (b.state == 6) {
+      b.array[off] &= uint8_t(value >> 8);
+      b.array[off + 1] &= uint8_t(value);
+      b.mode = 0xff;
+      b.state = 0;
+      return;
+    }
+    b.invalid = true;
+    return;
+  }
+  // Intel/ST/Sharp command set used by the remaining validated writers.
+  if (value == 0x50 || value == 0xff) {
+    b.mode = 0xff;
+    b.state = 0;
+    return;
+  }
+  if (value == 0x90) {
+    b.mode = 0x90;
+    return;
+  }
+  if (value == 0x98 && off == 0xaa) {
+    b.mode = 0x98;
+    return;
+  }
+  if (value == 0x20) {
+    b.pending = 1;
+    b.pendingOffset = off;
+    return;
+  }
+  if (value == 0xd0 && b.pending == 1 && off == b.pendingOffset) {
+    const uint32_t cpu = Base + off;
+    const uint32_t start = b.chip->sectorStart(cpu, FlashMap::Direct) - Base;
+    const uint32_t size = b.chip->sectorSize(cpu, FlashMap::Direct);
+    if (start != off) {
+      b.invalid = true;
+      return;
+    }
+    std::fill_n(b.array.begin() + ptrdiff_t(start), size, uint8_t(0xFF));
+    b.pending = 0;
+    b.mode = 0x80;
+    return;
+  }
+  if (value == 0x40) {
+    b.pending = 2;
+    b.pendingOffset = off;
+    return;
+  }
+  if (b.pending == 2 && off == b.pendingOffset) {
+    b.array[off] &= uint8_t(value >> 8);
+    b.array[off + 1] &= uint8_t(value);
+    b.pending = 0;
+    b.mode = 0x80;
+    return;
+  }
+  b.invalid = true;
+}
+ProgRun runStandaloneWriter(const Chip& chip, const Batch& batch, View initial,
+                            uint32_t reportedId) {
+  const uint8_t* code = writerFor(chip.id);
+  require(code && chip.standaloneWritable(), "Missing standalone writer");
+  ProgRun out;
+  ProgBus bus;
+  bus.chip = &chip;
+  bus.array.assign(initial.begin(), initial.end());
+  bus.reportedId = reportedId;
+  uc_engine* arm = nullptr;
+  uc(uc_open(UC_ARCH_ARM, uc_mode(UC_MODE_ARM | UC_MODE_BIG_ENDIAN), &arm));
+  auto release = std::unique_ptr<uc_engine, decltype(&uc_close)>(arm, &uc_close);
+  uc(uc_ctl_set_cpu_model(arm, UC_CPU_ARM_926));
+  uc(uc_mem_map(arm, 0, 0x30000, UC_PROT_ALL));
+  uc(uc_mem_map(arm, Base, chip.size(), UC_PROT_ALL));
+  uc(uc_mem_write(arm, 0, code, 4096));
+  const auto wire = batch.encode();
+  require(wire.size() <= 0xc000, "Standalone writer batch too large");
+  uc(uc_mem_write(arm, 0x1000, wire.data(), wire.size()));
+  uint8_t initialMux = 0x2f;
+  uc(uc_mem_write(arm, 0x20073, &initialMux, 1));
+  uc_hook flash, stop;
+  uc(uc_hook_add(arm, &flash, UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE,
+                 reinterpret_cast<void*>(&progBus), &bus, Base, Base + chip.size() - 1));
+  uc(uc_hook_add(arm, &stop, UC_HOOK_MEM_WRITE,
+                 reinterpret_cast<void*>(+[](uc_engine* eng, uc_mem_type, uint64_t, int, int64_t,
+                                              void*) { uc_emu_stop(eng); }),
+                 nullptr, 0xe014, 0xe017));
+  const uint32_t entry = be(View(code, 4));
+  uc(uc_emu_start(arm, entry, 0x30000, 8000000, 8000000));
+  require(!bus.invalid, "Standalone writer issued an invalid NOR command");
+  uint8_t reply[24];
+  uc(uc_mem_read(arm, 0xe000, reply, sizeof reply));
+  require(be(View(reply, 4)) == 0x43335231 && crc(View(reply, 20)) == be(View(reply, 24), 20),
+          "Standalone writer reply is malformed");
+  out.status = be(View(reply, 24), 12);
+  if (!out.status) batch.validate(View(reply, 24));
+  out.array = std::move(bus.array);
+  out.valid = true;
+  return out;
+}
+void exerciseNewWriters() {
+  unsigned tested = 0;
+  for (const auto& c : chips) {
+    if (c.family != Family::Amd && c.family != Family::Atmel && c.family != Family::I28F008 &&
+        c.family != Family::ST)
+      continue;
+    Bytes initial(c.size(), 0x55);
+    uint32_t sector = 0, sectorSize = 0;
+    for (uint32_t a = Base; a < c.end();) {
+      const uint32_t n = c.sectorSize(a, FlashMap::Direct);
+      if (!sector || n < sectorSize) {
+        sector = a;
+        sectorSize = n;
+      }
+      a += n;
+    }
+    require(sector && sectorSize >= Page && sectorSize % Page == 0, "Bad test sector");
+    Bytes program(Page);
+    for (size_t i = 0; i < program.size(); ++i) program[i] = uint8_t(i * 7 + (i >> 8) + 3);
+    Bytes erased(sectorSize, 0xFF);
+    Bytes beforeSector(initial.begin() + ptrdiff_t(sector - Base),
+                       initial.begin() + ptrdiff_t(sector - Base + sectorSize));
+    Batch good{{Job{Op::Erase, sector, sectorSize, crc(beforeSector), crc(erased), {}},
+                Job{Op::Program, sector, Page, crc(Bytes(Page, 0xFF)), crc(program), program}}};
+    auto result = runStandaloneWriter(c, good, initial, c.id);
+    Bytes expected = initial;
+    std::fill_n(expected.begin() + ptrdiff_t(sector - Base), sectorSize, uint8_t(0xFF));
+    std::copy(program.begin(), program.end(), expected.begin() + ptrdiff_t(sector - Base));
+    require(result.status == NOR_OK && result.array == expected,
+            hex(c.id, 8) + " standalone writer erase/program mismatch");
+    auto wrongId = runStandaloneWriter(c, good, initial, c.id ^ 0x00010000u);
+    require(wrongId.status == NOR_WRONG_DEVICE && wrongId.array == initial,
+            hex(c.id, 8) + " writer accepted a mismatched flash ID");
+    const uint32_t badLength = c.sectorSize(Base, FlashMap::Direct) == Page ? 2 * Page : Page;
+    require(badLength <= c.size(), "Bad geometry test length");
+    Batch wrongGeometry{{Job{Op::Erase, Base, badLength, crc(View(initial).first(badLength)),
+                             crc(Bytes(badLength, 0xFF)), {}}}};
+    auto badGeom = runStandaloneWriter(c, wrongGeometry, initial, c.id);
+    require(badGeom.status == NOR_BAD_JOB && badGeom.array == initial,
+            hex(c.id, 8) + " writer accepted a wrong sector length");
+    ++tested;
+  }
+  require(tested == 34, "Unexpected new-writer test count");
+}
+
 void exerciseB3(unsigned address, unsigned size, unsigned expectedStatus = 0,
                 unsigned device = 0x8896, bool early = false) {
   const auto& m = modelOf(early ? "5110" : "6210");
@@ -634,6 +889,7 @@ void runXferMany(const Model& m, const Chip& chip, unsigned count) {
   for (unsigned i = 0; i < b.array.size(); ++i)
     b.array[i] = uint8_t(i * 73u ^ (i >> 7) ^ (i >> 13));
   b.device = chip.id & 65535;
+  b.chipId = chip.id;
   b.legacy = m.panel == Panel::Legacy;
   b.split = m.panel == Panel::Split;
   b.expectedCfg = expectedGensio(m.panel);
@@ -741,7 +997,7 @@ int main() {
       run(m, nullptr);
       ++readers;
       for (const auto& c : chips) {
-        if (m.vpp() || c.mib != m.mib || !c.stationWritable()) continue;
+        if (m.vpp() || c.size() != m.size() || !c.stationWritable()) continue;
         run(m, &c);
         ++writers;
       }
@@ -771,7 +1027,8 @@ int main() {
     exerciseB3(0x2f2000, Param, 0x1a8, 0x8892, true);
     exerciseB3(0x400000, Main, 0x1a8);        // VPP low.
     runXferMany(modelOf("5210"), chipOf("008988C4"), 70);
-    std::cout << "RS01  " << readers << " profiles  " << writers
+    exerciseNewWriters();
+    std::cout << "Standalone new-family writers passed; RS01  " << readers << " profiles  " << writers
               << " writer probes  single-start read, VERIFY, read, stop and watchdogs OK\n";
   } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';

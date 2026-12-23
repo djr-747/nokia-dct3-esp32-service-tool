@@ -237,14 +237,17 @@ with the display disabled.
   programming supply. This cable has none. The 7110 and detected dual-flash
   configurations are also read-only.
 
-The CCONT setup is separate and remains model-specific. The 8210 A1 / 008988C2 path
-reads the low nibble of `20000`. Values 1 and 3 select CCONT register 03
-value 0A; other values select 0C, 0D and 0E with watchdog-serviced waits.
-It uses register 6 value 56. The 5210 A1 / 008988C4 path initializes CCONT
-registers 0 and 1, then uses the same clock-dependent supply sequence with
-register 6 value 54. Both paths settle the supply before NOR mutation and
-after each erase/program operation. They are physically write-tested on
-their respective handsets. The 3310 Split panel uses CTRL3. The current
+The CCONT setup is separate from the VPP gate and now shares one loader
+implementation. The 8210/8250 NSM-3 family uses `Ramp56` (register 6 =
+`0x56`); the 5210/3610/2100 family uses `Ramp54` (register 6 = `0x54`,
+with CCONT registers 0 and 1 initialized first). Both read the low nibble
+of `20000`: values 1 and 3 select CCONT register 03 value `0A`; other
+values select `0C`, `0D` and `0E` with watchdog-serviced waits. The two
+values differ only in register 6 bit 1 (`0x56 = 0x54 | 0x02`). Both settle
+the supply before NOR mutation and after each erase/program operation.
+The station passes the selected ramp in the RS01 board-option word and
+reads the returned CCONT report for both values. The 8210/8250 and 5210
+paths are physically write-tested on their respective handsets. The 3310 Split panel uses CTRL3. The current
 source-built station completed a paired full compressed backup and full fast
 write-back on that handset: the two backup reads matched, all 88 write batches
 passed loader CRCs, and a compressed full readback matched the backup. A

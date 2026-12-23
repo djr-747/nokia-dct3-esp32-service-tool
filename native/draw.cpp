@@ -571,9 +571,10 @@ void Desktop::paint(Canvas& c) {
     p.word(x, y + 12, "Name");
     p.input({x + 58, y, inner - 58, 25}, PathInput, browserText, "File or full path");
     p.word(x, y + 49, clipped(error, inner, c, Normal), Normal, Red);
-    if (eepromInput(owner) || owner == PickOutput || owner == PickSource || owner == Package ||
-        owner == ProvBaseBrowse)
-      p.push({x, y + 65, 132, 26}, Folder, "Use folder");
+    p.push({x, y + 65, 132, 26}, NewFolder, "New folder");
+    if (eepromInput(owner) || owner == EepInputBrowse || owner == PickOutput ||
+        owner == PickSource || owner == Package || owner == ProvBaseBrowse)
+      p.push({x + 140, y + 65, 132, 26}, Folder, "Use folder");
     p.push({x + inner - 195, y + 65, 92, 26}, SelectPath,
            owner == SaveLog      ? "Save"
            : owner == PickOutput ? "Choose"
@@ -616,14 +617,17 @@ void Desktop::paint(Canvas& c) {
     p.input({inputX, y, inputW, 24}, ProvOutput, provisionForm.output,
             "Automatic dct3-output/");
     y += 34;
+    p.push({x, y, 150, 24}, ProvReadIdentity, "Read identity");
+    p.choice(x + 165, y + 12, ProvFbus, "Use FBUS", provisionForm.fbus);
+    y += 34;
     p.word(x, y + 10,
-           clipped("Use Base OR MCU/PPM/EEPROM. COBBA blank reads live from the selected port.",
+           clipped("Use Base OR MCU/PPM/EEPROM. Read identity fills IMEI, COBBA, security code and serial.",
                    right - x, c, Normal),
            Normal, Deep);
     p.word(x, y + 28,
            clipped(options.request.power == Power::Button
-                       ? "Read COBBA uses the battery. Press power at ARMED."
-                       : "Read COBBA uses the charger relay. Remove the battery first.",
+                       ? "Read identity uses MBUS/FBUS on the powered phone. Read COBBA uses battery at ARMED."
+                       : "Read identity uses MBUS/FBUS on the powered phone. Read COBBA uses the charger relay.",
                    right - x, c, Normal),
            Normal, Deep);
     p.word(x, y + 46,
@@ -632,6 +636,47 @@ void Desktop::paint(Canvas& c) {
            Normal, Deep);
     int by = dialog.y + height - 38;
     p.push({x, by, 230, 27}, ProvBuild, "Build image & review write", 0, Red);
+    p.push({right - 94, by, 94, 27}, Cancel, "Cancel");
+    return;
+  }
+  if (modal == Modal::EepromProvision) {
+    int width = std::min(w - 48, 620), height = std::min(h - 44, 450);
+    Rect dialog{(w - width) / 2, (h - height) / 2, width, height};
+    window(dialog, "Provision external EEPROM offline");
+    int x = dialog.x + 18, right = dialog.x + width - 18;
+    int inputX = x + 118, inputW = right - inputX;
+    int y = dialog.y + 44;
+    auto row = [&](const string& label, Control id, const string& value,
+                   const string& hint, bool mono = true, Control browse = Nil) {
+      p.word(x, y + 12, label);
+      int w = inputW - (browse != Nil ? 80 : 0);
+      p.input({inputX, y, w, 24}, id, value, hint, mono);
+      if (browse != Nil) p.push({right - 72, y, 72, 24}, browse, "Browse...");
+      y += 34;
+    };
+    row("EEPROM image", EepInput, eepromForm.input,
+        "Binary image or paired backup folder", false, EepInputBrowse);
+    row("IMEI", EepImei, eepromForm.imei, "15 digits");
+    p.word(x, y + 12, "COBBA");
+    p.input({inputX, y, inputW - 104, 24}, EepCobba, eepromForm.cobba, "8 hex digits", true);
+    p.push({right - 96, y, 96, 24}, EepReadCobba, "Read COBBA");
+    y += 34;
+    row("Security code", EepSeccode, eepromForm.seccode, "12345");
+    row("Flash CRC", EepFlashCrc, eepromForm.flashCrc, "Optional 8 hex digits");
+    row("Output", EepOutput, eepromForm.output, "Automatic dct3-output/", false);
+    p.push({x, y, 150, 24}, EepReadIdentity, "Read identity");
+    p.choice(x + 165, y + 12, EepFbus, "Use FBUS", eepromForm.fbus);
+    y += 34;
+    p.word(x, y + 10,
+           clipped("Read identity uses MBUS/FBUS on the powered phone. Read COBBA uses the charger relay.",
+                   right - x, c, Normal),
+           Normal, Deep);
+    p.word(x, y + 26,
+           clipped("Read identity fills IMEI, COBBA, security code and Flash CRC. The input EEPROM is preserved.",
+                   right - x, c, Normal),
+           Normal, Deep);
+    int by = dialog.y + height - 38;
+    p.push({x, by, 210, 27}, EepBuild, "Build EEPROM file", 0, Red);
     p.push({right - 94, by, 94, 27}, Cancel, "Cancel");
     return;
   }
@@ -701,9 +746,13 @@ void Desktop::paint(Canvas& c) {
   }
   y = dialog.y + height - 41;
   if (modal == Modal::Question) {
-    p.push({dialog.x + 15, y, approved.request.overwrite ? 205 : 149, 27}, Confirm,
-           approved.command == "eeprom" ? "Restore external EEPROM"
-           : approved.request.overwrite ? "Overwrite EEPROM" : "Write flash", 0, Red);
+    if (checksumQuestion) {
+      p.push({dialog.x + 15, y, 205, 27}, ChecksumFix, "Fix checksums & review", 0, Red);
+      p.push({dialog.x + 228, y, 150, 27}, ChecksumContinue, "Write anyway", 0, Red);
+    } else
+      p.push({dialog.x + 15, y, approved.request.overwrite ? 205 : 149, 27}, Confirm,
+             approved.command == "eeprom" ? "Restore external EEPROM"
+             : approved.request.overwrite ? "Overwrite EEPROM" : "Write flash", 0, Red);
   }
   p.push({dialog.x + width - 113, y, 97, 27}, Cancel, modal == Modal::Question ? "Cancel" : "OK");
 }

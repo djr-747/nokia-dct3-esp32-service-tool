@@ -172,20 +172,56 @@ bits, programming voltage or block size. The 6210 on the bench returned
 row is weak evidence because the search omits isolated IDs, unrecognised
 record formats and firmware variants outside the sample.
 
+## Sector maps
+
+`Chip::shape` records the actual erase layout rather than assuming every
+part uses 64 KiB and 8 KiB sectors:
+
+| Shape | Sectors in ascending chip offset | Parts |
+| --- | --- | --- |
+| `Param` | boot/parameter 8 × 8 KiB at the boot end plus 64 KiB main sectors | Intel B3/C3, ST M28W, Sharp, Atmel 16X4/32X4 |
+| `AmdBoot` | 16 KiB + 2 × 8 KiB + 32 KiB boot blocks plus 64 KiB main sectors | AMD/Fujitsu 29LV800/29LV160, M29W800 |
+| `IntelBoot` | 16 KiB boot + 2 × 8 KiB + 96 KiB + 128 KiB main blocks | Intel 28F004/28F008B/28F800B and 28F002 |
+| `IntelBoot128` | 8 KiB boot + 2 × 4 KiB + 112 KiB main block | Intel 28F001 |
+| `IntelUniform` | 64 KiB uniform blocks | Intel 28F008SA/SC |
+| `Atmel8192` | 16 KiB boot + 2 × 16 KiB parameter + 976 KiB main | Atmel 49BV8192 |
+
+The boot orientation (`bottom`) mirrors the layout for top-boot parts.
+The catalogue also records the exact 128, 256 and 512 KiB capacities for
+the older Intel IDs. `dct3 layout --model M --chip ID --detail` prints
+every CPU, dump and chip range. `SectorMap` is shared by the host planner,
+the ESP32 station packet gate and the ARM writer's block-size checks.
+
 ## Command families
 
 The [ARM writer](../firmware/handset/writer.c) operates on the x16 bus.
-Intel B3 uses word program (`40`, data), block erase (`20`, `D0`), status
-polling, status clear (`50`) and return to array mode (`FF`). B3 uses
-hardware protection. The writer leaves out the C3 block-unlock sequence
-and CFI probe for this family. See the [Intel B3 data sheet](https://datasheet4u.com/pdf/1218715/TE28F004B3.pdf#page=56)
-and [specification update](https://media.digikey.com/pdf/Data%20Sheets/Intel%20PDFs/28F160B3%2C320B3%2C640B3%2C800B3%20%28x8%2Cx16%29%20Spec%20Update.pdf#page=13).
+Intel C3 uses word program (`40`, data), block erase (`20`, `D0`), status
+polling, status clear (`50`), return to array mode (`FF`), software lock
+bits and a CFI geometry check. Intel B3 uses the same program/erase/status
+commands with hardware protection and no C3 lock sequence or CFI probe.
+Older Intel 28F boot-block and uniform parts use the Intel command set
+without the C3 CFI/lock probe. The newer writers were implemented from the
+device command tables, not copied from vendor loaders.
+
+AMD/Fujitsu 29LV and Atmel 49BV parts use the JEDEC unlock sequence:
+manufacturer/device ID `AA,55,90` and exit `F0`; word program `AA,55,A0`
+then data; sector erase `AA,55,80`, `AA,55,30`. Atmel 49BV8192 uses word
+addresses `0x5555`/`0x2AAA` for the unlock cycles; the AMD/Atmel 16X4 and
+32X4 use `0x555`/`0x2AA`. Completion is polled through data bit DQ7 (with
+DQ5 error detection) rather than the Intel status register. ST M28W/M29W
+parts use the existing Intel-style `40`/`20-D0`/`70`/`50` command set with
+CFI geometry checks; M29W800 aliases use the AMD boot-sector map.
 
 The [ST M28W160C data sheet](https://www.mouser.com/datasheet/2/671/M28W160C-1283370.pdf#page=1)
-covers the `002088CE` part. It remains read-only. The Sharp `00B000EA`
-description is provisional. [Field reports](https://forum.gsmhosting.com/vbb/f148/2100-contact-service-121183/)
+covers `002088CE`, now included in the ST family writer. The Sharp
+`00B000EA` description is provisional. [Field reports](https://forum.gsmhosting.com/vbb/f148/2100-contact-service-121183/)
 place it in a 2100, but [reported boot layouts differ](https://forum.gsmhosting.com/vbb/f18/nokia-2100-loader-dejan-flasher-88753/).
 Only `00B00048` has a Sharp writer. See the [Sharp bench notes](sharp-lh28f160bve.md).
+New-family writers reject a wrong live manufacturer/device ID and a job
+whose length is not the chip's sector size; Unicorn tests exercise erase,
+program, wrong-ID and wrong-length rejection for every catalogue ID in the
+AMD, Atmel, ST and older Intel families. These are source-built emulator
+checks, not new physical handset results.
 
 ## Adding a part
 
