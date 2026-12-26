@@ -4,6 +4,8 @@
 #include "knk.hpp"
 #include "provision.hpp"
 #include "service.hpp"
+#include "store.hpp"
+#include "viewer.hpp"
 #include <algorithm>
 #include <sstream>
 #include <iomanip>
@@ -35,7 +37,66 @@ std::vector<Bytes> files(const Options& o) {
   }
   return result;
 }
+bool isBoardSnapshotReference(const fs::path& source) {
+  return pathText(source).starts_with("board://");
+}
+bool isRecipeReference(const fs::path& source) {
+  return pathText(source).starts_with("recipe://");
+}
+Bytes readRecipeReference(const Options& o, const fs::path& source) {
+  auto id = pathText(source).substr(9);
+  require(!id.empty(), "Empty library recipe reference");
+  Store store(o.storeRoot.empty() ? defaultStoreRoot() : o.storeRoot);
+  require(store.initialized(), "No store at " + pathText(store.root));
+  auto recipe = store.recipe(id);
+  require(recipe["type"].stringOr() == "firmware",
+          "Provision Base recipe must be a firmware library recipe");
+  require(recipe.contains("files") && recipe["files"].isArray() &&
+              !recipe["files"].array().empty(),
+          "Recipe has no source image");
+  return store.readBlob(recipe["files"].array().front()["sha256"].asString());
+}
+void parseBoardSnapshotReference(std::string_view text, std::string& owner, std::string& snapshot) {
+  require(text.starts_with("board://"), "Bad board backup reference");
+  auto rest = text.substr(8);
+  auto slash = rest.find('/');
+  require(slash != std::string_view::npos && slash > 0 && slash + 1 < rest.size(),
+          "Bad board backup reference " + std::string(text));
+  owner = normalizeCobba(rest.substr(0, slash));
+  snapshot = std::string(rest.substr(slash + 1));
+}
+Pair resolveBoardSnapshotPair(const Options& o, const fs::path& source, bool requireVerified,
+                              bool& verified) {
+  std::string owner, snapshotId;
+  parseBoardSnapshotReference(pathText(source), owner, snapshotId);
+  Store store(o.storeRoot.empty() ? defaultStoreRoot() : o.storeRoot);
+  require(store.initialized(), "No store at " + pathText(store.root));
+  require(store.boardExists(owner), "Unknown board profile " + owner);
+  if (!o.cobba.empty())
+    require(normalizeCobba(o.cobba) == owner, "Base belongs to board " + owner +
+                ". Choose a backup for the selected handset.");
+  const auto snap = store.snapshot(owner, snapshotId);
+  verified = snapshotUsableAsBase(snap);
+  if (requireVerified)
+    require(verified, "Snapshot " + snapshotId + " on board " + owner +
+                      " is not a verified two-read backup or verified readback. Run Backup first.");
+  auto data = store.readSnapshot(snap);
+  require(!snap.model.empty(), "Backup snapshot " + snapshotId + " has no model");
+  const auto& m = snap.profile();
+  require(data.size() == m.size(), "Backup snapshot size differs from model " + std::string(m.name));
+  const Chip* chip = snap.chip.empty() ? (o.geometry ? o.geometry : &exampleChip(m))
+                                       : &chipOf(snap.chip);
+  require(chip->size() == m.size(), "Backup snapshot chip capacity differs from model");
+  uint8_t asic = 0;
+  if (!snap.asic.empty()) {
+    auto n = number(snap.asic, 16);
+    require(n > 0 && n < 255, "Backup snapshot has invalid ASIC id");
+    asic = uint8_t(n);
+  }
+  return {&m, chip, std::move(data), snap.emulated, asic};
+}
 fs::path pairDir(const fs::path& source) {
+  if (isBoardSnapshotReference(source)) return source;
   if (source.filename() == "pair.txt" && fs::is_regular_file(source))
     return fs::absolute(source).parent_path();
   return source;
@@ -43,12 +104,29 @@ fs::path pairDir(const fs::path& source) {
 Pair base(const Options& o, bool& verified, bool needPair) {
   auto& m = selected(o);
   require(!o.source.empty(), "Select a full backup with --base");
+  if (isRecipeReference(o.source)) {
+    require(!needPair, "A library recipe cannot be used as a verified backup. Run Backup first.");
+    auto data = readRecipeReference(o, o.source);
+    require(data.size() == m.size(), "Recipe image size differs from the selected board");
+    verified = false;
+    return {&m, o.geometry ? o.geometry : &exampleChip(m), std::move(data)};
+  }
+  if (isBoardSnapshotReference(o.source)) {
+    bool isVerified = false;
+    auto pair = resolveBoardSnapshotPair(o, o.source, needPair, isVerified);
+    require(pair.model == &m, "This backup belongs to a different model or flash window");
+    require(!o.geometry || o.geometry->id == pair.chip->id, "A backup has its own geometry");
+    verified = isVerified;
+    return pair;
+  }
   auto path = pairDir(o.source);
   verified = fs::is_directory(path);
   if (verified) {
+    require(fs::is_regular_file(path / "pair.txt"),
+            "Folder is not a verified backup pair (missing pair.txt): " + pathText(path) +
+                ". Select a board backup in the Handset selector or run Backup.");
     auto pair = readPair(path);
-    require(std::string_view(pair.model->name) == m.name,
-            "This backup belongs to a different model");
+    require(pair.model == &m, "This backup belongs to a different model or flash window");
     require(!o.geometry || o.geometry->id == pair.chip->id, "A backup has its own geometry");
     return pair;
   }
@@ -66,11 +144,24 @@ FastSource fastSource(const Options& o, const Model& m) {
   FastSource out;
   if (o.source.empty()) return out;
   out.path = o.source;
+  if (isBoardSnapshotReference(o.source)) {
+    bool verified = false;
+    auto pair = resolveBoardSnapshotPair(o, o.source, false, verified);
+    require(pair.model == &m, "This backup belongs to a different model or flash window");
+    bool emu = emulatorPort(o.request.port);
+    require(pair.emulated == emu,
+            emu ? "Choose an emulator backup for an emulated target"
+                : "Emulated and physical backups cannot be interchanged");
+    out.chip = pair.chip;
+    out.digest = sha(pair.data);
+    out.data = std::move(pair.data);
+    out.have = true;
+    return out;
+  }
   auto path = pairDir(o.source);
   if (fs::is_directory(path)) {
     auto pair = readPair(path);
-    require(std::string_view(pair.model->name) == m.name,
-            "This backup belongs to a different model");
+    require(pair.model == &m, "This backup belongs to a different model or flash window");
     require(!o.geometry || o.geometry->id == pair.chip->id, "A backup has its own geometry");
     bool emu = emulatorPort(o.request.port);
     require(pair.emulated == emu,
@@ -108,7 +199,11 @@ void showLayout(const Options& o, const Observer& obs) {
   Pair source{o.request.model, o.geometry, {}};
   if (!o.source.empty()) {
     require(!source.model && !source.chip, "A backup supplies both the board and the chip");
-    source = readPair(pairDir(o.source));
+    if (isBoardSnapshotReference(o.source)) {
+      bool verified = false;
+      source = resolveBoardSnapshotPair(o, o.source, false, verified);
+    } else
+      source = readPair(pairDir(o.source));
   }
   require(source.model && source.chip, "Select --model and --chip or use --base with a backup");
   const auto& m = *source.model;
@@ -161,17 +256,20 @@ void liveAllowed(const Pair& pair) {
   require(pair.chip->stationWritable(), "No writer for the detected flash");
 }
 struct ChecksumState {
+  std::optional<std::array<uint8_t, 4>> seed;
   bool checked = false, killed = false;
   std::vector<std::string> issues;
 };
 ChecksumState prepareImageChecksums(const Model& m, Bytes& image, const Options& o,
-                                    const Observer& obs) {
+                                    const Observer& obs,
+                                    std::optional<ProgramRange> selected = {}) {
   ChecksumState state;
   ImageReport report;
   try {
     report = analyzeImage(m, image);
   } catch (const Error&) {
-    return state;  // Unrecognised image: nothing to check.
+    state.seed = imageFlashSeed(m, image, report, o.target.bounds.end);
+    return state;  // A custom image can retain a valid flash seed.
   }
   state.checked = true;
   state.killed = report.faidBypassed();
@@ -185,12 +283,20 @@ ChecksumState prepareImageChecksums(const Model& m, Bytes& image, const Options&
     ImageRepairOptions repair;
     repair.checksums = true;
     auto fixed = repairImage(m, image, repair);
+    if (selected || (programScope(o.target.scope) && o.target.bounds.specified())) {
+      const auto area = selected ? *selected : programRange(m, o.target, image);
+      require(std::equal(image.begin(), image.begin() + (area.start - Base), fixed.data.begin()) &&
+                  std::equal(image.begin() + (area.end - Base), image.end(),
+                             fixed.data.begin() + (area.end - Base)),
+              "Checksum repair would change data outside the selected program bounds");
+    }
     for (const auto& change : fixed.changes) obs.say("Fixed image checksum: " + change);
     image = std::move(fixed.data);
     report = std::move(fixed.after);
     issues = imageChecksumMismatches(report);
     if (issues.empty()) obs.say("Image checksums repaired");
   }
+  state.seed = imageFlashSeed(m, image, report, o.target.bounds.end);
   state.issues = std::move(issues);
   for (const auto& issue : state.issues) obs.say("WARNING: Image checksum mismatch: " + issue);
   if (!state.issues.empty() && o.allowChecksumMismatch)
@@ -224,7 +330,6 @@ void provisionCommand(const Options& o, const Observer& obs) {
     auto src = base(o, verified, false);
     image = std::move(src.data);
     checkSize(m, image);
-    eeprom.assign(image.begin() + (m.settings - Base), image.end());
   } else {
     require(!o.mcu.empty() && !o.ppm.empty() && !o.eeprom.empty(),
             "Supply --mcu, --ppm and --eeprom images, or --base for an existing image");
@@ -239,28 +344,18 @@ void provisionCommand(const Options& o, const Observer& obs) {
     image.assign(m.size(), 0xFF);
     std::copy(mcu.begin(), mcu.end(), image.begin());
     std::copy(ppm.begin(), ppm.end(), image.begin() + mcu.size());
-    // Some models keep the active EEPROM block at the top of a larger settings
-    // partition (3330/3350/5510/6210/6250/7110) or below a reserved FFS tail
-    // (5210/8855). Accept either a full partition image or the compact NVRAM
-    // block the emulator ships.
-    if (eeprom.size() < partitionBytes) {
-      if (m.board.layout == Layout::ReservedTail && eeprom.size() == 0x10000)
-        eepromStart = m.end() - 0x20000;
-      else
-        eepromStart = m.end() - uint32_t(eeprom.size());
-      require(eepromStart >= m.settings && eepromStart + eeprom.size() <= m.end(),
-              "EEPROM image does not fit the model settings partition");
-    }
-    std::copy(eeprom.begin(), eeprom.end(), image.begin() + (eepromStart - Base));
+    eepromStart = overlaySettings(m, image, eeprom);
   }
-  if (repairCalibration(image, m))
-    obs.say("Calibration checksum " + hex(m.calibCksum) + " " + hex(m.calibStale, 4) + " -> " +
-            hex(m.calibValue, 4));
+  const auto& fields = settingsProfile(m, image);
+  if (&fields != &m) obs.say(std::string("EEPROM record layout  ") + fields.product);
+  if (repairCalibration(image, fields))
+    obs.say("Calibration checksum " + hex(fields.calibCksum) + " " + hex(fields.calibStale, 4) +
+            " -> " + hex(fields.calibValue, 4));
   eeprom.assign(image.begin() + (eepromStart - Base), image.end());
 
-  bool faidKilled = false;
+  ImageReport before;
   try {
-    faidKilled = analyzeImage(m, image).faidCheckKilled;
+    before = analyzeImage(m, image);
   } catch (const Error&) {
     // Unrecognised or partial images can still be provisioned with an explicit seed.
   }
@@ -296,20 +391,12 @@ void provisionCommand(const Options& o, const Observer& obs) {
     std::copy(f.begin(), f.end(), flashCrc.begin());
     haveFlashCrc = true;
   }
-  if (!haveFlashCrc && faidKilled) {
-    flashCrc = KilledFaidFlashSeed;
-    haveFlashCrc = true;
-    obs.say("NokiX kill_faid_check detected: flash seed DEADFA1D");
-  } else if (!haveFlashCrc && m.settings - Base >= 4) {
-    const auto* seed = image.data() + (m.settings - Base) - 4;
-    bool nonzero = false, nonff = true;
-    for (int i = 0; i < 4; ++i) {
-      nonzero |= seed[i] != 0;
-      nonff &= seed[i] != 0xFF;
-    }
-    if (nonzero && nonff) {
-      std::copy(seed, seed + 4, flashCrc.begin());
+  const bool faidKilled = before.faidCheckKilled;
+  if (!haveFlashCrc) {
+    if (auto seed = imageFlashSeed(m, image, before, o.target.bounds.end)) {
+      flashCrc = *seed;
       haveFlashCrc = true;
+      if (faidKilled) obs.say("NokiX kill_faid_check detected: flash seed DEADFA1D");
     }
   }
   if (faidKilled && haveFlashCrc &&
@@ -327,8 +414,9 @@ void provisionCommand(const Options& o, const Observer& obs) {
             "Minted MSID does not match --msid");
   }
   const std::string code = o.seccode.empty() ? "12345" : o.seccode;
-  bakeRom6Identity(eeprom, m, id, code, o.serial);
+  bakeRom6Identity(eeprom, fields, id, code, o.serial, o.originalImei);
   std::copy(eeprom.begin(), eeprom.end(), image.begin() + (eepromStart - Base));
+  refreshEepromChecksums(image, before, eepromStart);
   const auto warning = firmwareWarning(m, image);
   if (!warning.empty()) obs.say(warning);
   saveNew(o.output, image);
@@ -336,101 +424,32 @@ void provisionCommand(const Options& o, const Observer& obs) {
   if (!o.serial.empty()) obs.say("Device serial " + o.serial);
   obs.say("Provisioned image  " + pathText(o.output) + "\nSHA-256 " + hash(image));
 }
-void serviceCommand(const Options& o, const Observer& obs) {
-  const auto& m = selected(o);
-  require(!o.request.port.empty(), "Select a port with --port");
-  require(!emulatorPort(o.request.port), "Service commands need a physical ESP32 bridge");
-  auto port = openPort(o.request.port);
-  const bool charger = o.request.power == Power::Charger;
-  const ServiceBus bus = o.bus == "fbus" ? ServiceBus::Fbus : ServiceBus::Mbus;
-  if (o.powerOffService) {
-    require(bus == ServiceBus::Mbus, "MBUS power down needs --bus mbus");
-    // In charger mode boot the handset on the relay, then release the
-    // charger before sending CE/1D so the power-down is not undone by VCHAR.
-    if (charger) {
-      { BridgeServiceLink boot(*port, true, 4000, ServiceBus::Mbus); }
-      port->pause(1000);
-    }
-    BridgeServiceLink link(*port, false, 0, ServiceBus::Mbus);
-    ServiceOptions options;
-    options.timeoutMs = 1000;
-    auto log = [&](const std::string& line) { obs.say(line); };
-    auto result = runServicePowerDown(link, options, log);
-    obs.say(result.powerDownSent ? "Phone power down sent (MBUS CE/1D)"
-                                 : "No MBUS service reply; phone may already be off.");
-    return;
+std::string targetNotes(const Model& m, const Target& target, View previous, View desired,
+                        const Observer& obs,
+                        std::optional<ProgramRange> selected = {}) {
+  auto text = firmwareWarning(m, desired);
+  auto line = [&](const std::string& value) {
+    if (!text.empty()) text += '\n';
+    text += value;
+  };
+  if (auto warning = settingsLayoutWarning(m, previous, desired); !warning.empty())
+    line(warning);
+  const auto& fields = settingsProfile(m, desired);
+  if (&fields != &m) line(std::string("EEPROM record layout  ") + fields.product);
+  if (&m != &modelOf(m.name))
+    line("WARNING   Fitted NOR " + std::to_string(m.mib) + " MiB  " + range(Base, m.end()) +
+         (m.mib != 4 ? "" : m.invertedA21() ? "  A21 inverted" : "  A21 direct"));
+  if (programScope(target.scope) && (selected || target.bounds.specified())) {
+    const auto area = selected ? *selected : programRange(m, target, desired);
+    line("Selected program range  " + range(area.start, area.end) +
+         (target.bounds.ppm ? "    PPM " + hex(target.bounds.ppm) : ""));
+    if (area.end > m.preserve())
+      line("WARNING   This range extends into the board profile's settings area.");
   }
-  BridgeServiceLink link(*port, charger, charger ? 4000 : 0, bus);
-  if (o.readService) {
-    ServiceOptions options;
-    auto log = [&](const std::string& line) { obs.say(line); };
-    auto result = bus == ServiceBus::Fbus ? readFbusServiceIdentity(link, options, log)
-                                          : readServiceIdentity(link, options, log);
-    obs.say("Phone IMEI " + result.imei15 +
-            (result.originalImei.empty() ? "" : "  Original IMEI " + result.originalImei) +
-            (result.cobba[0] || result.cobba[1] || result.cobba[2] || result.cobba[3]
-                 ? "  COBBA " + encode(View(result.cobba.data(), result.cobba.size())) +
-                       "  MSID " + encode(View(result.msid.data(), result.msid.size())) +
-                       "  Flash CRC " + encode(View(result.flashCrc.data(), result.flashCrc.size()))
-                 : "  MSID unavailable"));
-    return;
-  }
-  std::array<uint8_t, 4> cobba{}, flashCrc{}, msidHash{};
-  bool haveCobba = false, haveFlashCrc = false, haveHash = false;
-  if (!o.msid.empty()) {
-    auto msid = decode(o.msid);
-    require(msid.size() == 13, "MSID must be 13 bytes");
-    decodeMsid(View(msid), flashCrc, cobba, msidHash);
-    haveCobba = haveFlashCrc = haveHash = true;
-  }
-  if (!o.cobba.empty()) {
-    auto c = decode(o.cobba);
-    require(c.size() == 4, "COBBA serial must be four bytes");
-    require(!haveCobba || std::equal(c.begin(), c.end(), cobba.begin()),
-            "COBBA conflicts with --msid");
-    std::copy(c.begin(), c.end(), cobba.begin());
-    haveCobba = true;
-  }
-  if (!o.flashCrc.empty()) {
-    auto f = decode(o.flashCrc);
-    require(f.size() == 4, "Flash CRC field must be four bytes");
-    require(!haveFlashCrc || std::equal(f.begin(), f.end(), flashCrc.begin()),
-            "Flash CRC conflicts with --msid");
-    std::copy(f.begin(), f.end(), flashCrc.begin());
-    haveFlashCrc = true;
-  }
-  std::optional<View> cobbaView, crcView, hashView;
-  if (haveCobba) cobbaView = View(cobba.data(), cobba.size());
-  if (haveFlashCrc) crcView = View(flashCrc.data(), flashCrc.size());
-  if (haveHash) hashView = View(msidHash.data(), msidHash.size());
-  ServiceOptions options;
-  options.verifyOnly = o.verifyOnly;
-  options.writeSimlock = o.simlock;
-  options.resetSettings = o.resetSettings;
-  auto log = [&](const std::string& line) { obs.say(line); };
-  const auto result = bus == ServiceBus::Fbus
-                          ? runFbusServiceProvision(link, m, o.imei, cobbaView, crcView,
-                                                    hashView, options, log)
-                          : runServiceProvision(link, m, o.imei, cobbaView, crcView, hashView,
-                                                options, log);
-  obs.say("Service IMEI " + result.imei15 +
-          (result.originalImei.empty() ? "" : "  Original IMEI " + result.originalImei) +
-          (result.haveMsid
-               ? "  MSID " + encode(View(result.msid.data(), result.msid.size())) +
-                     "  Flash CRC " + encode(View(result.flashCrc.data(), result.flashCrc.size()))
-               : "  MSID unavailable") +
-          (result.resetSent ? "  settings reset sent" : ""));
+  if (!text.empty()) obs.say(text);
+  return text;
 }
-void cobbaCommand(const Options& o, const Observer& obs) {
-  (void)selected(o);
-  require(!o.request.port.empty(), "Select a port with --port");
-  require(!emulatorPort(o.request.port), "HPI COBBA read needs a physical ESP32 bridge");
-  auto port = openPort(o.request.port);
-  Session session(*port, o.request, obs);
-  auto serial = session.cobba();
-  obs.say("COBBA " + encode(View(serial.data(), serial.size())));
-  session.finish();
-}
+
 Review emulatorReview(const Options& o, Session& s, const Observer& obs) {
   auto& m = *s.request.model;
   auto inputs = files(o);
@@ -450,9 +469,9 @@ Review emulatorReview(const Options& o, Session& s, const Observer& obs) {
     target.custom = true;
   auto desired = compose(m, source.data, inputs, target);
   auto checksums = prepareImageChecksums(m, desired, o, obs);
-  auto warning = firmwareWarning(m, desired);
-  if (!warning.empty()) obs.say(warning);
+  auto warning = targetNotes(m, target, source.data, desired, obs);
   if (changesSettings(m, source.data, desired)) {
+    checkTargetIdentity(o, desired, checksums.seed, obs);
     obs.say("WARNING: Replacing EEPROM can destroy the existing handset identity.");
     require(o.request.overwrite, "Use --overwrite-eeprom to approve this change");
   } else if (m.settings)
@@ -461,13 +480,41 @@ Review emulatorReview(const Options& o, Session& s, const Observer& obs) {
   require(o.approval.empty() || o.approval == digest, "Emulator target changed since review");
   require(o.reviewedSource.empty() || o.reviewedSource == hash(source.data),
           "Emulator flash changed since review");
-  auto changes = plan(*c, source.data, desired, m.settings, 0, FlashMap::Linear);
+  auto changes = plan(*c, source.data, desired, m.settings, 0, m.flashMap(true),
+                      WriteOrder::Ascending);
   obs.say(changes.summary());
   obs.say("Target SHA-256 " + digest);
   return {std::move(source), false, std::move(desired), std::move(changes), std::move(digest),
           std::move(warning), std::move(checksums.issues), checksums.killed};
 }
 }  // namespace
+
+Bytes readBaseImage(const Options& opt) {
+  bool verified = false;
+  return base(opt, verified, false).data;
+}
+
+void reviewSelection(const Options& opt) {
+  const auto& model = selected(opt);
+  if (!model.settings || opt.files.empty() || opt.cobba.empty() || opt.storeRoot.empty()) return;
+  const bool extended = programScope(opt.target.scope) &&
+                        opt.target.bounds.limit(model) > model.settings;
+  if (!extended && opt.target.scope != Scope::Full && opt.target.scope != Scope::Eeprom)
+    return;
+  if (extended && opt.fast) {
+    // A short flat patch can end well before a custom program limit.
+    // Reuse the exact write span, including any sector reconstruction.
+    fastReview(opt, {});
+    return;
+  }
+  // Inspect a newly selected candidate offline. A safe write will check the
+  // exact assembled target again against its verified base before confirmation.
+  auto source = opt.source.empty() ? Bytes(model.size(), 0xff) : readBaseImage(opt);
+  auto target = compose(model, source, files(opt), opt.target);
+  const auto checksums = prepareImageChecksums(model, target, opt, {});
+  if (opt.fast || (!extended && opt.source.empty()) || changesSettings(model, source, target))
+    checkTargetIdentity(opt, target, checksums.seed, {});
+}
 
 Review review(const Options& o, const Observer& obs, bool physical) {
   if (o.command == "emu-flash") {
@@ -482,8 +529,9 @@ Review review(const Options& o, const Observer& obs, bool physical) {
   obs.checkpoint();
   auto target = compose(m, source.data, files(o), o.target);
   auto checksums = prepareImageChecksums(m, target, o, obs);
-  auto warning = firmwareWarning(m, target);
-  if (!warning.empty()) obs.say(warning);
+  if (changesSettings(m, source.data, target))
+    checkTargetIdentity(o, target, checksums.seed, obs, o.command != "verify");
+  auto warning = targetNotes(m, o.target, source.data, target, obs);
   auto& chip = *source.chip;
   if (physical) {
     liveAllowed(source);
@@ -496,7 +544,8 @@ Review review(const Options& o, const Observer& obs, bool physical) {
       require(o.request.overwrite, "Pass --overwrite-eeprom to approve replacing EEPROM");
     }
   }
-  auto changes = plan(chip, source.data, target, m.settings, 0, m.flashMap(source.emulated));
+  auto changes = plan(chip, source.data, target, m.settings, 0, m.flashMap(source.emulated),
+                      writeOrder(source.emulated));
   auto digest = hash(target);
   obs.say(std::string(m.name) + " " + m.product + "  " + chip.name + "  " + hex(chip.id, 8) +
           (verified     ? "  Verified pair"
@@ -543,7 +592,8 @@ FastReview fastReview(const Options& o, const Observer& obs, const Chip* knownCh
   uint32_t end = target.end;
   if (target.scope == Scope::Range) {
     require(inputs.size() == 1 && !inputs.empty(), "Select a raw image for this range");
-    require(target.start >= Base && inputs[0].size() <= m.end() - target.start,
+    require(target.start >= Base && target.start < m.end() &&
+                inputs[0].size() <= m.end() - target.start,
             "Raw range exceeds flash capacity");
     end = target.start + uint32_t(inputs[0].size());
   }
@@ -558,9 +608,25 @@ FastReview fastReview(const Options& o, const Observer& obs, const Chip* knownCh
     else
       desired = compose(m, placeholder, inputs, target);
   }
-  auto checksums = prepareImageChecksums(m, desired, o, obs);
-  auto warning = firmwareWarning(m, desired);
-  if (!warning.empty()) obs.say(warning);
+  std::optional<ProgramRange> selected;
+  if (programScope(target.scope) && (target.bounds.specified() || target.custom)) {
+    auto area = programRange(m, target, src.have ? src.data : desired);
+    target.start = area.start;
+    end = area.end;
+    if (target.custom && inputs.size() == 1 && inputs[0].size() < area.size())
+      end = area.start + uint32_t(inputs[0].size());
+    if (target.custom && inputs.size() == 2 && !src.have)
+      require(inputs[0].size() == target.bounds.ppm - area.start &&
+                  inputs[1].size() == area.end - target.bounds.ppm,
+              "Fast write needs a Base to preserve gaps between flat MCU and PPM files");
+    selected = ProgramRange{area.start, end};
+  }
+  const bool touchesSettings = scopeTouchesSettings(m, target.scope, target.start, end);
+  if (o.recovery)
+    obs.say("Recovery write: no verified baseline; full readback verification required");
+  auto checksums = prepareImageChecksums(m, desired, o, obs, selected);
+  if (touchesSettings) checkTargetIdentity(o, desired, checksums.seed, obs);
+  auto warning = targetNotes(m, target, src.have ? View(src.data) : View{}, desired, obs, selected);
   const bool emulated = emulatorPort(o.request.port);
   auto changes =
       fastPlan(m, *chip, desired, target.scope, target.start, end, src.have, emulated);
@@ -573,11 +639,13 @@ FastReview fastReview(const Options& o, const Observer& obs, const Chip* knownCh
   obs.say("Fast write  no pre-read / no pre-flash backup");
   obs.say(src.path.empty() ? "Backup  none (failure keeps journal and recovery hint)"
                            : "Backup  " + pathText(src.path));
+  const bool partial = !src.have && !changes.coversFlash(m);
   obs.say(std::string("Verify  ") +
-          (o.verify ? "full readback after loader block CRCs"
-                    : "loader block CRCs only (no wire readback)"));
+          (!o.verify ? "loader block CRCs only (no wire readback)"
+           : partial ? "full readback, compare written sectors only"
+                     : "full readback after loader block CRCs"));
   obs.say(changes.summary());
-  obs.say("Target SHA-256 " + digest);
+  obs.say((partial ? "Plan SHA-256 " : "Target SHA-256 ") + digest);
   FastReview r;
   r.model = &m;
   r.chip = chip;
@@ -587,48 +655,164 @@ FastReview fastReview(const Options& o, const Observer& obs, const Chip* knownCh
   r.warning = std::move(warning);
   r.backupPath = src.path;
   r.backupDigest = src.digest;
+  r.start = target.start;
   r.end = end;
-  r.haveBackup = src.have;
-  r.touchesSettings = scopeTouchesSettings(m, target.scope, target.start, end);
+  r.touchesSettings = touchesSettings;
   r.emulated = emulatorPort(o.request.port);
   r.checksumIssues = std::move(checksums.issues);
   r.checksumKilled = checksums.killed;
   return r;
 }
-void run(Options o, const Observer& obs) {
+std::string storePrewriteData(const Options& o, const Model& m, View data,
+                              std::string_view trust, const std::string& source,
+                              const Observer& obs) {
+  if (o.storeRoot.empty() || o.cobba.empty() || data.size() != m.size()) return {};
+  try {
+    Store store(o.storeRoot);
+    if (!store.initialized()) return {};
+    auto owner = normalizeCobba(o.cobba);
+    if (!store.boardExists(owner)) return {};
+    auto id = recordPrewriteSnapshot(store, owner, m, data, trust, source,
+                                     std::string("pre-write baseline before ") +
+                                         (o.recovery ? "recovery" : "flash") + " write");
+    obs.say("Recorded pre-write snapshot " + id + " under board " + owner);
+    return id;
+  } catch (const Error& e) {
+    obs.say(std::string("WARNING: Could not record pre-write snapshot: ") + e.what());
+    return {};
+  }
+}
+std::string storePrewriteBackup(const Options& o, const Model& m, const fs::path& backupPath,
+                                const std::optional<Digest>& backupDigest,
+                                const Observer& obs) {
+  if (o.storeRoot.empty() || o.cobba.empty() || backupPath.empty()) return {};
+  std::error_code ec;
+  if (fs::is_directory(backupPath) && fs::is_regular_file(backupPath / "pair.txt")) {
+    try {
+      auto pair = readPair(backupPath);
+      if (pair.model == &m)
+        return storePrewriteData(o, m, pair.data, "verified-pair", pathText(backupPath), obs);
+    } catch (const Error&) {
+    }
+  }
+  if (fs::is_regular_file(backupPath) && fs::file_size(backupPath, ec) == m.size()) {
+    try {
+      auto data = readFile(backupPath, m.size());
+      if (!backupDigest || sha(data) == *backupDigest)
+        return storePrewriteData(o, m, data, "single-read", pathText(backupPath), obs);
+    } catch (const Error&) {
+    }
+  }
+  return {};
+}
+CommandResult finishFlash(const Options& o, const Observer& obs, Session& session,
+                          WriteRecord& write, const std::string& warning) {
+  CommandResult result{write.verification};
+  if (o.storeRoot.empty() || o.cobba.empty()) return result;
+  try {
+    Store store(o.storeRoot);
+    if (!store.initialized()) return result;
+    const auto owner = normalizeCobba(o.cobba);
+    if (!store.boardExists(owner)) return result;
+    if (!o.files.empty()) write.targetPath = pathText(o.files.front());
+    if (o.verify) write.readback = session.request.result;
+    write.journal = session.request.result;
+    write.journal += ".write.log";
+    write.recipe = o.recipe;
+    write.programEnd = o.target.bounds.end;
+    write.allowIdentityChange = o.allowIdentityChange;
+    if (!warning.empty()) write.warnings.push_back(warning);
+    write.chip = findChip(session.id.chip);
+    write.asic = session.id.asic;
+    write.emulated = session.link.emulated();
+    const auto snapshot = recordWriteResult(store, owner, *session.request.model, write);
+    result.stored = true;
+    // Promote only this operation's fully checked readback. Looking up the
+    // latest snapshot can pick up an unrelated import or a previous write.
+    if (write.verification == WriteVerification::Full && !snapshot.empty())
+      result.capturedBase = boardSnapshotReference(owner, snapshot);
+    obs.say("Recorded write event under board " + owner);
+  } catch (const Error& e) {
+    obs.say(std::string("WARNING: Could not record write in store: ") + e.what());
+  }
+  return result;
+}
+
+CommandResult writeFast(const Options& o, const Observer& obs, Session& session,
+                        const FastReview& review) {
+  WriteRecord write;
+  write.mode = o.recovery ? "recovery" : "fast";
+  write.targetSha = review.digest;
+  write.backupPath = pathText(review.backupPath);
+  if (review.backupDigest) write.backupDigest = encode(*review.backupDigest);
+  write.prewriteSnapshot = storePrewriteBackup(o, *review.model, review.backupPath,
+                                               review.backupDigest, obs);
+  write.verification = session.fastWrite(review.desired, o.target.scope, review.start, review.end,
+                                          review.digest, review.backupPath, review.backupDigest);
+  return finishFlash(o, obs, session, write, review.warning);
+}
+
+CommandResult run(Options o, const Observer& obs) {
   const auto& cmd = o.command;
   obs.checkpoint();
-#ifndef _WIN32
-  if (cmd == "bridge") return passthrough(o, obs);
-#endif
-  if (cmd == "eeprom") return eepromCommand(o, obs);
-  if (cmd == "image") return imageCommand(o, obs);
-  if (cmd == "knk") return knkCommand(o, obs);
+  if (cmd == "bridge") {
+    passthrough(o, obs);
+    return {};
+  }
+  if (!o.cobba.empty() && (cmd == "backup" || cmd == "read" || cmd == "verify" ||
+                           cmd == "write" || cmd == "preflight" || cmd == "eeprom"))
+    o.request.expectedCobba = lower(normalizeCobba(o.cobba));
+  if (cmd == "eeprom") {
+    if (o.eepromAction == "view" || o.eepromAction == "diff" || o.eepromAction == "edit") {
+      viewerCommand(o, obs, true);
+      return {};
+    }
+    return eepromCommand(o, obs);
+  }
+  if (cmd == "image") {
+    if (o.imageAction == "view" || o.imageAction == "diff" || o.imageAction == "edit") {
+      viewerCommand(o, obs, false);
+      return {};
+    }
+    imageCommand(o, obs);
+    return {};
+  }
+  if (cmd == "knk") {
+    knkCommand(o, obs);
+    return {};
+  }
   if (cmd == "provision") {
     provisionCommand(o, obs);
-    return;
+    return {};
   }
   if (cmd == "service") {
     serviceCommand(o, obs);
-    return;
+    return {};
+  }
+  if (cmd == "store" || cmd == "board" || cmd == "library") {
+    storeCommand(o, obs);
+    return {};
   }
   if (cmd == "cobba") {
     cobbaCommand(o, obs);
-    return;
+    return {};
   }
   if (cmd == "help") {
     obs.say(help());
-    return;
+    return {};
   }
   if (cmd == "version") {
     obs.say(Version);
-    return;
+    return {};
   }
   if (cmd == "models") {
     for (const auto& m : models) obs.say(describe(m, o.detailed));
-    return;
+    return {};
   }
-  if (cmd == "layout") return showLayout(o, obs);
+  if (cmd == "layout") {
+    showLayout(o, obs);
+    return {};
+  }
   if (cmd == "chips") {
     for (const auto& c : chips) {
       const std::string cap = c.kib ? std::to_string(c.kib) + " KiB"
@@ -643,13 +827,13 @@ void run(Options o, const Observer& obs) {
       }
       obs.say(line);
     }
-    return;
+    return {};
   }
   if (cmd == "ports") {
     auto v = ports();
     for (auto& name : v) obs.say(name);
     if (v.empty()) obs.say("No USB serial ports found");
-    return;
+    return {};
   }
   if (cmd == "inspect") {
     require(!o.files.empty(), "Select at least one image");
@@ -675,7 +859,7 @@ void run(Options o, const Observer& obs) {
       obs.say(std::string(o.packageCode.empty() ? "" : "Selected records ") + "SHA-256 " +
               hash(data));
     }
-    return;
+    return {};
   }
   if (cmd == "fiasco") {
     require(o.files.size() == 1, "Supply a FIASCO release file or folder");
@@ -685,7 +869,7 @@ void run(Options o, const Observer& obs) {
             quantity(found.packages.size(), "compatible package"));
     require(!found.packages.empty(), "No compatible FIASCO packages in this folder");
     for (const auto& pkg : found.packages) obs.say(pkg.summary());
-    return;
+    return {};
   }
   if (cmd == "compare") {
     require(o.files.size() == 2, "Select exactly two files to compare");
@@ -693,32 +877,43 @@ void run(Options o, const Observer& obs) {
     obs.say("A  " + hash(data[0]) + "\nB  " + hash(data[1]));
     identical(data[0], data[1]);
     obs.say("Byte-identical");
-    return;
+    return {};
   }
   if (cmd == "audit") {
     require(!o.source.empty(), "Select the verified backup directory");
+    const bool boardRef = isBoardSnapshotReference(o.source);
     const auto folder = pairDir(o.source);
-    auto pair = readPair(folder);
+    Pair pair;
+    if (boardRef) {
+      bool verified = false;
+      pair = resolveBoardSnapshotPair(o, o.source, true, verified);
+    } else {
+      require(fs::is_regular_file(folder / "pair.txt"),
+              "Folder is not a verified backup pair (missing pair.txt): " + pathText(folder));
+      pair = readPair(folder);
+    }
     if (!o.files.empty()) {
       const auto& file = o.files.front();
-      require(!fs::equivalent(file, folder / "A.fls") && !fs::equivalent(file, folder / "B.fls"),
-              "Use a separate readback file");
+      if (!boardRef)
+        require(!fs::equivalent(file, folder / "A.fls") && !fs::equivalent(file, folder / "B.fls"),
+                "Use a separate readback file");
       auditReadback(file, pair);
     }
     obs.say(std::string(pair.model->name) + "  " + pair.chip->name +
             (o.files.empty() ? "  A and B" : "  A, B and readback") +
             " match all page records\nSHA-256 " + hash(pair.data));
-    return;
+    return {};
   }
   if (cmd == "split") {
     fresh(o.output);
     require(o.files.size() == 1, "Select one full image");
     auto& m = selected(o);
     auto data = readFile(o.files[0], m.size());
-    uint32_t boundary = o.target.start ? o.target.start : ppmStart(m, data);
-    split(m, data, o.output, boundary);
+    uint32_t boundary = o.target.start ? o.target.start : o.target.bounds.ppm;
+    if (!boundary) boundary = ppmStart(m, data);
+    split(m, data, o.output, boundary, o.target.bounds);
     obs.say("PPM " + hex(boundary) + "  Split into " + pathText(o.output));
-    return;
+    return {};
   }
   if (cmd == "assemble" || cmd == "join") {
     fresh(o.output);
@@ -728,15 +923,28 @@ void run(Options o, const Observer& obs) {
     if (cmd == "assemble")
       output = assemble(m, parts);
     else {
-      require(parts.size() == (m.settings ? 3 : 2),
-              "Supply MCU, PPM and any separate settings file, in that order");
-      require(parts[0].size() + parts[1].size() == m.preserve() - Base,
-              "MCU + PPM length does not match this model");
+      const auto& bounds = o.target.bounds;
+      bounds.validate(m);
+      const size_t first = bounds.first() != Base;
+      const size_t tail = bounds.limit(m) != m.end();
+      require(parts.size() == first + 2 + tail,
+              "Select the split files in order (optional prefix, MCU, PPM, optional settings)");
+      require(!first || parts.front().size() == bounds.first() - Base,
+              "Prefix length differs from the selected MCU start");
+      require(!bounds.ppm || parts[first].size() == bounds.ppm - bounds.first(),
+              "MCU length differs from the selected PPM start");
+      require(parts[first].size() + parts[first + 1].size() == bounds.limit(m) - bounds.first(),
+              "MCU + PPM length differs from the selected program area");
       for (const auto& part : parts) append(output, part);
       checkSize(m, output);
     }
     saved(o.output, output, obs);
-    return;
+    return {};
+  }
+  if (cmd == "plan" && o.fast) {
+    auto r = fastReview(o, obs);
+    acknowledgeChecksums(r.checksumIssues, o, "plan");
+    return {};
   }
   if (cmd == "plan" || cmd == "simulate") {
     if (!o.output.empty()) fresh(o.output);
@@ -755,10 +963,11 @@ void run(Options o, const Observer& obs) {
       obs.say("Offline erase, program and byte comparison passed");
       if (!o.output.empty()) saved(o.output, image, obs);
     }
-    return;
+    return {};
   }
   auto& req = o.request;
   req.verifyFull = o.verify;
+  req.recovery = o.recovery;
   req.arbitrary =
       o.target.custom || o.target.scope == Scope::Range || o.target.scope == Scope::Erase;
   if (cmd == "emu-flash" || cmd == "emu-run") {
@@ -767,7 +976,7 @@ void run(Options o, const Observer& obs) {
     Session s(*link, req, obs);
     if (cmd == "emu-run") {
       s.resume();
-      return;
+      return {};
     }
     auto& m = *s.request.model;
     auto file = o.output.empty() ? fs::path("dct3-output") /
@@ -794,13 +1003,11 @@ void run(Options o, const Observer& obs) {
         obs.say("WARNING: Fast write overwrites EEPROM. This can destroy phone identity.");
         require(req.overwrite, "Use --overwrite-eeprom to approve this change");
       }
-      s.fastWrite(r.desired, o.target.scope, o.target.start, r.end, r.digest, r.backupPath,
-                  r.backupDigest);
+      auto result = writeFast(o, obs, s, r);
       if (o.verify) obs.say("Readback  " + pathText(file));
       if (!o.stay) s.resume();
-      return;
+      return result;
     }
-    fresh(file);
     auto original = file;
     original += ".before";
     fresh(original);
@@ -813,16 +1020,20 @@ void run(Options o, const Observer& obs) {
     auto r = emulatorReview(o, s, obs);
     acknowledgeChecksums(r.checksumIssues, o, "emu-flash");
     saved(original, r.source.data, obs);
-    s.restore(r.source, r.desired, o.target.scope, r.digest, false);
-    obs.say("Readback  " + pathText(file));
+    WriteRecord write;
+    write.mode = "safe";
+    write.prewriteSnapshot = storePrewriteData(o, m, r.source.data,
+                                               r.verified ? "verified-pair" : "single-read",
+                                               "emulator-before-write", obs);
+    write.targetSha = s.restore(r.source, r.desired, o.target.scope, r.digest, false, 0, {},
+                                o.target.bounds);
+    write.verification = o.verify ? WriteVerification::Full : WriteVerification::LoaderCrc;
+    auto result = finishFlash(o, obs, s, write, r.warning);
+    if (o.verify) obs.say("Readback  " + pathText(file));
     if (!o.stay) s.resume();
-    return;
+    return result;
   }
-  if (req.port == "auto") {
-    auto p = ports();
-    require(p.size() == 1, "Select one serial port explicitly");
-    req.port = p[0];
-  }
+  req.port = resolvePort(req.port);
   require(!req.port.empty(), "Select a port with --port");
   // A local HELLO returns the board without starting the guest. Keep
   // the same connection through validation and execution. USB still
@@ -845,7 +1056,7 @@ void run(Options o, const Observer& obs) {
   Bytes verify;
   std::vector<Span> verifySpans;
   if (cmd == "pulse")
-    require(!emulatorPort(req.port) && req.power == Power::Charger && o.pulseMs >= 100 &&
+    require(!emulatorPort(req.port) && usesRelay(req.power) && o.pulseMs >= 100 &&
                 o.pulseMs <= 10000,
             "Physical charger pulse needs --ms 100..10000");
   else if (cmd != "status") {
@@ -918,31 +1129,53 @@ void run(Options o, const Observer& obs) {
   else
     session->request = req;
   auto& s = *session;
-  if (cmd == "status") return;
+  if (cmd == "status") return {};
   if (cmd == "pulse") {
     s.pulse(o.pulseMs);
-    return;
+    return {};
   }
   if (cmd == "id") {
     s.identify();
-    return;
+    s.finish();
+    return {};
   }
   if (cmd == "backup") {
     s.backup();
-    return;
+    return recordCapture(o, s.connectedCobba(), obs);
   }
   if (preflight) {
     s.restore(*preflight, preflight->data, Scope::Program, "", true);
-    return;
+    return {};
   }
-  if (fastWriting) {
-    s.fastWrite(fastWriting->desired, o.target.scope, o.target.start, fastWriting->end,
-                fastWriting->digest, fastWriting->backupPath, fastWriting->backupDigest);
-    return;
-  }
+  if (fastWriting) return writeFast(o, obs, s, *fastWriting);
   if (writing) {
-    s.restore(writing->source, writing->desired, o.target.scope, o.approval, false);
-    return;
+    WriteRecord write;
+    write.mode = "safe";
+    auto recordLive = [&](View before, View applied) {
+      const auto& model = *writing->source.model;
+      // EEPROM-only writes retain the live program. A newer firmware or
+      // settings revision may have changed which bytes will be overwritten.
+      if (changesSettings(model, before, applied) && (!o.cobba.empty() || !o.imei.empty())) {
+        const auto seed = readImageFlashSeed(model, applied, o.target.bounds.end);
+        try {
+          checkTargetIdentity(o, applied, seed, obs);
+        } catch (const IdentityMismatch& e) {
+          if (o.target.scope != Scope::Eeprom) throw;
+          throw Error("The live firmware and selected EEPROM no longer match. No sectors "
+                      "written. Make a new backup and review the EEPROM against that Base. " +
+                      e.review.detail);
+        }
+      }
+      const bool matches = std::equal(before.begin(), before.end(), writing->source.data.begin());
+      write.prewriteSnapshot = storePrewriteData(
+          o, *writing->source.model, before,
+          matches && writing->verified ? "verified-pair" : "single-read",
+          matches ? pathText(o.source) : "live-before-write", obs);
+    };
+    write.targetSha = s.restore(writing->source, writing->desired, o.target.scope, o.approval,
+                                false, 0, recordLive, o.target.bounds);
+    write.verification = o.verify ? WriteVerification::Full : WriteVerification::LoaderCrc;
+    return finishFlash(o, obs, s, write, writing->warning);
   }
   if (!verifySpans.empty()) {
     for (const auto& span : verifySpans) {
@@ -953,16 +1186,18 @@ void run(Options o, const Observer& obs) {
     }
     s.finish();
     obs.say("Phone matches all addressed FIASCO data");
-    return;
+    return {};
   }
   auto data = s.capture(req.start, req.end, false, cmd == "read" ? "Reading" : "Verifying",
                         cmd == "read" ? LCD_READ : LCD_VERIFY);
   s.finish();
-  if (cmd == "read")
+  if (cmd == "read") {
     saved(o.output, data, obs);
-  else {
+    return recordCapture(o, s.connectedCobba(), obs);
+  } else {
     identical(data, verify, req.start);
     obs.say("Phone matches " + range(req.start, req.end) + "  SHA-256 " + hash(data));
   }
+  return {};
 }
 }  // namespace dct3

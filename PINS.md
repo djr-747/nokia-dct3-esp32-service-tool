@@ -7,12 +7,22 @@ The bench cable connects the ESP32 directly to the phone. It worked on the teste
 | GND | Black, phone GND and relay logic GND | Common return |
 | GPIO25 | Red MBUS | Open-drain flash clock. Sinks or releases the line. |
 | GPIO27 | Joined to GPIO25 and red MBUS | Input that samples the clock node |
-| GPIO18 | White, phone FBUS_RX | Open-drain with internal pull-up for flashing. Push-pull UART output for FBUS service. |
-| GPIO19 | Blue, phone FBUS_TX | Input for phone acknowledgements and data |
-| GPIO21 | Relay IN2 | Active-high control. Switches the low-voltage charger positive lead through COM2/NO2 |
-| GPIO22 | Unconnected | Reserved. No battery relay is installed. |
+| GPIO18 | White, phone FBUS_RX | Open-drain with internal pull-up for flashing. Push-pull TX for FBUS service. RX in 5510 DSP mode. |
+| GPIO19 | Blue, phone FBUS_TX | Input for phone acknowledgements and data. Push-pull TX in 5510 DSP mode. |
+| GPIO21 | Relay control | Active high. Switches the charger. In Dual relay, the same control also switches a separate battery contact. |
+| GPIO22 | Unconnected | Reserved. No separate battery control signal is used. |
 
 The cable colours describe this harness only. Older notes and sketches assigned white and blue the other way around. Check continuity and handset signal direction before connecting a different cable.
+
+## Nokia 5510 music DSP
+
+Choose **5510 music DSP** in Serial passthrough only with the 5510 music
+service connection. This reverses the two ESP32 UART directions in firmware.
+Leave the cable in its normal orientation. A second swap in the cable cancels
+the first. Check that the interface allows GPIO19 to drive the phone and GPIO18
+to receive. A fixed-direction level translator wired for ordinary FBUS cannot
+do this. The same push-pull level precautions below apply to GPIO19 in this mode.
+Stop passthrough before changing connections.
 
 ## Logic levels
 
@@ -26,9 +36,11 @@ For a permanent cable, use a power-off-safe level translator between the ESP32's
 
 ## Power switching
 
-Use an active-high relay board for automatic retries. Connect the charger return continuously. Put COM2 and NO2 in series with the low-voltage positive lead only. The common signal ground bypasses a relay in the return lead. Remove the battery for a cold start under charger control. Check relay contact closure and charger polarity before connecting the handset. GPIO21 reports only the logic state.
+Use an active-high relay board for automatic retries. Connect the charger return continuously. Put COM2 and NO2 in series with the low-voltage positive lead only. The common signal ground bypasses a relay in the return lead. Select **Battery + relay** with a charged battery fitted or **Relay only** with the battery removed. Both run the flash and I²C loaders. Use the battery for continuous MBUS and FBUS service. Check relay contact closure and charger polarity before connecting the handset. GPIO21 reports only the logic state.
 
-For manual starts, leave GPIO21 unconnected, disconnect the charger and fit a charged battery. Switch the phone off. Select **Power button** and press the button briefly at `ARMED`. At `WAIT`, switch the phone off or reseat the battery.
+In **Dual relay**, the bench has separate battery and charger contacts controlled together. GPIO21 high connects both supplies. GPIO21 low disconnects both. The software cannot sense the contact positions. Select this setup only when the bench is wired that way. The two supplies must remain electrically separate.
+
+For manual starts, disconnect the charger and power the phone from a charged battery independently of the relay. Select **Battery + button**. For the flash loader, switch off and press the button briefly at `ARMED`. At `WAIT`, switch off or reseat the battery. For MBUS or FBUS, switch the phone on normally before starting service.
 
 Never put charger voltage on a service pin. The relay controls phone power. The NOR programming supply follows the board circuit. The 6150 needs its UI assembly in place for that supply. External VPP for the 3210 is unsupported.
 

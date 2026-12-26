@@ -302,6 +302,14 @@ void parsePmmBlocks(ParseContext& ctx) {
   }
 }
 
+uint16_t firstEepromSum(View data, const ImageEepromBlock& block) {
+  return sum16Bytes(data, offsetOf(block.range.start) + 0x26, block.checksum1Offset - 0x26 - 1);
+}
+uint16_t secondEepromSum(View data, const ImageEepromBlock& block) {
+  const size_t first = block.checksum1Offset + 2;
+  return uint16_t(sum16Bytes(data, offsetOf(block.range.start) + first,
+                              block.checksum2Offset - first - 1) - block.endSum);
+}
 void parseEepromBlocks(ParseContext& ctx) {
   const auto& starts = ctx.blockStarts;
   const bool nse5 = std::string_view(ctx.model.product) == "NSE-5";
@@ -318,18 +326,14 @@ void parseEepromBlocks(ParseContext& ctx) {
     const size_t len = offsetOf(endExclusive) - off;
     require(len >= size_t(block.checksum2Offset + 2 + 8), "EEPROM block too short");
     block.storedChecksum1 = be16(ctx.image, off + block.checksum1Offset);
-    block.expectedChecksum1 = sum16Bytes(ctx.image, off + 0x26,
-                                         block.checksum1Offset - 0x26 - 1);
+    block.expectedChecksum1 = firstEepromSum(ctx.image, block);
     block.checksum1Ok = block.storedChecksum1 == block.expectedChecksum1;
     if (!block.checksum1Ok)
       ctx.report.issues.push_back("EEPROM block 0x" + hex(start) + " checksum 1 stored " +
                                   hex(block.storedChecksum1, 4) + " expected " +
                                   hex(block.expectedChecksum1, 4));
     block.storedChecksum2 = be16(ctx.image, off + block.checksum2Offset);
-    const size_t sum2Start = block.checksum1Offset + 2;
-    block.expectedChecksum2 = uint16_t(
-        sum16Bytes(ctx.image, off + sum2Start,
-                   block.checksum2Offset - sum2Start - 1) - block.endSum);
+    block.expectedChecksum2 = secondEepromSum(ctx.image, block);
     block.checksum2Ok = block.storedChecksum2 == block.expectedChecksum2;
     if (!block.checksum2Ok)
       ctx.report.issues.push_back("EEPROM block 0x" + hex(start) + " checksum 2 stored " +
@@ -368,6 +372,19 @@ void parseEepromBlocks(ParseContext& ctx) {
 }
 }  // namespace
 
+void refreshEepromChecksums(Bytes& image, const ImageReport& before, uint32_t settingsStart) {
+  // A provision must leave unrelated MCU/PPM/PMM data and pre-existing
+  // mismatches alone. An explicit image repair can handle those separately.
+  for (const auto& block : before.eepromBlocks) {
+    if (block.range.start < settingsStart) continue;
+    const size_t off = offsetOf(block.range.start);
+    if (block.checksum1Ok && be16(image, off + block.checksum1Offset) == block.storedChecksum1)
+      put16(image, off + block.checksum1Offset, firstEepromSum(image, block));
+    if (block.checksum2Ok && be16(image, off + block.checksum2Offset) == block.storedChecksum2)
+      put16(image, off + block.checksum2Offset, secondEepromSum(image, block));
+  }
+}
+
 ImageReport analyzeImage(const Model& model, View image) {
   require(image.size() == model.end() - Base, "Image size must match the selected model");
   ParseContext ctx{model, image, {}, Base + uint32_t(image.size()), {}};
@@ -377,6 +394,33 @@ ImageReport analyzeImage(const Model& model, View image) {
   parsePmmBlocks(ctx);
   parseEepromBlocks(ctx);
   return std::move(ctx.report);
+}
+
+std::optional<std::array<uint8_t, 4>> imageFlashSeed(const Model& model, View image,
+                                                    const ImageReport& report,
+                                                    uint32_t programEnd) {
+  if (report.faidCheckKilled) return KilledFaidFlashSeed;
+  const auto end = report.footerFound ? report.endOfPpm : programEnd ? programEnd : model.settings;
+  if (end < Base + 4 || end - Base > image.size()) return {};
+  const auto bytes = image.subspan(end - Base - 4, 4);
+  if (std::all_of(bytes.begin(), bytes.end(), [](auto b) { return b == 0xff; }) ||
+      std::all_of(bytes.begin(), bytes.end(), [](auto b) { return b == 0; }))
+    return {};
+  std::array<uint8_t, 4> seed{};
+  std::copy(bytes.begin(), bytes.end(), seed.begin());
+  return seed;
+}
+
+std::optional<std::array<uint8_t, 4>> readImageFlashSeed(const Model& model, View image,
+                                                        uint32_t programEnd) {
+  checkSize(model, image);
+  ImageReport report;
+  try {
+    report = analyzeImage(model, image);
+  } catch (const Error&) {
+    // A custom image may have a valid seed without a recognised MCU header.
+  }
+  return imageFlashSeed(model, image, report, programEnd);
 }
 
 std::vector<std::string> imageChecksumMismatches(const ImageReport& report) {
@@ -506,16 +550,13 @@ ImageRepairResult repairImage(const Model& model, View image,
     }
     for (const auto& block : result.before.eepromBlocks) {
       const size_t off = offsetOf(block.range.start);
-      const uint16_t c1 = sum16Bytes(out, off + 0x26, block.checksum1Offset - 0x26 - 1);
+      const uint16_t c1 = firstEepromSum(out, block);
       if (be16(out, off + block.checksum1Offset) != c1) {
         put16(out, off + block.checksum1Offset, c1);
         changed("EEPROM block 0x" + hex(block.range.start) + " checksum 1 updated to " +
                 hex(c1, 4));
       }
-      const size_t c2Start = block.checksum1Offset + 2;
-      const uint16_t c2 = uint16_t(sum16Bytes(out, off + c2Start,
-                                              block.checksum2Offset - c2Start - 1) -
-                                   block.endSum);
+      const uint16_t c2 = secondEepromSum(out, block);
       if (be16(out, off + block.checksum2Offset) != c2) {
         put16(out, off + block.checksum2Offset, c2);
         changed("EEPROM block 0x" + hex(block.range.start) + " checksum 2 updated to " +
@@ -542,12 +583,9 @@ ImageRepairResult repairImage(const Model& model, View image,
     if (eepromMutation) {
       for (const auto& block : result.before.eepromBlocks) {
         const size_t off = offsetOf(block.range.start);
-        const uint16_t c1 = sum16Bytes(out, off + 0x26, block.checksum1Offset - 0x26 - 1);
+        const uint16_t c1 = firstEepromSum(out, block);
         put16(out, off + block.checksum1Offset, c1);
-        const size_t c2Start = block.checksum1Offset + 2;
-        const uint16_t c2 = uint16_t(sum16Bytes(out, off + c2Start,
-                                                block.checksum2Offset - c2Start - 1) -
-                                     block.endSum);
+        const uint16_t c2 = secondEepromSum(out, block);
         put16(out, off + block.checksum2Offset, c2);
       }
     }

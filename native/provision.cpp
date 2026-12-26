@@ -510,6 +510,24 @@ void ckdirRefresh(Bytes& eeprom, uint32_t payload, uint32_t sum) {
     return;
   }
 }
+void refreshIdentityChecksum(Bytes& eeprom, uint32_t payload, StoreABlock& sa) {
+  auto* base = eeprom.data() + payload;
+  uint32_t sum = 0;
+  if (sa.ok) {
+    require(storeASum(sa, 0, Rom6IdentitySecCsumOff, sum), "Cannot sum Store-A identity block");
+  } else {
+    for (uint32_t i = 0; i < Rom6IdentitySecCsumOff; ++i) sum += base[i];
+    sum &= 0xFFFFu;
+  }
+  base[Rom6IdentitySecCsumOff + 0] = uint8_t(sum >> 24);
+  base[Rom6IdentitySecCsumOff + 1] = uint8_t(sum >> 16);
+  base[Rom6IdentitySecCsumOff + 2] = uint8_t(sum >> 8);
+  base[Rom6IdentitySecCsumOff + 3] = uint8_t(sum);
+  if (sa.ok)
+    require(storeAWrite(sa, Rom6IdentitySecCsumOff, base + Rom6IdentitySecCsumOff, 4),
+            "Cannot update the active identity checksum");
+  ckdirRefresh(eeprom, payload, sum);
+}
 }  // namespace
 
 uint8_t algoForModel(const Model& m) {
@@ -590,6 +608,18 @@ void ppmCrc(std::array<uint8_t, 12>& buf) {
   for (size_t i = 0; i < 4; ++i) buf[i] ^= PpmMask[i];
   for (size_t i = 0; i < 4; ++i) buf[4 + i] = uint8_t(buf[i] ^ 0xFF);
   for (size_t i = 8; i < 12; ++i) buf[i] = 0;
+}
+
+std::array<uint8_t, 4> decodeFaidFlashCrc(const Model& m, View record, View cobba) {
+  require(record.size() == 12 && cobba.size() == 4,
+          "FLID/FAID record and COBBA must match the identity layout");
+  auto plain = decodeRecord(record, algoForModel(m), 1, cobba);
+  for (size_t i = 0; i < 4; ++i)
+    require(plain[4 + i] == uint8_t(plain[i] ^ 0xFF) && plain[8 + i] == 0,
+            "FLID/FAID record does not decode with this COBBA");
+  std::array<uint8_t, 4> out{};
+  for (size_t i = 0; i < 4; ++i) out[i] = uint8_t(plain[i] ^ PpmMask[i]);
+  return out;
 }
 
 std::array<uint8_t, 12> encodeRecord(View plain, uint8_t algo, uint8_t mode, View cobba) {
@@ -750,8 +780,105 @@ SecCodeField locateSecCodeField(const Model& m) {
   return {};
 }
 
+Rom6IdentityView inspectRom6Identity(const Model& m, View image) {
+  Rom6IdentityView out;
+  if (!m.settings || image.size() != m.size()) return out;
+  const auto& fields = settingsProfile(m, image);
+  out.originalOffset = rom6OriginalImeiOffset(fields);
+  out.securityOffset = rom6SecurityCodeOffset(fields);
+  const View eeprom = image.subspan(m.settings - Base);
+  uint32_t payload = 0;
+  if (!locateRom6Identity(eeprom, payload)) return out;
+  auto decodeBcd = [](const uint8_t* p, size_t n, std::string& digits) {
+    digits.clear();
+    for (size_t i = 0; i < n; ++i) {
+      const unsigned hi = p[i] >> 4, lo = p[i] & 15;
+      if (hi > 9 || lo > 9) return false;
+      digits.push_back(char('0' + hi));
+      digits.push_back(char('0' + lo));
+    }
+    return !digits.empty();
+  };
+  std::array<uint8_t, 7> bcd{};
+  std::string digits;
+  if (resolveRom6Field(eeprom, payload, 0x0C, bcd.data(), bcd.size()) &&
+      decodeBcd(bcd.data(), bcd.size(), digits)) {
+    const int check = luhnDigit(digits);
+    if (check >= 0) out.imei = digits + char('0' + check);
+  }
+  if (out.originalOffset) {
+    std::array<uint8_t, 8> encoded{};
+    if (resolveRom6Field(eeprom, payload, out.originalOffset, encoded.data(), encoded.size())) {
+      for (auto& b : encoded) b = uint8_t(b ^ 0x65u);
+      if (decodeBcd(encoded.data(), 7, digits)) {
+        const int check = luhnDigit(digits);
+        if (check >= 0) out.originalImei = digits + char('0' + check);
+      }
+    }
+  }
+  {
+    std::array<uint8_t, 9> serial{};
+    if (resolveRom6Field(eeprom, payload, 0x128, serial.data(), serial.size())) {
+      bool ok = true;
+      std::string text;
+      for (uint8_t c : serial) {
+        if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))) {
+          ok = false;
+          break;
+        }
+        text.push_back(char(c));
+      }
+      if (ok) out.serial = text;
+    }
+  }
+  if (!out.imei.empty()) {
+    if (out.securityOffset) {
+      std::array<uint8_t, 4> cipher{};
+      if (resolveRom6Field(eeprom, payload, out.securityOffset, cipher.data(), cipher.size())) {
+        std::array<uint8_t, 4> packed{};
+        for (size_t i = 0; i < 4; ++i)
+          packed[i] = uint8_t(cipher[i] ^ uint8_t(out.imei[11 + i]) ^ SecCodeKey[i]);
+        if (packed[0] == 5) {
+          std::string code;
+          auto push = [&](unsigned v) {
+            if (v > 9 || code.size() >= 5) {
+              code.clear();
+              return;
+            }
+            code.push_back(char('0' + v));
+          };
+          push(packed[1] >> 4);
+          push(packed[1] & 15);
+          push(packed[2] >> 4);
+          push(packed[2] & 15);
+          push(packed[3] >> 4);
+          if (code.size() == 5 && code.front() != '\0') out.seccode = code;
+        }
+      }
+    }
+  }
+  return out;
+}
+
+// A firmware change can leave only the FAID stale. Keep the rest of the
+// handset's identity, security settings, pair slots and calibration intact.
+void updateRom6Faid(Bytes& eeprom, const ProvisionIdentity& identity) {
+  uint32_t payload = 0;
+  constexpr uint16_t off = 0x14;
+  const auto& faid = identity.faid;
+  require(locateRom6Identity(eeprom, payload) &&
+              size_t(payload) + Rom6IdentitySecCsumOff + 4 <= eeprom.size(),
+          "Missing or truncated EEPROM identity block");
+  auto block = storeAOpen(eeprom, payload);
+  std::copy(faid.begin(), faid.end(), eeprom.begin() + payload + off);
+  if (block.ok)
+    require(storeAWrite(block, off, faid.data(), faid.size()), "Cannot update the active FAID");
+  refreshIdentityChecksum(eeprom, payload, block);
+}
+
 void bakeRom6Identity(Bytes& eeprom, const Model& m, const ProvisionIdentity& id,
-                      std::string_view seccode, std::string_view serial) {
+                      std::string_view seccode, std::string_view serial,
+                      std::string_view originalImei) {
   require(m.settings != 0 && m.end() > m.settings,
           "This model has no in-flash EEPROM partition");
   require(!eeprom.empty() && eeprom.size() <= m.end() - m.settings,
@@ -798,7 +925,11 @@ void bakeRom6Identity(Bytes& eeprom, const Model& m, const ProvisionIdentity& id
   std::array<uint8_t, 24> pair{};
   std::copy(id.lock1.begin(), id.lock1.end(), pair.begin());
   std::copy(id.lock2.begin(), id.lock2.end(), pair.begin() + 12);
-  if (std::all_of(base + 0x38, base + 0x110, [](uint8_t b) { return b == 0x00; }) ||
+  if (id.customSimlock) {
+    for (unsigned slot = 0; slot < 10; ++slot)
+      std::copy(id.simlockPairs[slot].begin(), id.simlockPairs[slot].end(),
+                base + 0x20 + slot * 24u);
+  } else if (std::all_of(base + 0x38, base + 0x110, [](uint8_t b) { return b == 0x00; }) ||
       std::all_of(base + 0x38, base + 0x110, [](uint8_t b) { return b == 0xFF; })) {
     provisionVirginPairSlots(base, eeprom.size() - payload, View(pair));
   } else {
@@ -835,9 +966,19 @@ void bakeRom6Identity(Bytes& eeprom, const Model& m, const ProvisionIdentity& id
   if (const OrigImeiField orig = locateOrigImeiField(m)) {
     require(size_t(orig.offset) + 8 <= (sa.ok ? sa.flatLen : eeprom.size() - payload),
             "EEPROM identity block is too short for the original IMEI record");
+    std::string orig14 = id.imei14;
+    if (!originalImei.empty()) {
+      std::string orig15;
+      require(parseImei(originalImei, orig14, orig15),
+              "Original IMEI must be 14 or 15 digits");
+    }
     std::array<uint8_t, 8> encoded{};
-    for (size_t i = 0; i < 7; ++i) encoded[i] = uint8_t(id.imeiBcd[i] ^ 0x65u);
-    const int check = luhnDigit(id.imei14);
+    for (size_t i = 0; i < 7; ++i) {
+      const uint8_t hi = uint8_t(orig14[2 * i] - '0');
+      const uint8_t lo = uint8_t(orig14[2 * i + 1] - '0');
+      encoded[i] = uint8_t(uint8_t((hi << 4) | lo) ^ 0x65u);
+    }
+    const int check = luhnDigit(orig14);
     require(check >= 0, "IMEI must be 14 digits");
     encoded[7] = uint8_t(uint8_t(check << 4) ^ 0x65u);
     std::copy(encoded.begin(), encoded.end(), base + orig.offset);
@@ -880,19 +1021,7 @@ void bakeRom6Identity(Bytes& eeprom, const Model& m, const ProvisionIdentity& id
     require(storeAWrite(sa, field, be, 2),
             "Cannot update Store-A original-IMEI checksum");
   }
-  uint32_t sum = 0;
-  if (sa.ok) {
-    require(storeASum(sa, 0, Rom6IdentitySecCsumOff, sum), "Cannot sum Store-A identity block");
-  } else {
-    for (uint32_t i = 0; i < Rom6IdentitySecCsumOff; ++i) sum += base[i];
-    sum &= 0xFFFFu;
-  }
-  base[Rom6IdentitySecCsumOff + 0] = uint8_t(sum >> 24);
-  base[Rom6IdentitySecCsumOff + 1] = uint8_t(sum >> 16);
-  base[Rom6IdentitySecCsumOff + 2] = uint8_t(sum >> 8);
-  base[Rom6IdentitySecCsumOff + 3] = uint8_t(sum);
-  if (sa.ok) syncResolved(Rom6IdentitySecCsumOff, base + Rom6IdentitySecCsumOff, 4);
-  ckdirRefresh(eeprom, payload, sum);
+  refreshIdentityChecksum(eeprom, payload, sa);
   faidComplete(eeprom, payload, id.imei14);
   if (sa.ok && m.board.layout == Layout::ReservedTail) {
     uint32_t bsum = 0;
@@ -908,14 +1037,24 @@ void bakeRom6Identity(Bytes& eeprom, const Model& m, const ProvisionIdentity& id
 }
 
 void provisionRom6Image(Bytes& image, const Model& m, const ProvisionIdentity& id,
-                        std::string_view seccode, std::string_view serial) {
+                        std::string_view seccode, std::string_view serial,
+                        std::string_view originalImei) {
   checkSize(m, image);
   require(m.settings != 0 && m.end() > m.settings,
           "This model has no in-flash EEPROM partition");
-  repairCalibration(image, m);
+  const auto& fields = settingsProfile(m, image);
+  repairCalibration(image, fields);
   Bytes eeprom(image.begin() + (m.settings - Base), image.end());
-  bakeRom6Identity(eeprom, m, id, seccode, serial);
+  bakeRom6Identity(eeprom, fields, id, seccode, serial, originalImei);
   std::copy(eeprom.begin(), eeprom.end(), image.begin() + (m.settings - Base));
+}
+uint32_t rom6OriginalImeiOffset(const Model& m) {
+  auto field = locateOrigImeiField(m);
+  return field ? field.offset : 0;
+}
+uint32_t rom6SecurityCodeOffset(const Model& m) {
+  auto field = locateSecCodeField(m);
+  return field ? field.offset : 0;
 }
 
 bool repairCalibration(Bytes& image, const Model& m) {

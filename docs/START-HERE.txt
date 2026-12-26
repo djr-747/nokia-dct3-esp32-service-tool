@@ -1,4 +1,4 @@
-Nokia DCT3 service tool 0.2.3
+Nokia DCT3 service tool 0.2.4
 =============================
 
 An ESP32 over USB connects the desktop or command-line tool to the
@@ -27,19 +27,29 @@ Back up a phone
    controls the loader, SRAM layout and power supply. If the firmware
    code differs, check the board and selection before a read or write.
 
-2. Choose how to start the handset. Start with it switched off.
+2. Match Power to the bench. The ESP32 cannot detect the battery.
+   All relay setups use GPIO21 to switch the charger's positive lead.
 
-   Charger relay    Remove the battery. GPIO21 must control a relay
-                    board switching the charger's positive lead. This
-                    mode supports automatic retries after a lost link.
-   Power button     Disconnect the charger. Fit a charged battery.
-                    At WAIT, switch off or reseat the battery. Press
-                    power briefly each time ARMED appears.
+   Battery + relay    Leave a charged battery fitted. The tool requests
+                      MBUS shutdown before flash if the phone is on.
+                      Use --power battery-relay on the CLI (default).
+   Dual relay         GPIO21 switches the battery and charger together.
+                      Both disconnect at the end. Use --power dual-relay.
+   Relay only         Remove the battery. The relay powers all supported
+                      BT2 operations, including NOR and I2C writes.
+                      Use --power relay-only (also --power charger).
+   Battery + button   Disconnect the charger and fit a charged battery.
+                      Start off. At WAIT, switch off or reseat the battery.
+                      At ARMED, press and release the power key briefly.
+                      Use --power button.
 
 3. Press F2 for ID. Check the product and flash chip. Press F4 for
    Backup. This reads the entire NOR twice. Keep the whole directory.
    The progress bar on supported handset LCDs shows the current pass.
-   Wait for the final verification result on the computer.
+   Wait for the final verification result on the computer. A verified
+   backup becomes Base. Open Library (Ctrl+L) and expand Handsets, the
+   phone, then Backups and snapshots. Captures without a COBBA ID are
+   listed in Recovery. The default output folder is dct3-output.
 
 4. On phones with a separate I2C EEPROM, open Phone > External EEPROM
    and select the two-read backup once. It saves A.bin, B.bin and
@@ -50,6 +60,12 @@ Use the command-line --internal-ram option to recover data on supported
 early MAD2 phones if the loader reports a RAM readback failure. There is
 no COBBA ID in this mode. See the source guide in docs/resident.md.
 
+NOR transfers use LZ4 by default in both directions. The loader checks
+for usable SRAM and falls back to raw transfers where needed. Flash has
+separate switches for LZ4 reads and verification, and LZ4 writes. Saved
+settings are kept. Use --no-compress-read and --no-compress-write for raw
+CLI transfers. A fast write still needs --verify for readback.
+
 Write and verify
 ----------------
 Use the station firmware. Keep the verified original backup and review
@@ -58,9 +74,23 @@ identity, calibration and user data. Leave power and the cable connected
 until the operation and verification finish. During a NOR write, Stop
 waits for the current erase block to be rebuilt and checked.
 
+Select the handset in the library before choosing a full FLS or FIASCO
+image. If EEPROM will be replaced, the tool checks IMEI, original IMEI,
+serial and FAID against the saved handset and selected firmware. You can
+provision a copy, update only FAID when appropriate, or choose Use image
+as-is for this review. Keep a verified backup. Choosing a file or an
+identity never starts programming. Check the final confirmation.
+
 Normal writes compare the live phone with the backup first. Fast skips
 that check and the initial backup. The loader still checks each block.
-Select Verify to add a full readback to a fast write.
+Select Verify for wire readback. With no Base and a partial Fast write,
+the tool compares every programmed sector and saves the full capture.
+
+Use Flash > Flash layout for a replacement NOR chip or for custom MCU
+and PPM addresses. Select the actual board and fitted capacity. Check
+the A21 wiring on 4 MiB boards. Enter CPU addresses in hexadecimal.
+The final program byte is inclusive. Review Plan and Simulate offline.
+A different firmware label is allowed when the image fits.
 
 External EEPROM > Restore saves the existing data, writes the requested
 image and checks every byte. Select the backup directory to retain its
@@ -68,8 +98,23 @@ handset check. A raw file has no handset association.
 
 Other operations
 ----------------
-For live MBUS or FBUS service, power up the phone normally and choose
-Phone > Service / identity. For offline provisioning, use Flash >
+For MBUS or FBUS, choose Phone > Service / identity. Battery + relay
+keeps the charger on during service. Dual relay keeps both supplies
+connected until the session ends. With Battery + button, switch on
+normally first. Relay only may give just a short service window.
+After a failed read, Retry uses the battery and repeats only the read.
+
+Use F8 for Serial passthrough. Choose FBUS, MBUS or 5510 Music DSP.
+Start opens the client port. Close the client connection before Stop.
+On Windows, open the other end of a virtual COM pair in the client.
+The 5510 DSP option requires the matching ESP32 firmware, swaps TX
+and RX and leaves the charger off. Check cable direction in PINS.md.
+
+Use Ctrl+L to browse the library. Choose Use handset to change the
+target. Select a bad identity revision and choose Handset > Delete
+identity revision to remove it without deleting any backups.
+
+For offline provisioning, use Flash >
 Provision image with the original handset identity. File > FIASCO
 package opens a DCT3 release file or component directory. Select one
 language and check the receiving board.
@@ -84,6 +129,7 @@ to copy its full text with Ctrl+C. End resumes following new messages.
 Remove handset identifiers before sharing output.
 
 F1 Help   F2 ID   F3 Read   F4 Backup   F5 Plan   F6 Simulate   F7 Verify
+F8 Serial passthrough   Ctrl+L Library
 
 GPL-2.0-or-later. See LICENSE for the licence and warranty terms.
 THIRD-PARTY.txt lists the runtime and library notices for this build.

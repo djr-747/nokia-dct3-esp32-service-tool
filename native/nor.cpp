@@ -22,8 +22,11 @@ bool needsErase(View old, View desired) {
   return false;
 }
 // The erase map sets sector boundaries. Scheduling is independent of A21.
-void scheduleSectors(Plan& plan, uint32_t settings) {
-  // Both planners enumerate sectors in CPU address order. Work down through
+void scheduleSectors(Plan& plan, uint32_t settings, WriteOrder order) {
+  // Both planners walk CPU byte addresses from Base to the end. Keep that
+  // order on the parked emulator, including across a direct A21 wrap.
+  if (order == WriteOrder::Ascending) return;
+  // A physical handset must remain recoverable. Work down through
   // program and then settings. For an NSM-3 journal move this installs the
   // upper copy before retiring the lower one. Leave the vectors until last.
   auto group = [settings](uint32_t address) {
@@ -160,7 +163,7 @@ void Batch::validate(View reply) const {
           "Incomplete batch or readback CRC mismatch");
 }
 Plan plan(const Chip& chip, View current, View target, uint32_t settings, uint32_t refresh,
-          FlashMap map) {
+          FlashMap map, WriteOrder order) {
   require(chip.stationWritable(),
           "This chip has no approved erase geometry");
   require(current.size() == chip.size() && target.size() == chip.size(),
@@ -200,13 +203,13 @@ Plan plan(const Chip& chip, View current, View target, uint32_t settings, uint32
     }
     result.sectors.push_back(std::move(sec));
   }
-  scheduleSectors(result, settings);
+  scheduleSectors(result, settings, order);
   return result;
 }
 bool scopeTouchesSettings(const Model& m, Scope scope, uint32_t start, uint32_t end) {
   if (!m.settings) return false;
   if (scope == Scope::Full || scope == Scope::Eeprom) return true;
-  if (scope == Scope::Program || scope == Scope::Mcu || scope == Scope::Ppm) return false;
+  if (programScope(scope) && !start && !end) return false;
   require(start >= Base && start < end && end <= m.end(), "Invalid flash range");
   return end > m.settings && start < m.end();
 }
@@ -223,18 +226,15 @@ Plan fastPlan(const Model& m, const Chip& chip, View target, Scope scope, uint32
     case Scope::Full:
       break;
     case Scope::Program:
-      hi = m.preserve();
-      break;
     case Scope::Mcu:
-      lo = Base;
-      hi = ppmStart(m, target);
-      require(hi > Base && hi < m.preserve(), "PPM marker outside program area");
+    case Scope::Ppm: {
+      // An explicit range is already resolved against the installed image
+      // during review. A custom program can have no marker at all.
+      auto area = start || end ? ProgramRange{start, end} : programRange(m, {scope}, target);
+      lo = area.start;
+      hi = area.end;
       break;
-    case Scope::Ppm:
-      lo = ppmStart(m, target);
-      hi = m.preserve();
-      require(lo > Base && lo < hi, "PPM marker outside program area");
-      break;
+    }
     case Scope::Eeprom:
       require(m.settings && m.end() > m.settings,
               "This model has no in-flash EEPROM partition");
@@ -280,8 +280,14 @@ Plan fastPlan(const Model& m, const Chip& chip, View target, Scope scope, uint32
     result.sectors.push_back(std::move(sec));
     a = secEnd;
   }
-  scheduleSectors(result, m.settings);
+  scheduleSectors(result, m.settings, writeOrder(emulated));
   return result;
+}
+bool Plan::coversFlash(const Model& model) const {
+  // Both planners visit each physical erase sector at most once.
+  size_t covered = 0;
+  for (const auto& sector : sectors) covered += sector.size;
+  return covered == model.size();
 }
 std::string Plan::summary() const {
   std::ostringstream s;

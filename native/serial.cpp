@@ -4,10 +4,7 @@
 #include <ctime>
 #include <cstring>
 #ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
+#include "com_port.hpp"
 #else
 #include <cerrno>
 #include <fcntl.h>
@@ -84,39 +81,18 @@ std::vector<std::string> ports() {
 }
 #ifdef _WIN32
 class Serial final : public Link {
-  HANDLE port = INVALID_HANDLE_VALUE;
+  ComPort port;
 
  public:
-  explicit Serial(std::string name) {
-    require(name.size() >= 4 && lower(name.substr(0, 3)) == "com" &&
-                name.find_first_not_of("0123456789", 3) == std::string::npos,
-            "Select a Windows COM port");
-    auto device = fromText("\\\\.\\" + name);
-    port = CreateFileW(device.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0,
-                       nullptr);
-    require(port != INVALID_HANDLE_VALUE, "Cannot open " + name + " (busy or disconnected)");
-    DCB d{};
-    d.DCBlength = sizeof d;
-    d.BaudRate = 921600;
-    d.fBinary = TRUE;
-    d.ByteSize = 8;
-    d.Parity = NOPARITY;
-    d.StopBits = ONESTOPBIT;
-    d.fDtrControl = DTR_CONTROL_DISABLE;
-    d.fRtsControl = RTS_CONTROL_DISABLE;
-    COMMTIMEOUTS tm{MAXDWORD, MAXDWORD, 100, 0, 6000};
-    if (!SetCommState(port, &d) || !SetCommTimeouts(port, &tm)) {
-      CloseHandle(port);
-      throw Error("Cannot set 921600 8N1 on " + name);
-    }
-    SetupComm(port, 65536, 32768);
+  explicit Serial(const std::string& name) : port(name) {
+    port.configure(921600, false, {MAXDWORD, MAXDWORD, 100, 0, 6000});
+    SetupComm(port.get(), 65536, 32768);
     pause(650);
-    PurgeComm(port, PURGE_RXCLEAR);
+    PurgeComm(port.get(), PURGE_RXCLEAR);
   }
-  ~Serial() { CloseHandle(port); }
   void write(View d) override {
     DWORD sent = 0;
-    require(WriteFile(port, d.data(), DWORD(d.size()), &sent, nullptr) && sent == d.size(),
+    require(WriteFile(port.get(), d.data(), DWORD(d.size()), &sent, nullptr) && sent == d.size(),
             "Short USB write");
   }
   Bytes read(size_t count, unsigned timeoutMs) override {
@@ -126,7 +102,7 @@ class Serial final : public Link {
     while (done < count) {
       require(Clock::now() < limit, "ESP32 response timeout");
       DWORD n = 0;
-      require(ReadFile(port, d.data() + done, DWORD(count - done), &n, nullptr),
+      require(ReadFile(port.get(), d.data() + done, DWORD(count - done), &n, nullptr),
               "USB disconnected");
       done += n;
     }
@@ -201,8 +177,15 @@ class Serial final : public Link {
   }
 };
 #endif
+std::string resolvePort(const std::string& name) {
+  if (name != "auto") return name;
+  const auto available = ports();
+  require(!available.empty(), "No serial port found. Connect the ESP32 and refresh the port list.");
+  require(available.size() == 1, "Several serial ports found. Select the ESP32 port explicitly.");
+  return available.front();
+}
 std::unique_ptr<Link> openPort(const std::string& name) {
   if (emulatorPort(name)) return connectEmulator(name);
-  return std::make_unique<Serial>(name);
+  return std::make_unique<Serial>(resolvePort(name));
 }
 }  // namespace dct3

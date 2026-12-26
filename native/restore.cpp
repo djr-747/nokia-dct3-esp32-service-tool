@@ -13,7 +13,8 @@ std::vector<Sector> remaining(const Pair& pair, View target, View actual, uint32
   // Replay the approved order. Only a prefix of complete requests may
   // already be on the phone. Any other change, even outside the plan, stops.
   const auto map = pair.model->flashMap(pair.emulated);
-  auto result = plan(*pair.chip, pair.data, target, pair.model->settings, refresh, map);
+  auto result = plan(*pair.chip, pair.data, target, pair.model->settings, refresh, map,
+                     writeOrder(pair.emulated));
   auto expected = pair.data;
   bool pending = false;
   std::vector<Sector> todo;
@@ -102,11 +103,15 @@ void Session::sendJob(unsigned index, const Batch& b, const Digest& next, uint32
   obs.say("Batch " + std::to_string(shown == ~0u ? index : shown) + "  " +
           hex(b.jobs.back().address) + "  CRC OK");
 }
-void Session::saveReadback(View desired, bool powerDown) {
+std::string Session::saveReadback(View desired, std::span<const Sector> written) {
+  // A fast raw write may have deferred SETUP until verification. Capture
+  // its sequence number and the resulting page grouping in the audit.
+  prepareTransfer(NorTransfer::Read);
   beginAudit(true);
-  const auto final = capture(Base, request.model->end(), true, "Verify full flash", LCD_VERIFY);
-  finish(powerDown);
-  evidence("END " + hash(final));
+  const auto final = capture(Base, request.model->end(), true, "Read back full flash", LCD_VERIFY);
+  finish();
+  const auto digest = hash(final);
+  evidence("END " + digest);
   // Keep a complete capture for diagnosis even when a byte differs.
   saveNew(request.result, final);
   auto audit = request.result;
@@ -114,13 +119,27 @@ void Session::saveReadback(View desired, bool powerDown) {
   saveText(audit, transcript);
   transcript.clear();
   identical(final, readFile(request.result));
-  identical(desired, final);
+  if (written.empty()) {
+    identical(desired, final);
+  } else {
+    // There is no baseline for the untouched bytes of a scoped fast write.
+    // Compare every byte in each erased sector, including blank pages.
+    checkSize(*request.model, final);
+    for (const auto& sector : written) {
+      const auto pos = sector.start - Base;
+      identical(desired.subspan(pos, sector.size), View(final).subspan(pos, sector.size),
+                sector.start);
+    }
+  }
+  return digest;
 }
 
-void Session::restore(const Pair& pair, View desired, Scope scope, const std::string& approval,
-                      bool preflight, uint32_t refresh) {
-  require(request.model && std::string_view(request.model->name) == pair.model->name,
-          "Choose the model used for the backups");
+std::string Session::restore(const Pair& pair, View desired, Scope scope,
+                             const std::string& approval, bool preflight, uint32_t refresh,
+                             const std::function<void(View, View)>& beforeWrite,
+                             ProgramBounds bounds) {
+  require(request.model && pair.model && profileKey(*request.model) == profileKey(*pair.model),
+          "Choose the model and fitted NOR configuration used for the backups");
   auto& m = *request.model;
   checkSize(m, desired);
   require(!refresh || (!preflight && scope == Scope::Program && !request.overwrite),
@@ -130,7 +149,7 @@ void Session::restore(const Pair& pair, View desired, Scope scope, const std::st
   require(
       !settings || request.overwrite,
       "WARNING: overwriting EEPROM can destroy the handset identity. Explicit approval required.");
-  const std::string digest = hash(desired);
+  std::string digest = hash(desired);
   require(preflight || approval == digest,
           "Confirm the exact final SHA-256 from Plan before writing");
   require(preflight || (!request.result.empty() && !fs::exists(request.result)),
@@ -138,15 +157,14 @@ void Session::restore(const Pair& pair, View desired, Scope scope, const std::st
   require(!m.vpp() && (link.emulated() || !m.dualBankRisk) && m.config,
           "This profile cannot be programmed by this hardware");
   require(station, "A station firmware build is required. No write attempted.");
-  auto& chip = device(true);
-  if (request.compressRead || request.compressWrite) {
-    ensureTransfer();
-    if (!link.emulated() && !resident) device(true);
-  }
+  if (preflight) obs.say("Writer preflight. Verify only. No erase or programming.");
+  auto& chip = prepareTransfer(NorTransfer::ReadWrite);
   require(chip.id == pair.chip->id, "The connected chip differs from the backup");
   require(!pair.asic || id.asic == pair.asic, "ASIC revision differs from the backup");
   bool original = false;
-  if (settings && m.board.layout == Layout::Journal && scope == Scope::Full) {
+  // Physical recovery installs the upper copy before retiring the lower.
+  // The emulator is parked and has a separate copy of the entire array.
+  if (!pair.emulated && settings && m.board.layout == Layout::Journal && scope == Scope::Full) {
     try {
       protectSettings(m, pair.data, desired, scope);
       original = true;
@@ -156,16 +174,75 @@ void Session::restore(const Pair& pair, View desired, Scope scope, const std::st
   // Re-read the whole live flash. An old pair alone does not prove which
   // handset is attached or that its settings have not changed since backup.
   auto before = capture(Base, m.end(), false, "Check live source", LCD_CHECK);
-  auto todo = remaining(pair, desired, before, refresh);
+  Bytes target(desired.begin(), desired.end());
+  Pair effective = pair;
+  if (programScope(scope) && bounds.specified()) {
+    // Relocated builds may reserve additional bytes at either end of NOR.
+    // Keep those live bytes even when they changed since the two-read Base.
+    bounds.validate(m);
+    auto preserve = [&](size_t first, size_t last) {
+      require(std::equal(target.begin() + first, target.begin() + last, pair.data.begin() + first),
+              "The reviewed image changes bytes outside the selected program area");
+      std::copy(before.begin() + first, before.begin() + last, target.begin() + first);
+      std::copy(before.begin() + first, before.begin() + last, effective.data.begin() + first);
+    };
+    preserve(0, bounds.first() - Base);
+    preserve(bounds.limit(m) - Base, before.size());
+    digest = hash(target);
+  }
+  if (scope == Scope::Full || scope == Scope::Eeprom) {
+    // A target identical to the stored Base can still replace newer handset settings.
+    settings = changesSettings(m, before, target);
+    require(!settings || request.overwrite,
+            "Live EEPROM differs from the reviewed target. Back up the phone and review again "
+            "before replacing its settings.");
+  }
+  if (scope == Scope::Full) {
+    // A full write replaces the complete target image. Plan against the live
+    // read so settings or other sectors that drifted since the backup are
+    // included in the rewrite instead of rejecting the operation.
+    effective.data.assign(before.begin(), before.end());
+  } else if (scope == Scope::Eeprom && m.settings && m.settings > Base) {
+    // EEPROM writes preserve the running MCU/PPM program even when it was
+    // cross-flashed after the stored Base backup. Compare against the live
+    // program and replace only the settings partition from the approved target.
+    auto settingsOffset = size_t(m.settings - Base);
+    if (!std::equal(before.begin(), before.begin() + settingsOffset, target.begin())) {
+      obs.say("Live program differs from Base; preserving the current program for EEPROM write.");
+      effective.data.assign(before.begin(), before.end());
+      std::copy(before.begin(), before.begin() + settingsOffset, target.begin());
+      digest = hash(target);
+    }
+  }
+  // Program/MCU/PPM writes preserve the handset settings. Live settings may
+  // legitimately drift between Backup and Write (clock, counters, user
+  // settings), so keep the live partition in the expected target instead of
+  // rejecting the write or overwriting it with the older backup copy.
+  if (scope != Scope::Full && scope != Scope::Eeprom && !settings &&
+      m.settings && m.settings > Base) {
+    auto settingsOffset = size_t(m.settings - Base);
+    if (!std::equal(target.begin() + settingsOffset, target.end(),
+                    before.begin() + settingsOffset)) {
+      obs.say("Live EEPROM changed since backup; preserving the current handset settings.");
+      std::copy(before.begin() + settingsOffset, before.end(),
+                target.begin() + settingsOffset);
+      std::copy(before.begin() + settingsOffset, before.end(),
+                effective.data.begin() + settingsOffset);
+      digest = hash(target);
+    }
+  }
+  auto todo = remaining(effective, target, before, refresh);
+  const auto liveDigest = hash(before);
   if (!preflight && !todo.empty()) {
     obs.say(quantity(todo.size(), "remaining sector") + " after live comparison");
+    if (beforeWrite) beforeWrite(before, target);
   }
   if (todo.empty() && !preflight) {
-    identical(desired, before);
+    identical(target, before);
     finish();
     saveNew(request.result, before);
     obs.say("Already identical, no erase needed.");
-    return;
+    return digest;
   }
   // Probe only full-size sectors. A bottom-boot chip has small initial blocks.
   const auto firstMain = chip.bottom ? Base + Main : Base;
@@ -176,7 +253,7 @@ void Session::restore(const Pair& pair, View desired, Scope scope, const std::st
         batches.push_back(batch);
         executeOffline(before, chip, batch, m.flashMap(link.emulated()));
       }
-    identical(desired, before);
+    identical(target, before);
   }
   auto digests = chain(batches);
   std::ofstream log;
@@ -186,7 +263,7 @@ void Session::restore(const Pair& pair, View desired, Scope scope, const std::st
     saveText(file, "DCT3-WRITE/2 " + prefix() + " " + hex(chip.id, 8) + "\n" +
                        "mode safe\n" +
                        (refresh ? "exercise " + hex(refresh) + "\n" : "") + now() + " source " +
-                       hash(pair.data) + "\ntarget " + digest + "\nchain " +
+                       liveDigest + "\ntarget " + digest + "\nchain " +
                        encode(digests.front()) + "\n");
     log.open(file, std::ios::app);
     require(bool(log), "Cannot open write journal");
@@ -219,7 +296,7 @@ void Session::restore(const Pair& pair, View desired, Scope scope, const std::st
   if (preflight) {
     finish();
     obs.say("Both VERIFY probes passed. No erase or program issued.");
-    return;
+    return digest;
   }
   unsigned index = 2;
   for (const auto& sec : todo) {
@@ -227,7 +304,7 @@ void Session::restore(const Pair& pair, View desired, Scope scope, const std::st
     if (original && sec.start == 0x3d0000) {
       auto replacement =
           segment(0x3e0000, Main / Page, false, lcdTag(LCD_VERIFY, 0, 1, 1, Main / Page));
-      identical(desired.subspan(0x1e0000, Main), replacement, 0x3e0000);
+      identical(View(target).subspan(0x1e0000, Main), replacement, 0x3e0000);
     }
     obs.say("Program " + range(sec.start, sec.start + sec.size));
     // Stop is deferred until the whole erase block has been reconstructed.
@@ -240,7 +317,7 @@ void Session::restore(const Pair& pair, View desired, Scope scope, const std::st
       auto readback = segment(
           sec.start, sec.size / Page, false,
           lcdTag(LCD_VERIFY, index - 2, index - 2, unsigned(batches.size() - 2), sec.size / Page));
-      identical(desired.subspan(sec.start - Base, sec.size), readback, sec.start);
+      identical(View(target).subspan(sec.start - Base, sec.size), readback, sec.start);
       record("verified " + hex(sec.start) + " " + hash(readback));
       obs.say("Verified " + hex(sec.start) + (resident ? " by readback" : " on a fresh start"));
     } else {
@@ -250,19 +327,20 @@ void Session::restore(const Pair& pair, View desired, Scope scope, const std::st
     }
   }
   if (request.verifyFull) {
-    saveReadback(desired, true);
+    saveReadback(target);
     record("complete " + digest);
     obs.say(std::string(link.emulated() ? "Full emulator" : "Full physical") + " readback matches " +
             digest);
   } else {
-    finish(true);
+    finish();
     record("complete " + digest);
     obs.say("Write complete  " + digest + "  loader CRC verified; full readback skipped");
   }
+  return digest;
 }
-void Session::fastWrite(View desired, Scope scope, uint32_t start, uint32_t end,
-                        const std::string& approval, const fs::path& backupPath,
-                        const std::optional<Digest>& backupDigest) {
+WriteVerification Session::fastWrite(View desired, Scope scope, uint32_t start, uint32_t end,
+                                     const std::string& approval, const fs::path& backupPath,
+                                     const std::optional<Digest>& backupDigest) {
   require(request.model, "Select a phone with --model");
   auto& m = *request.model;
   checkSize(m, desired);
@@ -270,15 +348,11 @@ void Session::fastWrite(View desired, Scope scope, uint32_t start, uint32_t end,
   require(approval == digest, "Confirm the exact final SHA-256 from Plan before writing");
   require(!request.result.empty(), "Choose a new output/journal path");
   require(!fs::exists(request.result), "Output already exists at " + pathText(request.result));
+  require(!request.recovery || request.verifyFull,
+          "Recovery write requires full readback verification");
   payloadStep = 0;
-  auto& chip = device(true);
-  // In fast mode compressed reads are only used by the optional final
-  // readback, after programming. Defer BusC setup for read-only compression
-  // until capture() requests it; compressed writes need setup before jobs.
-  if (request.compressWrite) {
-    ensureTransfer();
-    if (!link.emulated() && !resident) device(true);
-  }
+  // A fast write only needs the read path if verification was selected.
+  auto& chip = prepareTransfer(NorTransfer::Write);
   require(chip.size() == m.size() && chip.end() == m.end(),
           "Unknown or mismatched chip capacity for this fast write");
   const bool settings = scopeTouchesSettings(m, scope, start, end);
@@ -300,7 +374,7 @@ void Session::fastWrite(View desired, Scope scope, uint32_t start, uint32_t end,
   require(!fs::exists(journal), "Write journal already exists at " + pathText(journal));
   saveText(journal,
            "DCT3-WRITE/2 " + prefix() + " " + hex(chip.id, 8) + "\n"
-           "mode fast\n"
+           "mode " + (request.recovery ? "recovery" : "fast") + "\n"
            "backup " + (backupPath.empty() ? std::string("none") : pathText(backupPath)) + "\n"
            "source " + (backupDigest ? encode(View(backupDigest->data(), backupDigest->size()))
                                      : std::string("none")) +
@@ -379,25 +453,32 @@ void Session::fastWrite(View desired, Scope scope, uint32_t start, uint32_t end,
           record(change);
           obs.say(change);
         }
-        restartResident(true);
-        if (request.compressWrite) {
-          ensureTransfer();
-          if (!resident) device(true);
-        }
+        restartResident(NorTransfer::Write);
         bindFrom(resume);
         pos = resume;
       }
     }
     if (request.verifyFull) {
-      saveReadback(desired, true);
+      if (!backupDigest && !plan.coversFlash(m)) {
+        const auto actual = saveReadback(desired, plan.sectors);
+        for (const auto& sector : plan.sectors)
+          record("verified-sector " + hex(sector.start) + " " + hex(sector.size));
+        record("readback " + actual);
+        record("complete " + digest);
+        obs.say("Fast write complete  all written sectors match. Full readback SHA-256 " + actual);
+        return WriteVerification::WrittenSectors;
+      }
+      saveReadback(desired);
       record("verified " + digest);
       record("complete " + digest);
       obs.say("Fast write complete  full readback matches " + digest);
+      return WriteVerification::Full;
     } else {
-      finish(true);
+      finish();
       record("complete " + digest);
       obs.say("Fast write complete  " + digest + "  loader CRC verified " +
               quantity(batches.size(), "batch", "es") + "; no wire readback");
+      return WriteVerification::LoaderCrc;
     }
   } catch (const std::exception& e) {
     try {

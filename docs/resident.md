@@ -68,27 +68,33 @@ frame. The NOR capacity and NOR writer have no part in that operation.
 
 ## Power and timing
 
-With charger power and the battery removed on this rig, GPIO21 closes
-the positive charger lead once. In button mode GPIO21 stays low. The ESP32
-arms PUP, prints `ARMED button` and waits up to 60 s for TX activity.
-`WAIT off` allows 90 s to get back to rest. Each start requires a single press. This path has passed simulated serial tests. Its normal shutdown
-still needs a battery-powered hardware test.
+Choose the [power setup](native.md#power-and-recovery) that matches the
+wiring. A relay start uses the same `charger` station command in all three
+relay setups. GPIO21 high connects the charger and, on **Dual relay**, the
+battery. With **Battery + relay**, MBUS can request shutdown if the phone
+is already running. With **Relay only** or **Dual relay**, both service
+lines must go idle while the relay output is low.
 
-An independent ESP timer cuts charger power and removes the white-line
-bias after 26 s without renewal. The bridge renews only during an active
+With **Battery + button**, GPIO21 stays low. The station allows 90 seconds
+at `WAIT off`. Switch the phone off and leave the charger unplugged. At
+`ARMED button` press and release power once. The ESP32 waits up to 60 seconds
+for TX activity. This procedure has been tested in simulation.
+
+An independent ESP timer releases GPIO21 and the white-line bias after
+26 seconds without renewal. The bridge renews only during an active
 operation. It enforces a two-hour session limit and 32768-command ceiling.
 A failed exchange closes the current session. The host can start another
-one to repeat a failed read segment or rebuild the current sector during
-a fast write. In button mode the bridge cannot remove a fitted battery.
-On a normal close the handset service requests shutdown and the bridge
-checks that the lines have returned to rest. Flashing operations use the
-explicit resident `POWER` command (`v3 close powerdown`), which writes the
-CCONT watchdog register 05 as 0 after the reply so the handset powers off
-(the CTSI/ASIC watchdog I/O 0x03 is left untouched because writing 0 there
-resets the MAD instead of cutting power) even when a battery keeps it alive.
-The station drops the charger relay and waits one second for charger voltage
-to decay before sending the command, then waits for the lines to reach rest. A host disconnect can require a
-manual switch-off on a battery-powered phone.
+one to repeat a failed read segment or rebuild the interrupted sector of
+a fast write.
+
+With switched supplies the host sends `v3 close` so the loader can reply
+before GPIO21 drops. With a permanently connected battery, a normal close
+uses `v3 close powerdown`. The station releases the charger, waits one second
+for the voltage to decay and sends the resident `POWE` command. After its
+reply the loader writes zero to CCONT watchdog register 05. It leaves the
+CTSI/ASIC watchdog I/O 03 alone because writing zero there resets the MAD.
+The station checks for idle lines. A host disconnect may require a manual
+switch-off when the battery stays connected.
 
 The [SRAM service](../firmware/handset/resident.c) writes `31` hex to CTSI
 and CCONT watchdog control during setup and before processing each checked
@@ -325,7 +331,10 @@ port. The other boards still need independent hardware checks.
 
 The ESP32 station advertises `xfer=1` in the `RESIDENT` greeting and keeps
 the low 64 KiB alias for its code, stack and ordinary raw RS01 commands.
-Compression is optional in each direction. The host sends
+The host prefers compression in both directions for NOR transfers.
+A healthy 6150 has a 128 KiB profile and can use the upper bank. When
+the external SRAM is faulty, `--internal-ram` recovery uses raw reads.
+For a normal loader the host sends
 `v3 setup <busc> <ram-kib> <config>` before the first compressed transfer.
 The station sends `SETUP` (`0x53555450`) to the handset.
 

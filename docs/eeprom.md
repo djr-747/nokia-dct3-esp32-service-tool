@@ -30,13 +30,16 @@ commands below.
 ## Back up and check
 
 Use a matching ESP32 family reader or station. Start with the handset off.
-These examples use the relay on the charger lead. For manual start use
-`--power button` and press the phone's power key when prompted.
+These examples use **Relay only**, with the battery removed. For a fixed
+battery and switched charger use `--power battery-relay`. For both supplies
+switched together use `--power dual-relay`. All three support I²C reads
+and writes. For `--power button`, unplug the charger and leave the phone
+off with a battery fitted. Press the phone's power key at `ARMED`.
 
 ```sh
-dct3 eeprom backup --model 5110 --port /dev/ttyUSB0 --power charger -o dct3-output/5110-original
+dct3 eeprom backup --model 5110 --port /dev/ttyUSB0 --power relay-only -o dct3-output/5110-original
 dct3 eeprom check --model 5110 dct3-output/5110-original
-dct3 eeprom verify --model 5110 --port /dev/ttyUSB0 --power charger dct3-output/5110-original
+dct3 eeprom verify --model 5110 --port /dev/ttyUSB0 --power relay-only dct3-output/5110-original
 ```
 
 `backup` reads the entire chip twice, saves `A.bin` and `B.bin`, compares
@@ -144,7 +147,7 @@ loading the image. Substitute the full 64 hexadecimal characters for
 `DIGEST` and choose a new directory for the phone's current contents.
 
 ```sh
-dct3 eeprom restore --model 5110 --port /dev/ttyUSB0 --power charger \
+dct3 eeprom restore --model 5110 --port /dev/ttyUSB0 --power relay-only \
   --overwrite-eeprom --confirm DIGEST -o dct3-output/5110-before-restore \
   dct3-output/5110-original
 ```
@@ -162,7 +165,7 @@ stops the restore before programming. This option requires a backup
 made with a COBBA read.
 
 ```sh
-dct3 eeprom restore --model 5110 --port /dev/ttyUSB0 --power charger \
+dct3 eeprom restore --model 5110 --port /dev/ttyUSB0 --power relay-only \
   --base dct3-output/5110-original --overwrite-eeprom --confirm DIGEST \
   -o dct3-output/5110-before-repair dct3-output/5110-repaired.bin
 ```
@@ -190,7 +193,7 @@ Use `restore` for routine work. A refresh requires the paired directory
 from the same handset, the matching SHA-256 and two identical live reads.
 
 ```sh
-dct3 eeprom refresh --model 5110 --port /dev/ttyUSB0 --power charger \
+dct3 eeprom refresh --model 5110 --port /dev/ttyUSB0 --power relay-only \
   --overwrite-eeprom --confirm DIGEST -o dct3-output/5110-before-refresh \
   dct3-output/5110-original
 ```

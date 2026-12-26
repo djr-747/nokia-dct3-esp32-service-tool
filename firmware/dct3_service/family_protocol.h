@@ -1,4 +1,5 @@
 #pragma once
+#include "flash_window.h"
 // Private to pup.cpp. Every v2 operation names its power source explicitly.
 // No selected model or power choice leaks into a later legacy command.
 namespace {
@@ -24,9 +25,8 @@ bool parseProfile(const char* name, const char* mode, FamilyRequest& f) {
     f.button = true;
   else if (strcmp(mode, "charger"))
     return false;
-  for (const auto& m : dct3::models)
-    if (m.config && !strcmp(name, m.name)) f.model = &m;
-  return f.model != nullptr;
+  f.model = dct3::findFlashProfile(name);
+  return f.model && f.model->config;
 }
 bool parseChip(const char* id, FamilyRequest& f) {
   uint32_t value;

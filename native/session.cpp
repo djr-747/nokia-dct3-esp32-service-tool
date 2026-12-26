@@ -1,5 +1,6 @@
 #include "link.hpp"
 #include "service.hpp"
+#include "power.hpp"
 #include <algorithm>
 #include <array>
 #include <map>
@@ -79,7 +80,7 @@ std::string auditCapture(const fs::path& path, View bytes, const Model& m, const
       bool(s >> type >> model >> chip >> power >> direction) &&
           (emulated ? type == "DCT3-EMU-READ/2" || type == "DCT3-EMU-READ/3"
                     : type == "DCT3-READ/2" || type == "DCT3-READ/3" || type == "DCT3-READ/4") &&
-          model == m.name && chip == hex(c.id, 8) &&
+          model == profileKey(m) && chip == hex(c.id, 8) &&
           (emulated ? power == "guest" : power == "charger" || power == "button") &&
           direction == unsigned(reverse),
       "Invalid backup header");
@@ -156,7 +157,6 @@ std::string auditCapture(const fs::path& path, View bytes, const Model& m, const
   throw Error("Missing backup trailer");
 }
 }  // namespace
-std::string powerName(Power power) { return power == Power::Charger ? "charger" : "button"; }
 Identity decodeId(View f) {
   require(f.size() >= 46 && f.size() <= 146 && f[0] == 0x90 && f[1] != 0 && f[1] != 0xff &&
               f[f.size() - 10] == 0,
@@ -184,14 +184,17 @@ std::string Identity::summary() const {
 
 Session::Session(Link& l, Request r, Observer o)
     : link(l), request(std::move(r)), obs(std::move(o)) {
-  obs.say(status());
   if (link.emulated()) {
+    obs.say(emuStatus());
     require(request.bt2.empty(), "--bt2 applies only to a physical station ESP32");
     modern = true;
     station = true;
     hasLcd = familyLcd = true;
     return;
   }
+  auto state = stationState(link);
+  obs.say(state.report);
+  phoneActive = state.phoneActive;
   link.command("caps");
   auto caps = link.line();
   if (caps.ends_with(" RS01")) {
@@ -247,19 +250,17 @@ Session::~Session() {
     } catch (...) {
     }
 }
-std::string Session::status() {
-  if (link.emulated()) return emuStatus();
+StationState stationState(Link& link) {
   link.command("status");
   auto report = link.line();
   auto f = fields(report, "STATE status");
   require(!get(f, "gpio21"), "Charger is already active");
-  (void)get(f, "mbus");
-  (void)get(f, "blue");
-  (void)get(f, "white");
-  return report;
+  const auto mbus = get(f, "mbus"), blue = get(f, "blue"), white = get(f, "white");
+  require((mbus | blue | white) <= 1, "Invalid station pin state");
+  return {report, bool(mbus || blue || white)};
 }
 void Session::pulse(unsigned ms) {
-  require(!link.emulated() && request.power == Power::Charger,
+  require(!link.emulated() && usesRelay(request.power),
           "Pulse needs the physical charger relay");
   require(ms >= 100 && ms <= 10000, "Pulse must be 100..10000 milliseconds");
   link.command("pulse " + to_string(ms));
@@ -276,11 +277,13 @@ std::string Session::message(unsigned timeout) {
     auto r = link.line(timeout, 512, i ? &obs : nullptr);
     if (r == "ARMED button" || r == "WAIT off") {
       require(modern && request.power == Power::Button, "Unexpected manual-power prompt");
+      obs.powerPrompt(r == "ARMED button" ? PowerPrompt::PressPower : PowerPrompt::SwitchOff);
       obs.say(r == "ARMED button" ? "ARMED - press power briefly now, then release."
                                   : "WAIT - switch the phone off. Reseat the battery if needed.");
       timeout = r == "ARMED button" ? 63000 : 94000;
       continue;
     }
+    if (i) obs.powerPrompt(PowerPrompt::None);
     if (request.power == Power::Button && r == "ERR button_timeout_or_cancelled")
       throw StartError("No power-button start within 60 seconds");
     if (request.power == Power::Button && r == "ERR not_rest")
@@ -297,11 +300,12 @@ std::string Session::message(unsigned timeout) {
 }
 std::string Session::prefix() const {
   require(request.model && request.model->config, "Select a model with a known BT2 configuration");
-  return std::string(request.model->name) + " " +
-         (link.emulated() ? "guest" : powerName(request.power));
+  return profileKey(*request.model) + " " +
+         (link.emulated() ? "guest" : stationPower(request.power));
 }
 void Session::prepareStart() {
   if (resident) return;
+  if (firstStart && !link.emulated()) obs.say(flashStartHint(request.power));
   if (!firstStart) link.pause(1050);
   firstStart = false;
 }
@@ -339,9 +343,9 @@ static void reportBoot(const Observer& obs, const Identity& id, const Model& boa
       if (!names.empty()) names += "/";
       names += m.name;
     }
-  obs.say(std::string("WARNING   Check phone selection. Selected ") + board.name + " (" +
-          board.product + "). Firmware " + id.product +
-          (names.empty() ? "" : " (" + names + ")") + ".");
+  obs.say(std::string("Selected ") + board.name + " (" + board.product + "). Firmware " +
+          id.product + (names.empty() ? "" : " (" + names + ")") +
+          ". Keeping the selected hardware profile.");
 }
 Identity Session::identify() {
   obs.checkpoint();
@@ -422,14 +426,50 @@ std::string Session::slowPayloadOnRetry(const std::string& report) {
   return "Handset RX stayed low. PUP write timing " + timingText(previous, '/') + " -> " +
          timingText(PayloadTimings[payloadStep], '/') + " us.";
 }
-void Session::restartResident(bool writing) {
+// SETUP and every restart must keep the same loader role. A failed
+// pre-read of a safe write still needs the writer for the subsequent bind.
+const Chip& Session::prepareTransfer(NorTransfer transfer) {
+  const bool writing = transfer != NorTransfer::Read;
+  const bool reading = transfer != NorTransfer::Write;
+  const auto& chip = device(writing);
+  if (!(reading && request.compressRead) && !(writing && request.compressWrite)) return chip;
+  if (!ensureTransfer() && supportsResident && !resident) {
+    // A rejected probe normally keeps the loader alive. If the wire failed
+    // during setup, recheck the phone on a fresh start and stay raw on it.
+    device(writing);
+    xferTried = true;
+  }
+  return chip;
+}
+void Session::restartResident(NorTransfer transfer) {
   dropResident();
-  if (request.power == Power::Charger) {
-    obs.say("Charger relay off. Restarting the same phone.");
+  if (usesRelay(request.power)) {
+    obs.say(std::string(relayReleased(request.power)) + " Restarting the same phone.");
     link.pause(500);
   }
-  device(writing);
+  prepareTransfer(transfer);
 }
+void Session::prepareRelayStart() {
+  if (!phoneActive || link.emulated() || !usesRelay(request.power)) return;
+  if (cutsSupply(request.power)) {
+    // Allow residual charge to decay between operations. A phone that stays
+    // alive with these contacts open indicates a different physical setup.
+    for (unsigned attempt = 0; attempt < 10; ++attempt) {
+      obs.checkpoint();
+      link.pause(100);
+      phoneActive = stationState(link).phoneActive;
+      if (!phoneActive) return;
+    }
+    throw Error(request.power == Power::DualRelay
+                    ? "Phone still powered. Check that GPIO21 low disconnects both relays."
+                    : "Phone still powered. Relay only needs the battery removed and the charger "
+                      "connected through the relay. Check the power setup.");
+  }
+  obs.say("Phone already on. Requesting MBUS shutdown before the flash loader starts.");
+  powerDownPhone(link, request.power, obs);
+  phoneActive = false;
+}
+
 void Session::beginResident(bool writing, bool eeprom, bool refresh) {
   // Only retry a missed manual start. A different handset, unexpected
   // bootstrap response or explicit chip refusal must stop the operation.
@@ -444,7 +484,7 @@ void Session::beginResident(bool writing, bool eeprom, bool refresh) {
               to_string(attempt) + "/2.");
       dropResident();
     } catch (const Error& e) {
-      if (!link.emulated() && request.power == Power::Charger && !triedPowerDown &&
+      if (!link.emulated() && usesRelay(request.power) && !triedPowerDown &&
           std::string_view(e.what()).find("ERR not_rest") != std::string_view::npos &&
           !obs.stopping()) {
         triedPowerDown = true;
@@ -457,16 +497,9 @@ void Session::beginResident(bool writing, bool eeprom, bool refresh) {
             break;
           }
         }
-        obs.say("Phone is still powered. Sending MBUS power down (CE/1D) before restarting.");
-        BridgeServiceLink service(link, false, 0, ServiceBus::Mbus);
-        ServiceOptions options;
-        options.timeoutMs = 1000;
-        auto log = [&](const std::string& line) { obs.say(line); };
-        auto result = runServicePowerDown(service, options, log);
-        if (result.powerDownSent) {
-          link.pause(1200);
-          continue;
-        }
+        dropResident();
+        phoneActive = stationState(link).phoneActive;
+        continue;
       }
       throw;
     }
@@ -484,7 +517,9 @@ void Session::openResident(bool writing, bool eeprom, bool refresh) {
                            : request.internalRam ? (eeprom ? "apieeread" : "apiread")
                            : eeprom ? (writing ? "eerestore" : "eeread")
                                     : (writing ? "write" : "read");
-  obs.say("Start " + prefix() + "  " + mode);
+  prepareRelayStart();
+  obs.say("Start " + profileKey(*request.model) + "    " + powerName(request.power) +
+          "    " + (writing && !eeprom ? "NOR writer" : mode));
   prepareStart();
   link.command("v3 open " + prefix() + " " + mode);
   const auto report = message();
@@ -503,7 +538,7 @@ void Session::openResident(bool writing, bool eeprom, bool refresh) {
   const auto r = fields(message(6000), "RESIDENT");
   require(get(r, "magic", 16) == 0x52533031 && get(r, "time") > bootReady &&
               get(r, "time") < 26000000 &&
-              get(r, "gpio21") == unsigned(request.power == Power::Charger) &&
+              get(r, "gpio21") == unsigned(usesRelay(request.power)) &&
               field(r, "mode") == mode,
           "Bad resident handshake or charger state");
   if (eeprom)
@@ -518,6 +553,7 @@ void Session::openResident(bool writing, bool eeprom, bool refresh) {
             "Station and host disagree on flash A21 wiring. Update the station before writing.");
   }
   eepromMode = eeprom;
+  residentWriter = writing && !eeprom;
   sequence = 0;
   resident = true;
   xferTried = xferReady = false;
@@ -539,6 +575,9 @@ void Session::openResident(bool writing, bool eeprom, bool refresh) {
   } else {
     auto cobba = decode(field(r, "cobba"));
     require(cobba.size() == cobbaIdentity.size(), "Bad COBBA identity in bootstrap reply");
+    require(request.expectedCobba.empty() || encode(cobba) == request.expectedCobba,
+            "Connected COBBA " + field(r, "cobba") + " differs from the selected handset " +
+                request.expectedCobba + ". Check the cable and active handset.");
     require(!haveCobba || std::equal(cobba.begin(), cobba.end(), cobbaIdentity.begin()),
             "COBBA identity changed during transaction");
     std::copy(cobba.begin(), cobba.end(), cobbaIdentity.begin());
@@ -601,7 +640,7 @@ bool Session::ensureTransfer() {
       const auto keptLine = link.line(4000);
       const auto f = fields(keptLine, "KEPT");
       if (get(f, "seq") == sequence + 1u &&
-          get(f, "gpio21") == unsigned(request.power == Power::Charger))
+          get(f, "gpio21") == unsigned(usesRelay(request.power)))
         ++sequence;
       else
         dropResident();
@@ -614,7 +653,9 @@ bool Session::ensureTransfer() {
     dropResident();
     return fallback(reply);
   }
-  require(reply.starts_with("SETUP ok "), "Unexpected compression setup reply: " + reply);
+  const auto setup = fields(reply, "SETUP ok");
+  require(get(setup, "busc", 16) == busc && get(setup, "ram") == ramKib,
+          "Station confirmed a different BusC or SRAM size. Check the station firmware.");
   kept(1);
   xferBusc = busc;
   xferRamKib = ramKib;
@@ -627,14 +668,31 @@ bool Session::ensureTransfer() {
 void Session::kept(unsigned count) {
   auto f = fields(message(), "KEPT");
   require(get(f, "seq") == sequence + count &&
-              get(f, "gpio21") == unsigned(request.power == Power::Charger),
+              get(f, "gpio21") == unsigned(usesRelay(request.power)),
           "Unexpected resident sequence or charger state");
   sequence += count;
 }
-void Session::finish(bool powerDown) {
+void Session::finish() {
   if (!resident) return;
+  // With a battery, STOP alone can leave the loader running for seconds.
+  // With switched supplies acknowledge STOP before the relay cuts power.
+  const bool powerDown = !cutsSupply(request.power) && !link.emulated();
   link.command(powerDown ? "v3 close powerdown" : "v3 close");
-  auto closed = message();
+  auto closed = link.line(6000);
+  // RS01 drops the charger for a second before sending POWE. Without a
+  // battery the phone can already be off. Some stations then report the
+  // whole 24-byte shutdown header low, followed by a separate DONE. Only
+  // accept that exact close diagnostic with a confirmed idle station.
+  if (powerDown && request.power == Power::BatteryRelay &&
+      closed == "FAIL rs_send seq=" + to_string(sequence + 1) +
+                    " op=504f5745 value=00000000 bits=192 first_bit=0 first_low=1 errors=192"
+                    " pins=0 active=1 clk=0/1 rx=0/0") {
+    const auto idle = message();
+    require(idle == Done, "Charger released but idle was not confirmed: " + idle);
+    obs.say("Station idle. The phone lost power when the relay opened. Check the selected battery setup.");
+    closed = idle;
+  }
+  if (closed.starts_with("ERR ") || closed.starts_with("FAIL ")) throw Error(closed);
   bool idle = true;
   if (closed != Done && closed.starts_with("DONE ")) {
     // With a battery attached the handset can remain powered after the
@@ -651,6 +709,7 @@ void Session::finish(bool powerDown) {
   }
   require(closed == Done, "Service lines or charger still active: " + closed);
   resident = false;
+  phoneActive = false;
   xferTried = xferReady = false;
   if (xferReadRaw || xferWriteRaw) {
     std::ostringstream s;
@@ -684,7 +743,7 @@ const Chip& Session::device(bool writing) {
     identify();
   auto c = findChip(id.chip);
   require(c && c->size() == request.model->size(),
-          "Unknown or mismatched chip capacity. No size override.");
+          "Unknown chip or capacity differs from the selected flash window. Check Flash layout.");
   require(!id.second, "Dual flash detected. Separate bank mapping required.");
   if (!modern)
     require(id.asic == 0xa1 && id.chip == LegacyChip && id.config == 0x2065,
@@ -826,22 +885,31 @@ Bytes Session::capture(uint32_t first, uint32_t end, bool reverse, const std::st
   require(request.model && Base <= first && first < end && end <= request.model->end(),
           "Read outside flash");
   obs.checkpoint();
-  device(false);
-  if (request.compressRead) ensureTransfer();
+  const auto transfer = residentWriter ? NorTransfer::ReadWrite : NorTransfer::Read;
+  prepareTransfer(transfer);
   const uint32_t lo = first & ~(Page - 1), hi = (end + Page - 1) & ~(Page - 1);
   const uint32_t chunk = segmentPages(reverse), total = (hi - lo) / Page;
+  const auto pass = stage == LCD_BACKUP_A ? ReadPass::First
+                    : stage == LCD_BACKUP_B ? ReadPass::Second : ReadPass::Single;
   Bytes bytes(hi - lo);
   uint32_t n = (total + chunk - 1) / chunk, done = 0;
   for (uint32_t i = 0; i < n; ++i) {
     obs.checkpoint();
     uint32_t off = (reverse ? n - 1 - i : i) * chunk, count = std::min(total - off, chunk);
-    obs.update(label, done, total);
+    obs.readProgress(label, done, total, pass);
     const uint32_t address = lo + off * Page;
     const uint32_t progress = lcdTag(stage, done, done + count, total, count);
     unsigned retries = 0;
     for (;;) {
       const size_t evidenceStart = transcript.size();
       try {
+        // A cold restart can itself time out. Charge it to this segment's
+        // retry budget and record only the start that provided its pages.
+        if (retries) {
+          restartResident(transfer);
+          evidence("REOPEN " + to_string(romAck) + " " + to_string(bootReady) + " " +
+                   to_string(sequence));
+        }
         auto data = segment(address, count, reverse, progress);
         std::copy(data.begin(), data.end(), bytes.begin() + off * Page);
         break;
@@ -849,7 +917,8 @@ Bytes Session::capture(uint32_t first, uint32_t end, bool reverse, const std::st
         const std::string_view failure = e.what();
         const bool transient =
             failure == "ESP32 response timeout" || failure == "USB disconnected" ||
-            failure == "Short USB read or disconnect" || failure.starts_with("FAIL rs_") ||
+            failure == "Short USB read or disconnect" || (retries && !resident ? failure.starts_with("FAIL rs_ready ") :
+             failure.starts_with("FAIL rs_")) ||
             failure.starts_with("FAIL xfer_") || failure.starts_with("Malformed PAGE header") ||
             failure.starts_with("Page CRC error") || failure.starts_with("Wrong page address") ||
             failure.starts_with("Bad page timestamp") ||
@@ -865,14 +934,10 @@ Bytes Session::capture(uint32_t first, uint32_t end, bool reverse, const std::st
         ++retries;
         obs.say("Read segment " + hex(address) + " failed (" + std::string(failure) +
                 "); restarting resident and retrying (" + to_string(retries) + "/2)");
-        restartResident(false);
-        if (request.compressRead) ensureTransfer();
-        evidence("REOPEN " + to_string(romAck) + " " + to_string(bootReady) + " " +
-                 to_string(sequence));
       }
     }
     done += count;
-    obs.update(label, done, total);
+    obs.readProgress(label, done, total, pass);
   }
   if (first == Base && end == request.model->end() && !link.emulated()) checkBanks(bytes);
   return {bytes.begin() + (first - lo), bytes.begin() + (end - lo)};
@@ -883,8 +948,8 @@ void Session::beginAudit(bool reverse) {
   transcript = (link.emulated() ? (emuZ ? "DCT3-EMU-READ/3 " : "DCT3-EMU-READ/2 ")
                 : resident      ? "DCT3-READ/4 "
                                 : "DCT3-READ/2 ") +
-               std::string(request.model->name) + " " + hex(id.chip, 8) + " " +
-               (link.emulated() ? "guest" : powerName(request.power)) + " " + to_string(reverse) +
+               profileKey(*request.model) + " " + hex(id.chip, 8) + " " +
+               (link.emulated() ? "guest" : stationPower(request.power)) + " " + to_string(reverse) +
                (emuZ || resident ? " " + to_string(segmentPages(reverse)) : "") + "\n";
   if (resident)
     evidence("OPEN " + to_string(romAck) + " " + to_string(bootReady) + " " + to_string(sequence));
@@ -892,15 +957,14 @@ void Session::beginAudit(bool reverse) {
 void Session::backup() {
   auto dir = request.directory;
   require(!dir.empty() && !fs::exists(dir), "Choose a new backup directory");
-  auto& chip = device(false);
-  if (request.compressRead) ensureTransfer();
+  auto& chip = prepareTransfer(NorTransfer::Read);
   require(fs::create_directories(dir), "Cannot create backup directory");
   auto& m = *request.model;
   Bytes first;
   for (unsigned pass = 0; pass < 2; ++pass) {
     auto name = std::string(pass ? "B" : "A");
     beginAudit(pass);
-    auto data = capture(Base, m.end(), pass, "Backup " + name, pass ? LCD_BACKUP_B : LCD_BACKUP_A);
+    auto data = capture(Base, m.end(), pass, "Backup", pass ? LCD_BACKUP_B : LCD_BACKUP_A);
     if (!request.arbitrary && !link.emulated()) checkProduct(m, data, true);
     evidence("END " + hash(data));
     saveNew(dir / (name + ".fls"), data);
@@ -914,7 +978,7 @@ void Session::backup() {
   }
   finish();
   saveText(dir / "pair.txt", std::string(link.emulated() ? "DCT3-EMU-PAIR/2 " : "DCT3-PAIR/2 ") +
-                                 m.name + " " + hex(chip.id, 8) + " " + hash(first) + " " +
+                                 profileKey(m) + " " + hex(chip.id, 8) + " " + hash(first) + " " +
                                  hex(id.asic, 2) + "\n");
   (void)readPair(dir);
   obs.say("Verified two independent reads. Backup " + pathText(dir));
@@ -959,7 +1023,7 @@ Pair readPair(const fs::path& dir) {
     silicon = number(asic, 16);
     require(silicon > 0 && silicon < 255 && !(s >> extra), "Invalid backup ASIC");
   }
-  const auto& m = modelOf(name);
+  const auto& m = flashProfile(name);
   const auto& c = chipOf(chip);
   require(c.size() == m.size(), "Backup chip capacity mismatch");
   auto a = readFile(dir / "A.fls", m.size()), b = readFile(dir / "B.fls", m.size());

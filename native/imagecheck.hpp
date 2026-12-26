@@ -65,6 +65,15 @@ struct ImageRepairResult {
   std::vector<std::string> changes;
 };
 ImageReport analyzeImage(const Model& model, View image);
+// Prefer the detected PPM footer. Use the selected exclusive CPU boundary
+// for unrecognised custom firmware, then the board default.
+std::optional<std::array<uint8_t, 4>> imageFlashSeed(const Model& model, View image,
+                                                    const ImageReport& report,
+                                                    uint32_t programEnd = 0);
+std::optional<std::array<uint8_t, 4>> readImageFlashSeed(const Model& model, View image,
+                                                        uint32_t programEnd = 0);
+// Keep verified EEPROM checksums consistent when provisioning a settings copy.
+void refreshEepromChecksums(Bytes& image, const ImageReport& before, uint32_t settingsStart);
 std::vector<std::string> imageChecksumMismatches(const ImageReport& report);
 ImageRepairResult repairImage(const Model& model, View image,
                                      const ImageRepairOptions& options);

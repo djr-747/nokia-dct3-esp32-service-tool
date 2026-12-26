@@ -47,6 +47,7 @@ void rewindExpected(const Bytes& sectorFirst) {
 size_t cursor = 0;
 unsigned setupCalls = 0, readzCalls = 0, jobzCalls = 0, setupAfterSent = 0, powerdowns = 0;
 bool delayNextReadx = false;
+bool rejectSetup = false, loseSetup = false;
 unsigned badReadAt = ~0u;
 bool xferSetupDone = false;
 uint32_t xferSetupBusc = 0;
@@ -126,7 +127,10 @@ bool loadAlgorithm(const uint8_t* p, size_t n, unsigned a, unsigned b, const uin
   add32(returned, staleCobba && !offsToContinue ? 0x3457 : 0x3456);
   return true;
 }
-bool waitTxLow(unsigned budget) { return budget == 1800000 || budget == 350000; }
+unsigned failReadyAtStart = ~0u;
+bool waitTxLow(unsigned budget) {
+  return starts != failReadyAtStart && (budget == 1800000 || budget == 350000);
+}
 void writeByte(uint8_t b, unsigned setup, unsigned low, unsigned high) {
   require(timer && setup && low && high && cursor == returned.size(), "Misordered PUP transfer");
   if (!eeBoard && norBoard->board.link == LinkPreset::Slow)
@@ -192,12 +196,16 @@ void executeWire() {
     require(commandBytes.size() == 24 && arg && ((lcd & 255u) == 0x61u || (lcd & 255u) == 0x65u) &&
                 (lcd >> 8) >= 128u,
             "Bad resident setup");
-    xferSetupDone = true;
+    xferSetupDone = !rejectSetup;
     xferSetupBusc = arg;
     ++setupCalls;
     setupAfterSent = sent;
+    if (loseSetup) {
+      returned.front() ^= 1;  // Drop the RS01 command header acknowledgement.
+      loseSetup = false;
+    }
     add32(returned, cmd);
-    add32(returned, 0u);
+    add32(returned, rejectSetup ? 3u : 0u);
   } else if (cmd == 0x52454144) {
     require((expectDark ? !lcd : (lcd & 255) == 1) && arg >= Base && arg % Page == 0 &&
                 arg - Base + Page <= image.size() && commandBytes.size() == 24,
@@ -205,7 +213,7 @@ void executeWire() {
     auto data = View(image).subspan(arg - Base, Page);
     add32(returned, arg);
     append(returned, data);
-    add32(returned, crc(data) ^ unsigned(corrupt || reads == badReadAt));
+    add32(returned, crc(data) ^ unsigned(corrupt || reads + readzCalls == badReadAt));
     ++reads;
   } else if (cmd == 0x52445831u) {
     require(xferSetupDone && arg >= Base && arg % Page == 0 && arg - Base + Page <= image.size() &&
@@ -217,6 +225,7 @@ void executeWire() {
     auto len = dct3_xfer_build(data.data(), Page, frame.data(), frame.size(), hash);
     require(len >= DCT3_XFER_HEADER, "Could not frame stub read");
     frame.resize(len);
+    if (corrupt || reads + readzCalls == badReadAt) frame.back() ^= 1;
     add32(returned, arg);
     append(returned, frame);
     if (delayNextReadx) {
@@ -225,41 +234,23 @@ void executeWire() {
       usleep(4250000);
     }
     ++readzCalls;
-  } else if (cmd == 0x43334231) {
+  } else if (cmd == 0x43334231 || cmd == 0x43334258u) {
     require(sent < expected.size() && commandBytes.size() == arg + 24,
             "Unplanned writer packet");
-    auto& batch = expected.at(sent++);
-    identical(batch.encode(), View(commandBytes).subspan(24));
-    if (!injectedStatus) executeOffline(image, *norChip, batch, norBoard->flashMap());
-    Bytes result;
-    for (uint32_t n : {0x43335231u, be(commandBytes, 36), batch.jobs.back().address, injectedStatus,
-                       injectedStatus ? 0x2103deu : batch.jobs.back().after})
-      add32(result, n);
-    add32(result, crc(result));
-    bool fail = failAtBatch >= 0 && int(sent - 1) == failAtBatch;
-    if (loseReply && sent >= 3 &&
-        (batch.jobs.front().op == Op::Erase || batch.jobs.front().op == Op::EraseBlind)) {
-      result[0] = 0;
+    Bytes unpacked;
+    auto raw = View(commandBytes).subspan(24);
+    if (cmd == 0x43334258u) {
+      require(xferSetupDone, "Compressed writer without SETUP");
+      unpacked.resize(DCT3_XFER_MAX_RAW);
+      size_t rawLen = 0;
+      uint32_t codec = 0, wire = 0;
+      require(dct3_xfer_parse(raw.data(), raw.size(), unpacked.data(), unpacked.size(), &rawLen,
+                              &codec, &wire), "Bad compressed writer frame");
+      raw = View(unpacked).first(rawLen);
+      ++jobzCalls;
     }
-    Bytes sectorFirst;
-    if (!fail) fail = injectFailure(batch, sectorFirst);
-    if (fail) {
-      result[0] = 0;
-      rewindExpected(sectorFirst);
-    }
-    append(returned, result);
-  } else if (cmd == 0x43334258u) {
-    require(xferSetupDone && sent < expected.size() && commandBytes.size() == 24 + arg,
-            "Unplanned compressed writer packet");
-    Bytes raw(DCT3_XFER_MAX_RAW);
-    size_t rawLen = 0;
-    uint32_t codec = 0, wire = 0;
-    require(dct3_xfer_parse(commandBytes.data() + 24, arg, raw.data(), raw.size(), &rawLen,
-                            &codec, &wire),
-            "Bad compressed writer frame");
-    raw.resize(rawLen);
     auto& batch = expected.at(sent++);
-    identical(batch.encode(), View(raw));
+    identical(batch.encode(), raw);
     if (!injectedStatus) executeOffline(image, *norChip, batch, norBoard->flashMap());
     Bytes result;
     for (uint32_t n : {0x43335231u, be(raw, 12), batch.jobs.back().address, injectedStatus,
@@ -267,6 +258,9 @@ void executeWire() {
       add32(result, n);
     add32(result, crc(result));
     bool fail = failAtBatch >= 0 && int(sent - 1) == failAtBatch;
+    if (loseReply && sent >= 3 &&
+        (batch.jobs.front().op == Op::Erase || batch.jobs.front().op == Op::EraseBlind))
+      result[0] = 0;
     Bytes sectorFirst;
     if (!fail) fail = injectFailure(batch, sectorFirst);
     if (fail) {
@@ -274,7 +268,6 @@ void executeWire() {
       rewindExpected(sectorFirst);
     }
     append(returned, result);
-    ++jobzCalls;
   } else {
     const bool stopOk = cmd == 0x53544f50 && arg == unsigned(manualStart);
     const bool powerOk = cmd == 0x504f5745 && arg == 0;

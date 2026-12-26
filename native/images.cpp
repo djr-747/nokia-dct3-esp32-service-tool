@@ -50,21 +50,16 @@ std::vector<Tag> allMarkers(const std::vector<Span>& spans) {
   }
   return tags;
 }
-void agree(const Model& m, const std::vector<Tag>& tags, bool allowUnknown, bool checkVersion) {
+// Product codes identify the donor software. Validate actual image sizes
+// and addressed spans against the receiving chip, never the donor catalogue.
+void agree(const std::vector<Tag>& tags, bool allowUnknown, bool checkVersion) {
   require(allowUnknown || !tags.empty(),
           "No product marker. Select Custom for a known unlabelled file.");
+  if (!checkVersion) return;
   std::set<std::string> versions;
-  for (const auto& tag : tags) {
-    // The ID is a property of the installed software. It does not select
-    // a panel, a loader or the erase geometry on the receiving phone.
-    if (checkVersion && !tag.ppm)
-      for (const auto& donor : models)
-        if (tag.product == donor.product)
-          require(donor.mib == m.mib, "Different flash capacity for " + tag.product + " and " +
-                                          m.name + ". Use Raw for an explicit partial image.");
+  for (const auto& tag : tags)
     versions.insert(tag.version.starts_with('0') ? tag.version.substr(1) : tag.version);
-  }
-  require(!checkVersion || versions.size() <= 1, "MCU and PPM version mismatch");
+  require(versions.size() <= 1, "MCU and PPM version mismatch");
 }
 void overlay(const Model& m, Bytes& out, const std::vector<Span>& spans, bool settings = false) {
   checkSize(m, out);
@@ -194,7 +189,7 @@ std::string Inspection::summary() const {
 }
 void checkProduct(const Model& m, View data, bool allowUnknown) {
   checkSize(m, data);
-  agree(m, markers(data), allowUnknown, false);
+  agree(markers(data), allowUnknown, false);
   if (!allowUnknown)
     require(data[0] == 0x20 && (data[1] == 0x61 || data[1] == 0x65),
             "Unknown boot configuration. Use Custom for a flat image.");
@@ -218,6 +213,52 @@ std::string firmwareWarning(const Model& hardware, View image) {
   return "WARNING   " + donor + " on " + hardware.name + " (" + hardware.product +
          ") may not boot.";
 }
+namespace {
+std::string mcuProduct(const Model& hardware, View image) {
+  if (!hardware.settings || image.size() != hardware.size()) return {};
+  // A language pack or an ambiguous custom image cannot identify a layout.
+  std::string found;
+  for (const auto& tag : markers(image.first(hardware.settings - Base))) {
+    if (tag.ppm) continue;
+    if (!found.empty() && found != tag.product) return {};
+    found = tag.product;
+  }
+  return found;
+}
+}  // namespace
+const Model& settingsProfile(const Model& hardware, View image) {
+  const auto product = mcuProduct(hardware, image);
+  if (product.empty() || product == hardware.product) return hardware;
+  const Model* match = nullptr;
+  for (const auto& m : models) {
+    if (product != m.product || m.size() != hardware.size() || m.settings != hardware.settings)
+      continue;
+    if (match) return hardware;
+    match = &m;
+  }
+  return match ? *match : hardware;
+}
+uint32_t overlaySettings(const Model& hardware, Bytes& image, View settings) {
+  checkSize(hardware, image);
+  require(hardware.settings && !settings.empty() &&
+              settings.size() <= hardware.end() - hardware.settings,
+          "EEPROM image does not fit the settings partition");
+  // A compact block ends below a reserved FFS tail on some firmware.
+  // The selected board still bounds every address we can touch.
+  const auto& profile = settingsProfile(hardware, image);
+  const bool belowTail = settings.size() < hardware.end() - hardware.settings &&
+                         profile.board.layout == Layout::ReservedTail && settings.size() == 0x10000;
+  const auto start = hardware.end() - (belowTail ? 0x20000u : uint32_t(settings.size()));
+  require(start >= hardware.settings, "EEPROM image does not fit the settings partition");
+  std::copy(settings.begin(), settings.end(), image.begin() + (start - Base));
+  return start;
+}
+std::string settingsLayoutWarning(const Model& hardware, View previous, View desired) {
+  const auto from = mcuProduct(hardware, previous), to = mcuProduct(hardware, desired);
+  if (from.empty() || to.empty() || from == to) return {};
+  return "WARNING   " + from + " to " + to + ". Check the EEPROM layout for " + to +
+         ". Matching IMEI and FAID do not guarantee compatible settings.";
+}
 uint32_t ppmStart(const Model& m, View data) {
   uint32_t found = 0;
   for (const auto& t : markers(data))
@@ -237,7 +278,7 @@ std::vector<Span> addressed(const Model& m, const std::vector<Bytes>& packs) {
   }
   auto spans = join(std::move(pieces));
   require(spans.back().end() <= m.end(), "FIASCO address exceeds flash capacity");
-  agree(m, allMarkers(spans), true, true);
+  agree(allMarkers(spans), true, true);
   return spans;
 }
 Bytes assemble(const Model& m, const std::vector<Bytes>& packs) {
@@ -246,6 +287,64 @@ Bytes assemble(const Model& m, const std::vector<Bytes>& packs) {
   overlay(m, output, spans, true);
   return output;
 }
+void ProgramBounds::validate(const Model& m) const {
+  require(first() >= Base && first() < limit(m) && limit(m) <= m.end(),
+          "MCU start and program end must be within " + range(Base, m.end()));
+  require(!ppm || (first() < ppm && ppm < limit(m)),
+          "PPM start must be after the MCU start and within the program area");
+}
+ProgramRange programRange(const Model& m, const Target& target, View installed) {
+  require(programScope(target.scope), "Select an MCU or PPM mode");
+  const auto& bounds = target.bounds;
+  bounds.validate(m);
+  ProgramRange area{bounds.first(), bounds.limit(m)};
+  if (target.scope != Scope::Program) {
+    const auto split = bounds.ppm ? bounds.ppm : ppmStart(m, installed);
+    require(split > area.start && split < area.end,
+            "PPM marker outside the program area. Set PPM start in Flash layout.");
+    if (target.scope == Scope::Mcu) area.end = split;
+    else area.start = split;
+  }
+  return area;
+}
+
+namespace {
+void flatProgram(const Model& m, Bytes& out, const std::vector<Bytes>& inputs,
+                 const Target& target) {
+  const auto area = programRange(m, target, out);
+  const auto& bounds = target.bounds;
+  if (inputs.size() == 2 && target.custom && target.scope == Scope::Program) {
+    require(bounds.ppm, "Set PPM start to place two flat files in MCU, PPM order");
+    require(inputs[0].size() <= bounds.ppm - area.start && !inputs[1].empty() &&
+                inputs[1].size() <= area.end - bounds.ppm,
+            "MCU or PPM file exceeds its selected range");
+    std::copy(inputs[0].begin(), inputs[0].end(), out.begin() + (area.start - Base));
+    std::copy(inputs[1].begin(), inputs[1].end(), out.begin() + (bounds.ppm - Base));
+    return;
+  }
+  require(inputs.size() == 1, "Select one flat file, or use Custom with MCU and PPM files");
+  const auto& raw = inputs.front();
+  if (!target.custom) agree(markers(raw), false, true);
+  // A full dump uses CPU offsets. A program-only file begins at MCU start,
+  // while an isolated MCU or PPM begins at the selected partition.
+  const bool full = raw.size() == m.size();
+  const bool combined = raw.size() == bounds.limit(m) - bounds.first();
+  size_t offset = 0, count = area.size();
+  if (full || combined) {
+    if (target.scope != Scope::Program && !bounds.ppm)
+      require(ppmStart(m, raw) == (target.scope == Scope::Mcu ? area.end : area.start),
+              "MCU and PPM boundaries differ. Set PPM start or load both.");
+    offset = area.start - (full ? Base : bounds.first());
+  } else {
+    require(raw.size() == count || (target.custom && raw.size() < count),
+            "File length differs from the selected " + range(area.start, area.end) +
+                " range. Check the flash layout or use Raw at address.");
+    count = raw.size();
+  }
+  std::copy_n(raw.begin() + offset, count, out.begin() + (area.start - Base));
+}
+}  // namespace
+
 Bytes compose(const Model& m, View current, const std::vector<Bytes>& inputs,
               const Target& target) {
   checkSize(m, current);
@@ -271,12 +370,6 @@ Bytes compose(const Model& m, View current, const std::vector<Bytes>& inputs,
     checkSize(m, raw);
     if (!target.custom) checkProduct(m, raw);
     return raw;
-  }
-  if (target.custom && target.scope == Scope::Program) {
-    require(inputs.size() == 1 && raw.size() <= m.size(),
-            "Custom program needs one flat image fitting the chip");
-    std::copy_n(raw.begin(), std::min<size_t>(raw.size(), m.preserve() - Base), out.begin());
-    return out;
   }
   if (target.scope == Scope::Eeprom) {
     require(m.settings && m.end() > m.settings,
@@ -305,7 +398,7 @@ Bytes compose(const Model& m, View current, const std::vector<Bytes>& inputs,
   if (raw.front() == 11 && !target.custom) {
     auto records = addressed(m, inputs);
     auto tags = allMarkers(records);
-    agree(m, tags, false, true);
+    agree(tags, false, true);
     bool ppm = false, mcu = false;
     for (auto& t : tags) {
       ppm |= t.ppm;
@@ -313,56 +406,45 @@ Bytes compose(const Model& m, View current, const std::vector<Bytes>& inputs,
     }
     if (target.scope == Scope::Mcu) require(mcu && !ppm, "Choose a standalone MCU component");
     if (target.scope == Scope::Ppm) require(ppm && !mcu, "Choose a standalone PPM component");
-    if (ppm && mcu && records.front().start == Base) {
-      std::fill_n(out.begin(), m.preserve() - Base, 255);
-    }
-    // An addressed component can cross a conventional firmware partition.
-    // Program preserves the handset tail even if the donor has a longer PPM.
-    // Full applies all supplied records. Missing EEPROM bytes stay intact.
     if (target.scope != Scope::Full) {
-      while (!records.empty() && records.back().start >= m.preserve()) records.pop_back();
-      require(!records.empty(), "All supplied records fall in protected settings");
-      if (records.back().end() > m.preserve())
-        records.back().data.resize(m.preserve() - records.back().start);
+      const auto& bounds = target.bounds;
+      bounds.validate(m);
+      ProgramRange window{bounds.first(), bounds.limit(m)};
+      if (bounds.specified()) window = programRange(m, target, current);
+      require(records.front().start >= window.start,
+              "FIASCO data precedes the selected program range");
+      if (ppm && mcu && records.front().start == window.start)
+        std::fill(out.begin() + (window.start - Base), out.begin() + (window.end - Base), 255);
+      // Omit supplied settings in program modes. Full applies all records.
+      while (!records.empty() && records.back().start >= window.end) records.pop_back();
+      require(!records.empty(), "No supplied records in the selected program area");
+      if (records.back().end() > window.end)
+        records.back().data.resize(window.end - records.back().start);
     }
-    overlay(m, out, records, target.scope == Scope::Full);
+    overlay(m, out, records, true);
   } else {
-    require(inputs.size() == 1, "Multiple files must be addressed 0B packs");
-    const bool whole = raw.size() == m.size() || raw.size() == m.preserve() - Base;
-    if (!target.custom) agree(m, markers(raw), false, true);
-    uint32_t lo = Base, hi = m.preserve();
-    if (target.scope == Scope::Program)
-      require(whole, "Program needs a full image or MCU+PPM. Use Raw for explicit placement.");
-    else {
-      auto split = ppmStart(m, current);
-      require(split < m.preserve(), "PPM marker outside the protected program range. Use Raw.");
-      if (whole)
-        require(ppmStart(m, raw) == split, "MCU and PPM boundaries differ. Load both or use Raw.");
-      if (target.scope == Scope::Mcu)
-        hi = split;
-      else
-        lo = split;
-    }
-    if (!whole)
-      require(raw.size() == hi - lo, "Partition length mismatch. Use Raw for a shorter patch.");
-    std::copy_n(raw.begin() + (whole ? lo - Base : 0), hi - lo, out.begin() + (lo - Base));
+    flatProgram(m, out, inputs, target);
   }
   if (!target.custom) {
     checkProduct(m, out);
-    agree(m, markers(out), false, true);
+    agree(markers(out), false, true);
   }
   return out;
 }
-void split(const Model& m, View data, const fs::path& directory, uint32_t ppm) {
+void split(const Model& m, View data, const fs::path& directory, uint32_t ppm,
+           ProgramBounds bounds) {
   checkSize(m, data);
-  if (!ppm) ppm = ppmStart(m, data);
-  require(ppm > Base && ppm < m.preserve(), "PPM start outside program area");
+  if (ppm) bounds.ppm = ppm;
+  if (!bounds.ppm) bounds.ppm = ppmStart(m, data);
+  bounds.validate(m);
   require(fs::create_directories(directory), "Output directory exists");
   auto part = [&](std::string kind, uint32_t lo, uint32_t hi) {
-    saveNew(directory / (kind + "-" + hex(lo) + ".bin"), data.subspan(lo - Base, hi - lo));
+    if (hi > lo)
+      saveNew(directory / (kind + "-" + hex(lo) + ".bin"), data.subspan(lo - Base, hi - lo));
   };
-  part("mcu", Base, ppm);
-  part("ppm", ppm, m.preserve());
-  if (m.settings) part("settings", m.preserve(), m.end());
+  part("prefix", Base, bounds.first());
+  part("mcu", bounds.first(), bounds.ppm);
+  part("ppm", bounds.ppm, bounds.limit(m));
+  part("settings", bounds.limit(m), m.end());
 }
 }  // namespace dct3

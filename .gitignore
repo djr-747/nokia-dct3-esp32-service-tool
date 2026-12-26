@@ -2,6 +2,8 @@
 /backups/
 /dumps/
 /dct3-output/
+/dct3-store/
+*.dct3profile
 /WORKLOG.md
 /docs/restore.md
 

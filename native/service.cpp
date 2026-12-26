@@ -11,8 +11,22 @@ using Clock = std::chrono::steady_clock;
 
 class FrameReader {
  public:
-  void feed(View data) { buf_.insert(buf_.end(), data.begin(), data.end()); }
-  void clear() { buf_.clear(); }
+  void feed(View data) {
+    if (data.empty()) return;
+    buf_.insert(buf_.end(), data.begin(), data.end());
+  }
+  // A shutdown can truncate a frame in its length bytes. A subsequent D0
+  // burst must not be consumed as the tail of that reply. At 9600 8O1, 48 ms
+  // of idle spans over 40 character times. Keep ordinary USB fragments.
+  void poll(View data) {
+    if (data.empty()) {
+      if (++idleReads_ >= 4) clear();
+    } else {
+      idleReads_ = 0;
+      feed(data);
+    }
+  }
+  void clear() { buf_.clear(); idleReads_ = 0; }
   std::optional<MbusParsed> next() {
     for (;;) {
       auto it = std::find(buf_.begin(), buf_.end(), uint8_t(0x1F));
@@ -46,37 +60,71 @@ class FrameReader {
   }
 
  private:
+  unsigned idleReads_ = 0;
   Bytes buf_;
 };
+
+struct MbusRestart : ServiceUnavailable {
+  MbusRestart() : ServiceUnavailable("The phone restarted during MBUS service.") {}
+};
+struct ReplyTimeout : ServiceUnavailable { using ServiceUnavailable::ServiceUnavailable; };
+struct WriteRejected : Error { using Error::Error; };
+
+bool startupFrame(const MbusParsed& frame) {
+  return frame.src == 0 && frame.dst == 0xff && frame.type == 0xd0;
+}
+
+// The handset sends several D0 frames together. Leave the wire quiet before
+// starting a request. Never run this drain for a passthrough client.
+void finishStartupBurst(ServiceLink& link) {
+  for (unsigned i = 0; i < 5 && !link.read(16).empty(); ++i) {}
+}
 
 struct ServiceSession {
   ServiceLink& link;
   FrameReader reader;
   uint8_t seq = 0;
   unsigned timeoutMs;
-  std::function<void(const std::string&)> log;
+  const std::function<void(const std::string&)>& log;
   uint8_t selector = 0x4F;
+  uint8_t advertisedSelector = 0;
+  bool answered = false;
+
+  void say(const std::string& text) const {
+    if (log) log(text);
+  }
+
+  void wake() {
+    link.wake();
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  }
 
   MbusParsed waitReply(uint8_t expectedType, uint8_t expectedCmd, unsigned overrideMs = 0) {
     const auto deadline = Clock::now() + std::chrono::milliseconds(overrideMs ? overrideMs : timeoutMs);
     for (;;) {
-      auto chunk = link.read(200);
-      if (!chunk.empty()) reader.feed(View(chunk));
+      reader.poll(link.read(12));
       while (auto frame = reader.next()) {
-        if (frame->dst == 0xFF || frame->dst == 0x00) continue;  // hello / echo
-        if (frame->dst != 0x10) continue;
-        if (frame->type == 0x7F) continue;  // command ACK
+        if (answered && startupFrame(*frame)) throw MbusRestart();
+        if (frame->src != 0 || frame->dst != 0x10) continue;  // startup / echo
+        if (frame->type == 0x7F) {
+          if (frame->seq == seq) answered = true;
+          continue;
+        }
         if (frame->type != expectedType) continue;
         if (expectedType == 0x40 &&
             (frame->payload.size() < 3 || frame->payload[2] != expectedCmd))
           continue;
         const auto ack = mbusAck(0x00, 0x10, frame->seq);
         link.write(View(ack));
+        answered = true;
         seq = frame->seq;
         reader.clear();  // Drop any retransmissions of this reply already buffered.
         return *frame;
       }
-      require(Clock::now() < deadline, "Service reply timeout");
+      if (Clock::now() >= deadline)
+        throw ReplyTimeout(link.relayPowered()
+            ? "No MBUS reply. Check the cable and charger relay."
+            : "No MBUS reply. Switch the phone on normally and wait for startup before retrying.");
     }
   }
 
@@ -147,59 +195,8 @@ bool serviceParseSimlock(View data, std::array<std::string, 4>& locks) {
 }
 
 namespace {
-bool readOptionalText(ServiceSession& s, const std::function<void(const std::string&)>& say,
-                      uint8_t cmd, uint8_t sub, bool includeSub, uint8_t expectCmd,
-                      size_t offset, const char* label, std::string& field) {
-  try {
-    const auto reply = s.command(cmd, sub, includeSub, {}, expectCmd,
-                                 std::min(s.timeoutMs, 800u));
-    auto text = serviceReplyText(reply.payload, offset);
-    if (text.empty()) return false;
-    field = std::move(text);
-    say(std::string(label) + " " + field);
-    return true;
-  } catch (const Error&) {
-    ++s.seq;
-    return false;
-  }
-}
-
-void readExtendedInfo(ServiceSession& s, ServiceResult& result,
-                      const std::function<void(const std::string&)>& say) {
-  if (!result.romver.empty())
-    say("DSP internal " + result.romver);
-  readOptionalText(s, say, 0xC8, 0x10, true, 0xC8, 5, "Software version",
-                   result.softwareVersion);
-  readOptionalText(s, say, 0xCA, 0x01, true, 0xCA, 5, "Product code", result.productCode);
-  readOptionalText(s, say, 0xC8, 0x12, true, 0xC8, 5, "Language pack",
-                   result.languagePack);
-  readOptionalText(s, say, 0xC8, 0x02, true, 0xC8, 5, "MCU checksum", result.mcuChecksum);
-  readOptionalText(s, say, 0xC8, 0x0C, true, 0xC8, 5, "ASIC", result.asicVersion);
-  readOptionalText(s, say, 0xC8, 0x0D, true, 0xC8, 5, "COBBA", result.cobbaVersion);
-  readOptionalText(s, say, 0xC8, 0x03, true, 0xC8, 5, "DSP external", result.dspExternal);
-  readOptionalText(s, say, 0x6E, 0x01, true, 0x6E, 5, "Security code",
-                   result.securityCode);
-  readOptionalText(s, say, 0xCA, 0x02, true, 0xCA, 5, "Order number",
-                   result.orderNumber);
-  readOptionalText(s, say, 0xCA, 0x03, true, 0xCA, 5, "Product serial",
-                   result.productSerial);
-  readOptionalText(s, say, 0xCA, 0x04, true, 0xCA, 5, "Basic product code",
-                   result.basicProductCode);
-  readOptionalText(s, say, 0xCC, 0x02, true, 0xCC, 5, "Manufacture month",
-                   result.manufactureMonth);
-  readOptionalText(s, say, 0xCC, 0x04, true, 0xCC, 5, "Purchase date",
-                   result.purchaseDate);
-  try {
-    const auto reply = s.command(0x8A, 0x00, true, {}, 0x8A, std::min(s.timeoutMs, 800u));
-    if (reply.payload.size() >= 5 + 16 &&
-        serviceParseSimlock(View(reply.payload.data() + 5, 16), result.simlock)) {
-      result.haveSimlock = true;
-      for (size_t i = 0; i < result.simlock.size(); ++i)
-        say("SIMlock " + std::to_string(i + 1) + " " + result.simlock[i]);
-    }
-  } catch (const Error&) {
-    ++s.seq;
-  }
+uint8_t selectorOf(const MbusParsed& reply) {
+  return reply.payload.size() >= 6 ? reply.payload[5] : 0;
 }
 
 void runPrologue(ServiceSession& s, ServiceResult& result,
@@ -208,17 +205,12 @@ void runPrologue(ServiceSession& s, ServiceResult& result,
   // DCT3 firmware enables its MBUS receiver after a low/break-like wake
   // sequence. Sending a few zero bytes at 9600-8O1 produces that pattern
   // without leaving the line stuck low; the phone ignores them until 0x1F.
-  s.link.wake();
-  std::this_thread::sleep_for(std::chrono::milliseconds(30));
-  const auto selectorOf = [](const MbusParsed& reply) -> uint8_t {
-    return reply.payload.size() >= 6 && reply.payload[5] != 0x00 ? reply.payload[5] : 0;
-  };
-  uint8_t enableSelector = 0;
+  s.wake();
   try {
     const auto enable = s.command(0x64, 0x01, true, {}, 0x64, std::min(s.timeoutMs, 1500u));
-    enableSelector = selectorOf(enable);
-  } catch (const Error&) {
-    say("No reply to enable extended commands; continuing");
+    s.advertisedSelector = selectorOf(enable);
+  } catch (const ReplyTimeout&) {
+    say("No reply to enable extended commands. Continuing with service mode.");
   }
   const auto helloFrame = mbusCommand(0x64, 0x02, true, {}, s.seq);
   MbusParsed hello;
@@ -227,7 +219,7 @@ void runPrologue(ServiceSession& s, ServiceResult& result,
     try {
       hello = s.waitReply(0x40, 0x64);
       break;
-    } catch (const Error&) {
+    } catch (const ReplyTimeout&) {
       if (attempt + 1 >= 3) throw;
       say("No reply to service wake-up, retrying");
       std::this_thread::sleep_for(std::chrono::milliseconds(150));
@@ -238,8 +230,8 @@ void runPrologue(ServiceSession& s, ServiceResult& result,
   // path, 0x7E on the 5210 v5.40 path and 0x75 on the 8250 v6.04 path.
   // Prefer the 64/02 value when present and fall back to 64/01.
   const uint8_t helloSelector = selectorOf(hello);
-  if (helloSelector) s.selector = helloSelector;
-  else if (enableSelector) s.selector = enableSelector;
+  if (helloSelector) s.advertisedSelector = helloSelector;
+  if (s.advertisedSelector) s.selector = s.advertisedSelector;
   result.selector = s.selector;
   say("Service record selector 0x" + hex(s.selector, 2));
   if (s.selector == 0x57) {
@@ -270,7 +262,8 @@ void readMsid(ServiceSession& s, ServiceResult& result, const ProvisionIdentity*
               const std::function<void(const std::string&)>& say) {
   say("Read MSID (B4)");
   auto msidReply = s.security(0xB4, {});
-  if (msidReply.payload.size() >= 5 + 13) {
+  if (msidReply.payload.size() >= 5 + 13 && msidReply.payload[3] == 1 &&
+      msidReply.payload[4] == s.selector) {
     std::copy(msidReply.payload.begin() + 5, msidReply.payload.begin() + 18,
               result.msid.begin());
     decodeMsid(View(result.msid), result.flashCrc, result.cobba, result.hash);
@@ -290,7 +283,7 @@ void readMsid(ServiceSession& s, ServiceResult& result, const ProvisionIdentity*
       }
     }
   } else {
-    say("WARNING: phone returned a short B5 reply (" +
+    say("WARNING: phone returned an invalid B5 reply (" +
         std::to_string(msidReply.payload.size()) + " bytes); MSID not available");
   }
 }
@@ -307,6 +300,147 @@ void readOriginalImei(ServiceSession& s, ServiceResult& result) {
     result.originalImei.assign(reinterpret_cast<const char*>(reply.payload.data() + 5), 15);
   }
 }
+
+// Only the identity reader can resume on a new boot. A provision, reset or
+// power-down must never replay its last request after a lost reply.
+class IdentityReader {
+ public:
+  IdentityReader(ServiceSession& session, ServiceResult& result, const ServiceOptions& options)
+      : s(session), out(result), options(options) {}
+
+  void run() {
+    const auto say = [&](const std::string& text) { s.say(text); };
+    try {
+      runPrologue(s, out, say);
+    } catch (const MbusRestart&) {
+      restarted();
+    }
+    read("MSID", [&] { readMsid(s, out, nullptr, say); });
+    s.say("Read IMEI (66)");
+    read("IMEI", [&] { readImei(s, out); });
+    s.say("Read original IMEI (CC/01)");
+    read("original IMEI", [&] { readOriginalImei(s, out); });
+    if (out.romver.empty()) {
+      read("internal DSP", [&] { captureDspVersion(query(0xc8, 0x09), out); }, true);
+    } else {
+      ++step;
+    }
+    if (!out.romver.empty()) s.say("DSP internal " + out.romver);
+    for (const auto& field : fields) {
+      read(field.name, [&] {
+        const auto reply = query(field.cmd, field.sub);
+        auto value = serviceReplyText(reply.payload, 5);
+        if (value.empty()) return;
+        out.*field.member = value;
+        s.say(std::string(field.name) + " " + value);
+      }, true);
+    }
+    read("SIMlock", [&] {
+      const auto reply = query(0x8a, 0);
+      if (reply.payload.size() < 21 ||
+          !serviceParseSimlock(View(reply.payload).subspan(5, 16), out.simlock)) return;
+      out.haveSimlock = true;
+      for (size_t i = 0; i < out.simlock.size(); ++i)
+        s.say("SIMlock " + std::to_string(i + 1) + " " + out.simlock[i]);
+    }, true);
+    if (out.restarts) {
+      // Do not persist a record assembled from different handsets or firmware.
+      ServiceResult check;
+      read("confirm handset", [&] { readMsid(s, check, nullptr, say); });
+      // As in readMsid, the free hash in the raw reply can vary across boots.
+      if (!out.haveMsid || !check.haveMsid)
+        throw ServiceUnavailable("The phone restarted before confirming its identity.");
+      require(out.cobba == check.cobba && out.hasCobba() &&
+                  out.flashCrc == check.flashCrc,
+              "COBBA or flash seed missing or changed across restarts. Read again on battery power.");
+      s.say("Confirmed the same COBBA and flash seed across " +
+            quantity(out.restarts, "phone restart") + ".");
+      if (out.hash != check.hash) s.say("The free MSID hash changed during startup.");
+    }
+    out.verified = !out.imei15.empty();
+    if (options.progress) options.progress("Read identity", total, total);
+  }
+
+ private:
+  struct Field {
+    uint8_t cmd, sub;
+    const char* name;
+    std::string ServiceResult::*member;
+  };
+  static constexpr Field fields[] = {
+      {0xc8, 0x10, "Software version", &ServiceResult::softwareVersion},
+      {0xca, 0x01, "Product code", &ServiceResult::productCode},
+      {0xc8, 0x12, "Language pack", &ServiceResult::languagePack},
+      {0xc8, 0x02, "MCU checksum", &ServiceResult::mcuChecksum},
+      {0xc8, 0x0c, "ASIC", &ServiceResult::asicVersion},
+      {0xc8, 0x0d, "COBBA", &ServiceResult::cobbaVersion},
+      {0xc8, 0x03, "DSP external", &ServiceResult::dspExternal},
+      {0x6e, 0x01, "Security code", &ServiceResult::securityCode},
+      {0xca, 0x02, "Order number", &ServiceResult::orderNumber},
+      {0xca, 0x03, "Product serial", &ServiceResult::productSerial},
+      {0xca, 0x04, "Basic product code", &ServiceResult::basicProductCode},
+      {0xcc, 0x02, "Manufacture month", &ServiceResult::manufactureMonth},
+      {0xcc, 0x04, "Purchase date", &ServiceResult::purchaseDate},
+  };
+  static constexpr uint32_t total = std::size(fields) + 6;
+  ServiceSession& s;
+  ServiceResult& out;
+  const ServiceOptions& options;
+  uint32_t step = 0;
+  bool needEnable = false;
+
+  MbusParsed query(uint8_t cmd, uint8_t sub) {
+    return s.command(cmd, sub, true, {}, cmd, std::min(s.timeoutMs, 800u));
+  }
+
+  void restarted() {
+    if (s.link.power() != Power::RelayOnly) throw MbusRestart();
+    ++out.restarts;
+    if (out.restarts == 1)
+      s.say("Phone restarted. Continuing read-only queries after each MBUS startup.");
+    needEnable = true;
+  }
+
+  void enable() {
+    s.reader.clear();
+    s.answered = false;
+    s.seq = 0;
+    finishStartupBurst(s.link);
+    s.wake();
+    // On short charger boots 64/02 can outlast the boot. 64/01 alone
+    // enables the read commands and advertises the security record selector.
+    const auto reply = s.command(0x64, 0x01, true, {}, 0x64, std::min(s.timeoutMs, 1500u));
+    const auto selector = selectorOf(reply);
+    require(selector && (!s.advertisedSelector || s.advertisedSelector == selector),
+            "Service record selector changed or was missing after the phone restarted.");
+    s.advertisedSelector = s.selector = out.selector = selector;
+    needEnable = false;
+  }
+
+  template <class Query>
+  void read(const char* name, Query request, bool optional = false) {
+    if (options.progress) options.progress(std::string("Reading ") + name, step, total);
+    ++step;
+    for (unsigned attempt = 0; ; ++attempt) {
+      try {
+        if (needEnable) enable();
+        request();
+        return;
+      } catch (const MbusRestart&) {
+        restarted();
+        if (attempt < 2) continue;
+        if (!optional || out.restarts > total * 2)
+          throw ServiceUnavailable(std::string("Phone repeatedly restarted before reading ") +
+                                   name + ".");
+        return;
+      } catch (const ReplyTimeout&) {
+        if (!optional || needEnable) throw;
+        ++s.seq;
+        return;
+      }
+    }
+  }
+};
 
 void writeOriginalImei(ServiceSession& s, std::string_view imei15,
                        const std::function<void(const std::string&)>& say) {
@@ -326,8 +460,9 @@ void requireSecurityAck(const MbusParsed& reply, uint8_t expectedCmd, uint8_t se
                         const char* what) {
   require(reply.payload.size() >= 4 && reply.payload[2] == expectedCmd,
           std::string("Malformed ") + what + " reply");
-  require(reply.payload[3] == 0x01,
-          std::string("Phone rejected ") + what + " (status 0x" + hex(reply.payload[3], 2) + ")");
+  if (reply.payload[3] != 0x01)
+    throw WriteRejected(std::string("Phone rejected ") + what + " (status 0x" +
+                        hex(reply.payload[3], 2) + ")");
   require(reply.payload.size() >= 6 && reply.payload[4] == selector,
           std::string("Phone rejected ") + what + " (selector 0x" +
               hex(reply.payload.size() >= 5 ? reply.payload[4] : 0, 2) + ", expected 0x" +
@@ -419,7 +554,7 @@ void serviceWriteAndVerify(ServiceSession& s, const ProvisionIdentity* id,
       };
       try {
         sendB6();
-      } catch (const Error&) {
+      } catch (const WriteRejected&) {
         if (s.selector != 0x4F) throw;
         say("B6 rejected; trying legacy IMEI write (67)");
         writeLegacyImei();
@@ -540,18 +675,8 @@ ServiceResult runServiceProvision(ServiceLink& link, const Model& model, std::st
 ServiceResult readServiceIdentity(ServiceLink& link, const ServiceOptions& options,
                                   const std::function<void(const std::string&)>& log) {
   ServiceSession s{link, {}, 0, options.timeoutMs, log};
-  auto say = [&](const std::string& text) {
-    if (log) log(text);
-  };
   ServiceResult result;
-  runPrologue(s, result, say);
-  readMsid(s, result, nullptr, say);
-  say("Read IMEI (66)");
-  readImei(s, result);
-  say("Read original IMEI (CC/01)");
-  readOriginalImei(s, result);
-  readExtendedInfo(s, result, say);
-  result.verified = !result.imei15.empty();
+  IdentityReader(s, result, options).run();
   return result;
 }
 
@@ -564,7 +689,7 @@ ServiceResult runServicePowerDown(ServiceLink& link, const ServiceOptions& optio
   ServiceResult result;
   try {
     runPrologue(s, result, say);
-  } catch (const Error& e) {
+  } catch (const ServiceUnavailable& e) {
     say(std::string("No MBUS service reply before power down: ") + e.what());
     return result;
   }
@@ -578,27 +703,103 @@ ServiceResult runServicePowerDown(ServiceLink& link, const ServiceOptions& optio
   return result;
 }
 
-BridgeServiceLink::BridgeServiceLink(Link& link, bool charger, unsigned bootWaitMs, ServiceBus bus)
-    : link_(link), bus_(bus) {
-  const char* prefix = bus_ == ServiceBus::Fbus ? "fbus" : "mbus";
-  link_.command(std::string(prefix) + " open" + (charger ? " charger" : ""));
-  const auto reply = link_.line(3000);
-  require(reply.starts_with(bus_ == ServiceBus::Fbus ? "FBUS OPEN" : "MBUS OPEN"),
-          "Bridge did not open service bus");
-  if (bootWaitMs) std::this_thread::sleep_for(std::chrono::milliseconds(bootWaitMs));
+BridgeServiceLink::BridgeServiceLink(Link& link, ServiceBus bus, Power power)
+    : link_(link), bus_(bus), power_(power) {
+  const bool mbus = bus_ == ServiceBus::Mbus;
+  const bool dsp = bus_ == ServiceBus::Dsp5510;
+  const bool charger = usesRelay(power);
+  require(!dsp || !charger, "5510 music DSP requires charger off");
+  std::string command = mbus ? "mbus open" : "fbus open";
+  if (dsp) command += " 5510-dsp";
+  if (charger) command += " charger";
+  const std::string prefix = mbus ? "MBUS OPEN" : "FBUS OPEN";
+  const auto expected = prefix + (charger ? " gpio21=1" : " gpio21=0") +
+                        (dsp ? " 5510-dsp" : "");
+  link_.command(command);
+  std::string reply;
+  try {
+    reply = link_.line(3000);
+  } catch (...) {
+    // A lost acknowledgement may have left the relay on. A constructor
+    // that throws never gets its destructor.
+    try { link_.command("off"); } catch (...) {}
+    throw;
+  }
+  open_ = reply.starts_with(prefix);
+  if (reply != expected) {
+    if (open_) close();
+    if (dsp)
+      throw Error("The station did not confirm swapped TX/RX. Update the ESP32 firmware "
+                  "and check that the bus is free.");
+    throw Error("Expected " + expected + ". Station replied " + reply +
+                ". Check the relay and service cable.");
+  }
+}
+
+void BridgeServiceLink::waitForBoot(const Observer& obs) {
+  cancelled_ = obs.cancelled;
+  obs.checkpoint();
+  if (!usesRelay(power_)) return;
+  obs.say(power_ == Power::DualRelay
+              ? "Battery and charger connected. Waiting for the phone to start."
+              : "Charger relay on. Waiting for the phone to start.");
+  obs.powerPrompt(PowerPrompt::StartingService);
+  // MBUS can idle high long before the firmware is listening. Use the
+  // phone's checksummed startup broadcast, with a bounded fallback for
+  // handsets that do not broadcast. Do not consume a passthrough client's data.
+  if (bus_ == ServiceBus::Mbus) {
+    FrameReader startup;
+    bool ready = false;
+    for (unsigned i = 0; i < 40 && !ready; ++i) {
+      obs.checkpoint();
+      startup.feed(transfer({}, 20));
+      while (const auto frame = startup.next())
+        if (startupFrame(*frame)) ready = true;
+    }
+    if (ready) {
+      finishStartupBurst(*this);
+      obs.say("MBUS startup broadcast received.");
+    }
+  } else {
+    // On a battery-fitted 8210, FBUS broadcasts well before it answers
+    // D1. Drain the boot traffic without mistaking it for a new restart.
+    // Keep Stop responsive and never send an early version query.
+    const unsigned settle = power_ == Power::RelayOnly ? 800 : 3000;
+    for (unsigned elapsed = 0; elapsed < settle; elapsed += 100) {
+      obs.checkpoint();
+      (void)transfer({}, 100);
+    }
+  }
+  obs.checkpoint();
+  obs.powerPrompt(PowerPrompt::None);
 }
 
 BridgeServiceLink::~BridgeServiceLink() {
   try {
-    link_.command(bus_ == ServiceBus::Fbus ? "fbus close" : "mbus close");
-    (void)link_.line(2000);
+    close();
   } catch (...) {
   }
 }
 
+void BridgeServiceLink::close() {
+  if (!open_) return;
+  const bool mbus = bus_ == ServiceBus::Mbus;
+  open_ = false;
+  try {
+    link_.command(mbus ? "mbus close" : "fbus close");
+    const auto reply = link_.line(2000);
+    require(reply == (mbus ? "MBUS CLOSED gpio21=0" : "FBUS CLOSED gpio21=0"),
+            "The station did not confirm closing the bus and releasing the charger relay.");
+  } catch (...) {
+    try { link_.command("off"); } catch (...) {}
+    throw;
+  }
+}
+
 Bytes BridgeServiceLink::transfer(View tx, unsigned waitMs) {
+  require(open_, "The service bus is closed");
   require(tx.size() <= 256 && waitMs <= 2000, "Service transaction exceeds station limits");
-  const bool fb = bus_ == ServiceBus::Fbus;
+  const bool fb = bus_ != ServiceBus::Mbus;
   std::string command = fb ? "fbus " : "mbus ";
   command += tx.empty() ? "read " : "xact " + encode(tx) + " ";
   link_.command(command + std::to_string(waitMs));
@@ -612,7 +813,10 @@ Bytes BridgeServiceLink::transfer(View tx, unsigned waitMs) {
 void BridgeServiceLink::write(View data) {
   if (std::getenv("DCT3_SERVICE_TRACE")) fprintf(stderr, "TX %s\n", encode(data).c_str());
   const bool ack = data.size() >= 4 && data[3] == 0x7F;
-  const auto reply = transfer(data, ack ? 20 : 600);
+  // Read the first bytes promptly. The frame readers reassemble the rest
+  // across polls. Waiting for a long fixed receive window here delays the
+  // ACK beyond the brief startup interval on a relay-powered handset.
+  const auto reply = transfer(data, ack ? 4 : 12);
   if (std::getenv("DCT3_SERVICE_TRACE")) fprintf(stderr, "RX %s\n", encode(reply).c_str());
   // An ACK has no command reply. Echoes and duplicate retransmissions
   // can arrive while the handset waits for the ACK.
@@ -620,7 +824,7 @@ void BridgeServiceLink::write(View data) {
 }
 
 void BridgeServiceLink::wake() {
-  if (bus_ == ServiceBus::Mbus) append(pending_, transfer(Bytes(8, 0), 100));
+  if (bus_ == ServiceBus::Mbus) append(pending_, transfer(Bytes(8, 0), 10));
 }
 
 Bytes BridgeServiceLink::read(unsigned timeoutMs) {
@@ -629,6 +833,7 @@ Bytes BridgeServiceLink::read(unsigned timeoutMs) {
     result.swap(pending_);
     return result;
   }
+  require(!cancelled_ || !cancelled_(), "Stopped at a transaction boundary");
   const auto reply = transfer({}, timeoutMs);
   if (std::getenv("DCT3_SERVICE_TRACE")) fprintf(stderr, "RX %s\n", encode(reply).c_str());
   return reply;

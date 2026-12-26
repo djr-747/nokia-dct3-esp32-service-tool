@@ -44,7 +44,8 @@ struct GdiCanvas final : Canvas {
       int h = f == Face::Large ? 18 : f == Face::Small ? 11 : f == Face::Fixed ? 14 : 13;
       fonts[i] = CreateFontW(
           -h, 0, 0, 0, (f == Face::Bold || f == Face::Large) ? FW_BOLD : FW_NORMAL, 0, 0, 0,
-          DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY, DEFAULT_PITCH,
+          DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
+          f == Face::Fixed ? FIXED_PITCH | FF_MODERN : DEFAULT_PITCH,
           f == Face::Fixed ? L"Courier New" : L"Tahoma");
     }
     oldFont = SelectObject(dc, fonts[0]);
@@ -109,7 +110,7 @@ struct GdiCanvas final : Canvas {
   }
 };
 Key translate(WPARAM key) {
-  if (key >= VK_F1 && key <= VK_F9) return Key(int(Key::F1) + int(key - VK_F1));
+  if (key >= VK_F1 && key <= VK_F10) return Key(int(Key::F1) + int(key - VK_F1));
   switch (key) {
     case VK_ESCAPE:
       return Key::Escape;
@@ -167,8 +168,9 @@ void paste(HWND window, Desktop& app) {
   if (!OpenClipboard(window)) return;
   if (auto data = GetClipboardData(CF_UNICODETEXT)) {
     if (auto text = static_cast<const wchar_t*>(GlobalLock(data))) {
-      size_t size = std::min<size_t>(GlobalSize(data) / sizeof(wchar_t), 4097);
-      app.paste(utf8(wstring(text, std::find(text, text + size, L'\0'))));
+      const auto size = std::min<size_t>(GlobalSize(data) / sizeof(wchar_t), 256 * 1024);
+      const auto end = std::find(text, text + size, L'\0');
+      if (end != text + size) app.paste(utf8(wstring(text, end)));
       GlobalUnlock(data);
     }
   }
@@ -204,6 +206,8 @@ struct AppWindow {
   LRESULT message(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
       case WM_CREATE:
+        app.copySelection = [this, hwnd] { copy(hwnd, app); };
+        app.requestPaste = [this, hwnd] { paste(hwnd, app); };
         DragAcceptFiles(hwnd, TRUE);
         SetTimer(hwnd, 1, 30, nullptr);
         break;
@@ -233,6 +237,9 @@ struct AppWindow {
       case WM_MOUSEMOVE:
         app.mouse(screen, GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
         break;
+      case WM_RBUTTONDOWN:
+        app.context(screen, GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+        break;
       case WM_LBUTTONDOWN:
       case WM_LBUTTONDBLCLK:
         SetCapture(hwnd);
@@ -261,6 +268,14 @@ struct AppWindow {
         break;
       }
       case WM_SYSKEYDOWN:
+        if (wp == VK_F10) {
+          app.key(Key::F10);
+          break;
+        }
+        if (wp >= 'A' && wp <= 'Z') {
+          app.key(Key::Other, string(1, char(wp)), false, false, true);
+          break;
+        }
         if (wp == VK_LEFT) {
           app.key(Key::Left, "", false, false, true);
           break;
@@ -269,10 +284,12 @@ struct AppWindow {
       case WM_KEYDOWN: {
         bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0,
              shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-        if (ctrl && wp == 'C')
-          copy(hwnd, app);
-        else if (ctrl && wp == 'V')
-          paste(hwnd, app);
+        if (ctrl && (wp == 'C' || wp == VK_INSERT))
+          app.clipboard(ClipboardAction::Copy);
+        else if ((ctrl && wp == 'V') || (shift && wp == VK_INSERT))
+          app.clipboard(ClipboardAction::Paste);
+        else if (ctrl && wp == 'A')
+          app.clipboard(ClipboardAction::SelectAll);
         else if (ctrl && wp >= 'A' && wp <= 'Z')
           app.key(Key::Other, string(1, char(wp)), true, shift);
         else if (auto k = translate(wp); k != Key::Other)

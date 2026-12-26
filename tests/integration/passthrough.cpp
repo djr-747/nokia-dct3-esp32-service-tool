@@ -1,4 +1,4 @@
-// No physical serial port. Exercise both sides of the Linux bridge,
+// No physical serial port. Exercise the Linux and Windows bridges,
 // including the full 512-byte station response and binary control bytes.
 #include <array>
 #include <cstdint>
@@ -16,7 +16,39 @@ Data response(bool mbus) {
 }
 }  // namespace
 
-#ifdef _WIN32
+#if defined(DCT3_TEST_DESKTOP_BRIDGE)
+#include "desktop.hpp"
+#include <thread>
+int main(int argc, char** argv) try {
+  using namespace dct3;
+  using namespace dct3::ui;
+  require(argc == 2, "Supply the bus under test");
+  const std::string bus = argv[1];
+  Options options;
+  options.request.port = "COM245";
+  options.storeRoot = "build/native/no-station-store";
+  Desktop app(options);
+  app.key(Key::F8);
+  app.perform(bus == "mbus" ? BridgeMbus : bus == "5510-dsp" ? BridgeDsp : BridgeFbus);
+  app.bridge.tty = "COM246";
+  app.perform(BridgeStart);
+  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+  while (app.busy && std::chrono::steady_clock::now() < until) {
+    app.tick();
+    if (app.bridge.status.received == response(bus == "mbus").size() && !app.stopping)
+      app.perform(Stop);
+    std::this_thread::sleep_for(std::chrono::milliseconds(4));
+  }
+  require(app.bridge.error.empty(), app.bridge.error);
+  require(!app.busy && app.bridge.status.sent == message.size() &&
+              app.bridge.status.received == 512 && app.bridge.status.endpoint.empty(),
+          "Win32 desktop passthrough did not transfer and close");
+  return 0;
+} catch (const std::exception& e) {
+  std::cerr << e.what() << '\n';
+  return 1;
+}
+#elif defined(_WIN32)
 #include <windows.h>
 int main(int argc, char** argv) {
   if (argc != 2) return 1;
@@ -116,9 +148,25 @@ void client(int fd, bool mbus, bool drop) {
   require(received == expected, "binary round trip");
 }
 
-void runTest(const string& bus, const string& echo, bool wine, bool cable = false) {
+struct TestMapping {
+  fs::path path, target;
+  void make(const fs::path& link, const char* tty) {
+    fs::create_symlink(tty, link);
+    path = link;
+    target = tty;
+  }
+  ~TestMapping() {
+    std::error_code ec;
+    if (!path.empty() && fs::read_symlink(path, ec) == target && !ec) fs::remove(path, ec);
+  }
+};
+void runTest(const string& bus, const string& echo, bool wine, bool cable = false,
+             bool windowsHost = false) {
   const bool mbus = bus == "mbus";
   const string upper = mbus ? "MBUS" : "FBUS";
+  const string uart = mbus ? "mbus" : "fbus";
+  const string mode = bus == "5510-dsp" ? " 5510-dsp" : "";
+  const bool relay = mode.empty() && (windowsHost || echo == "local");
   PairPty station, pair;
   fs::path mapping = fs::path("build/native") / ("com-" + std::to_string(getpid()));
   if (wine) {
@@ -130,12 +178,20 @@ void runTest(const string& bus, const string& echo, bool wine, bool cable = fals
     mapping = dir / "dosdevices/com246";
   }
   require(fs::symlink_status(mapping).type() == fs::file_type::not_found, "COM mapping exists");
+  TestMapping usb, peer;
   Process bridge, tool;
   std::vector<string> args{"dist/cli/dct3", "bridge", "--port", station.name, "--bus", bus};
+  if (relay) args.insert(args.end(), {"--power", "charger"});
   if (mbus) args.insert(args.end(), {"--echo", echo});
   if (cable) args.insert(args.end(), {"--tty", pair.name});
   else args.insert(args.end(), {"--link", mapping.string()});
-  bridge.start(args);
+  if (windowsHost) {
+    usb.make(mapping.parent_path() / "com245", station.name);
+    peer.make(mapping, pair.name);
+    bridge.start({"wine64", "build/native/test-windows-bridge.exe", bus});
+  } else {
+    bridge.start(args);
+  }
   bool opened = false, transferred = false, stop = false, closed = false;
   const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(25);
   string pending;
@@ -143,7 +199,7 @@ void runTest(const string& bus, const string& echo, bool wine, bool cable = fals
     require(!bridge.done(), "Bridge quit early");
     if (tool.pid > 0 && tool.done()) {
       stop = true;
-      kill(bridge.pid, SIGINT);
+      if (!windowsHost) kill(bridge.pid, SIGINT);
     }
     pollfd input{station.master, POLLIN, 0};
     if (!poll(&input, 1, 100)) continue;
@@ -157,10 +213,10 @@ void runTest(const string& bus, const string& echo, bool wine, bool cable = fals
     pending.erase(0, pos + 1);
     string reply = upper;
     if (!opened) {
-      require(cmd == bus + " open", "open without charger");
+      require(cmd == uart + " open" + (relay ? " charger" : mode), "wrong relay mode");
       opened = true;
-      reply += " OPEN gpio21=0";
-      if (wine)
+      reply += (relay ? " OPEN gpio21=1" : " OPEN gpio21=0") + mode;
+      if (wine && !windowsHost)
         tool.start({"wine64", "build/native/test-com.exe", bus});
       else {
         tool.pid = fork();
@@ -177,12 +233,12 @@ void runTest(const string& bus, const string& echo, bool wine, bool cable = fals
           }
         }
       }
-    } else if (cmd == bus + " close") {
-      require(stop, "premature close");
+    } else if (cmd == uart + " close") {
+      require(stop || (windowsHost && transferred), "premature close");
       closed = true;
       reply += " CLOSED gpio21=0";
-    } else if (cmd != bus + " read 4") {
-      require(!transferred && cmd == bus + " xact " + encode(message) + " 4", "binary request");
+    } else if (cmd != uart + " read 4") {
+      require(!transferred && cmd == uart + " xact " + encode(message) + " 4", "binary request");
       transferred = true;
       for (auto b : response(mbus)) reply += " " + hex(b, 2);
     } else {
@@ -192,9 +248,16 @@ void runTest(const string& bus, const string& echo, bool wine, bool cable = fals
     send(station.master, View(reinterpret_cast<const uint8_t*>(reply.data()), reply.size()));
   }
   require(closed && transferred, "missing transfer or close");
+  if (windowsHost && tool.pid > 0) {
+    for (int i = 0; i < 100 && !tool.done(); ++i) usleep(10000);
+    require(tool.pid == -1, "client never received the Win32 bridge response");
+  }
   for (int i = 0; i < 100 && !bridge.done(); ++i) usleep(10000);
-  require(bridge.pid == -1 && !fs::is_symlink(mapping), "bridge shutdown or link cleanup");
-  std::cout << "PASS " << bus << " " << echo << (wine ? " Wine COM246" : " PTY") << std::endl;
+  require(bridge.pid == -1 && (windowsHost || !fs::is_symlink(mapping)),
+          "bridge shutdown or link cleanup");
+  std::cout << "PASS " << bus << " " << echo
+            << (windowsHost ? " Windows desktop COM245/COM246" : wine ? " Wine COM246" : " PTY")
+            << std::endl;
 }
 }  // namespace
 
@@ -203,7 +266,10 @@ int main(int argc, char** argv) {
     bool wine = argc == 2 && std::string(argv[1]) == "--wine";
     runTest("mbus", "wire", wine);
     runTest("fbus", "wire", wine);
-    if (!wine) {
+    runTest("5510-dsp", "wire", wine);
+    if (wine) {
+      for (auto bus : {"mbus", "fbus", "5510-dsp"}) runTest(bus, "wire", true, true, true);
+    } else {
       runTest("mbus", "local", false);
       runTest("mbus", "off", false, true);
     }

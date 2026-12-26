@@ -42,7 +42,7 @@ string utf8(const char* s, int len) {
   return out;
 }
 Key translate(KeySym sym) {
-  if (sym >= XK_F1 && sym <= XK_F9) return Key(int(Key::F1) + int(sym - XK_F1));
+  if (sym >= XK_F1 && sym <= XK_F10) return Key(int(Key::F1) + int(sym - XK_F1));
   switch (sym) {
     case XK_Escape:
       return Key::Escape;
@@ -311,6 +311,8 @@ int desktop(const Options& opt) {
                ExposureMask | KeyPressMask | ButtonPressMask | ButtonReleaseMask |
                    PointerMotionMask | StructureNotifyMask);
   Transfer clipboard(d, win);
+  app.copySelection = [&] { clipboard.copy(app); };
+  app.requestPaste = [&] { clipboard.paste(); };
   XCanvas canvas(d, win);
   if (!opt.snapshot.empty()) {
     while (app.busy) {
@@ -329,7 +331,7 @@ int desktop(const Options& opt) {
     if (app.dirty) canvas.redraw(app, true);
     if (!XPending(d)) {
       pollfd fd{ConnectionNumber(d), POLLIN, 0};
-      if (poll(&fd, 1, app.busy ? 25 : -1) < 0 && errno != EINTR)
+      if (poll(&fd, 1, app.busy || app.pendingSubmenu >= 0 ? 25 : -1) < 0 && errno != EINTR)
         throw Error("X11 event wait failed");
       continue;
     }
@@ -366,7 +368,9 @@ int desktop(const Options& opt) {
           lastClick = twice ? 0 : b.time;
           lastX = b.x;
           lastY = b.y;
-        } else if (b.button == Button4 || b.button == Button5)
+        } else if (b.button == Button3)
+          app.context(canvas, b.x, b.y);
+        else if (b.button == Button4 || b.button == Button5)
           app.wheel(b.button == Button4 ? -1 : 1);
         break;
       }
@@ -383,10 +387,12 @@ int desktop(const Options& opt) {
         string typed = utf8(buf, n);
         if (ctrl && sym >= XK_A && sym <= XK_Z) sym += XK_a - XK_A;
         if (ctrl && sym >= XK_a && sym <= XK_z) typed = char(sym);
-        if (ctrl && sym == XK_c)
-          clipboard.copy(app);
-        else if (ctrl && sym == XK_v)
-          clipboard.paste();
+        if (ctrl && (sym == XK_c || sym == XK_Insert))
+          app.clipboard(ClipboardAction::Copy);
+        else if ((ctrl && sym == XK_v) || (shift && sym == XK_Insert))
+          app.clipboard(ClipboardAction::Paste);
+        else if (ctrl && sym == XK_a)
+          app.clipboard(ClipboardAction::SelectAll);
         else {
           auto k = translate(sym);
           if (k != Key::Other && k != Key::Space) typed.clear();

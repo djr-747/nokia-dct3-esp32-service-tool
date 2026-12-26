@@ -1,4 +1,4 @@
-# DCT3 Flasher 0.2.3
+# DCT3 Flasher 0.2.4
 
 The Linux and Windows desktops share a C++20 programming engine with the
 CLI. The flasher uses the MAD2 boot ROM. It works without a stock firmware
@@ -10,7 +10,37 @@ Identity values in command examples are placeholders. Replace them with
 values for a handset you are authorized to service. Keep actual handset
 identifiers and flash images out of Git.
 
-![Both progress bars during an 8210 write](images/desktop-emulator.png)
+| Second backup pass | Full readback after a write |
+| --- | --- |
+| [![The Windows desktop halfway through its second complete NOR read](images/workstation-backup.png)](images/workstation-backup.png) | [![A verified 8210 backup selected as Base during final readback at 80 percent](images/workstation-readback.png)](images/workstation-readback.png) |
+
+The Windows build is connected to a simulated 8210 in these examples. The
+[handset emulator](images/desktop-emulator.png) also shows progress on the LCD.
+
+## Desktop workspace
+
+The desktop groups automatic outputs by model, product code and COBBA under
+`dct3-output` or the output folder you select. The date and time are UTC.
+An example workspace for a single handset looks like this.
+
+```text
+dct3-output/
+  8210-NSM-3_00821042/
+    2026-12-26_09-15-02Z_NOR-backup/
+      A.fls  B.fls  A.audit  B.audit  pair.txt
+    2026-12-26_09-23-00Z_NOR-edited.fls
+    2026-12-26_09-28-36Z_write-MCU-PPM/
+      readback.fls  readback.fls.audit  readback.fls.write.log
+```
+
+Unassigned captures and emulator sessions use distinct folders. Repeated
+operations in the same second get a numeric suffix. An explicit new output
+filename keeps its exact path. Existing exports and CLI paths stay in place.
+
+Open **Library** with **Ctrl+L**. The active handset is independent of the
+selection in the tree. **Phone → Profile details** shows the model defaults.
+**F10** opens the menu bar. **F8** opens [serial passthrough](wine.md)
+for FBUS, MBUS or 5510 Music DSP servicing.
 
 ## Messages and status
 
@@ -21,6 +51,11 @@ if the display cuts it short. Drag across a field to select part of it.
 Selection works during a transfer. Home and End move to the oldest and
 newest messages. End resumes following the live log. In a terminal,
 Ctrl+C still requests a stop. Redact identifiers before sharing logs.
+
+Click a value in the library, a message or a preview to select its full text.
+**Ctrl+A** selects the whole record or message. **Ctrl+C** copies the selection.
+Use **Ctrl+V** in an editable field or right-click for clipboard commands.
+Copying a wrapped path or digest preserves the original value.
 
 ## Phones with a separate EEPROM
 
@@ -33,6 +68,20 @@ output directory or a time-stamped name in `dct3-output`. The flash
 scope, selected firmware and Fast checkbox have no effect here.
 See [external EEPROM recovery](eeprom.md) for CLI commands, offline identity
 provisioning and limits.
+
+## Virtual and physical write order
+
+The parked emulator writes from the lowest selected CPU byte address
+upwards. The first sector contains the reset vectors when the scope
+includes them. The preview, simulation of an emulator backup, differential
+write and fast write follow that order. Pages within each sector also
+advance upwards. A partial erase block is rebuilt with its surrounding
+bytes preserved. The file offset is always the CPU address minus
+`0x200000`.
+
+A physical handset retains its recovery order. Program sectors and then
+settings are visited downwards, with the vector sector last. Independent
+backup read passes keep their original directions.
 
 ## Open the emulator and desktop
 
@@ -154,28 +203,75 @@ and generate a filename. The CLI requires a filename for a single file.
 | Full flash | `--scope full` | Replace every byte from an exact-size flat image. With addressed FIASCO, include supplied settings records and retain unsupplied settings. |
 | Erase range | `--scope blank --start HEX --end HEX` | Set the selected bytes to FF and reconstruct neighbouring data. Supply no image. |
 
-The MCU and PPM split is a software convention. The physical boundaries
-are NOR erase blocks. The owner's custom 8210 image uses `34D358` for its
-PPM, whereas a release example uses `340000`. Model examples populate
-the map until a marker is found. The partition modes require a real
-marker. Use raw placement for an unlabelled program or a custom split.
+### Cross-flashing and custom layouts
 
-The receiving board determines the loader, screen and flash capacity.
-A donor product mismatch produces a warning in Plan and before a write.
-Leave the actual board selected when testing different firmware of the
-same capacity. MCU and PPM version checks catch mixed releases during
-assembly. Neither the emulator nor the host changes the board profile
-on warm reboot. A fresh FUBU launch can choose a board from its contents
-unless the launcher supplies an explicit model.
+Choose the receiving **Phone** first. Its board profile controls BT2,
+power, display, SRAM and I²C wiring. Keep it selected if the installed
+program or a donor reports a different product. A full image must match
+the fitted capacity. A partial image must fit the chosen CPU range. No
+model-pair list is required. Chip detection, erase geometry, identity
+review and EEPROM approval still apply. Matching sizes alone cannot
+guarantee boot or RF compatibility.
 
-`--custom` treats input
-as flat bytes, including a file whose first byte is `0B`. A short custom
-program overlays bytes from `200000` up to the settings boundary. Bytes
-beyond the input are retained. Emulator program mode also accepts
-unlabelled flat binaries automatically. Explicitly select `--custom` for
-an ambiguous short binary beginning with `0B`. Full mode on the emulator
-accepts a full-size unlabelled flat image. An arbitrary image can be
-programmed successfully and still fail to boot.
+When the MCU product changes, review shows both product codes and calls
+out the EEPROM layout. The viewer and provisioning tools use the MCU's
+record offsets when one matching model has the same capacity and settings
+partition. An unknown or ambiguous MCU keeps the board defaults. This
+choice does not move data, resize a partition or convert an old layout.
+
+On the bench, an 8210 running 8290 v5.22 reported an invalid IMEI after
+switching to 8210 v5.31 with the 8290 settings and a refreshed FAID.
+The program and full readback had both verified. Restoring the same
+handset's v5.31 settings resolved the issue. MBUS and FBUS then reported
+the expected identity. If a phone behaves this way, keep the original
+backup and prepare a copy with settings for the installed firmware.
+
+Open **Flash → Flash layout** for a nonstandard chip or program. Use the
+matching station build for modified memory maps. The **NOR capacity** and
+4 MiB A21 setting must match the hardware. Changing them does not resize
+a backup or move the bytes in a file. Save a new verified backup for that
+configuration. For example, an offline map for a modified 8210 uses
+
+```sh
+dct3 layout --model 8210 --flash-mib 4 --a21 direct --chip 008988C4 --detail
+```
+
+Use `--a21 inverted` only if that is how the board is wired. A 4 MiB
+program from another model can be planned against a 4 MiB backup of the
+modified phone. The physical chip still has to match the selected window.
+
+The MCU and PPM split is a software convention. In a stock image the tool
+looks for a PPM marker. Model examples are suggestions. For relocated
+code or a nonstandard split, supply explicit CPU addresses in hexadecimal.
+**MCU start** is the first MCU byte, **PPM start** is the first PPM byte
+and **Last program byte** is inclusive. Leave fields empty for defaults.
+For a custom image without a recognised PPM footer, the last four bytes
+through that boundary supply the flash CRC. A write range that reaches
+the board's settings area still needs EEPROM review. To provision a
+copy, choose **Full flash** or **EEPROM only**.
+Choose **Custom** to treat the input as flat bytes, including a binary
+that happens to begin with `0B`. In the library, **Open original image**
+stages a flat image without rebuilding its identity.
+
+For example, with code already relocated for a 3330 and a PPM pack made
+for that build, first compare the proposed ranges offline. These addresses
+are examples. Take the actual values from your build.
+
+```sh
+dct3 plan --model 3330 --base before --custom --scope program \
+  --mcu-start 210003 --ppm-start 421FF9 --program-end 53FFF6 mcu.bin ppm.bin
+dct3 simulate --model 3330 --base before --custom --scope program \
+  --mcu-start 210003 --ppm-start 421FF9 --program-end 53FFF6 \
+  -o simulated.fls mcu.bin ppm.bin
+```
+
+The two files are supplied in MCU, PPM order. The tool places bytes at
+the requested addresses. It does not relocate executable code. A safe
+write rebuilds the affected sectors and retains the live bytes outside
+the requested span. Use the same limits for split and join. The
+`--scope raw` mode places one file at a single address. `--scope full`
+requires the full capacity and can change the settings. Use **Plan** and
+**Simulate** to review the result before connecting a writer.
 
 ### FIASCO releases
 
@@ -222,6 +318,12 @@ A raw patch, a blank range or a full replacement that changes any of these
 bytes requires the explicit warning button or `--overwrite-eeprom`. The
 checkbox for custom images does not approve EEPROM replacement.
 
+With an active handset, [identity review](store.md#reviewing-an-identity-before-writing)
+checks the assembled EEPROM and FAID before final confirmation. For an
+offline CLI check, pass `--store DIR --cobba HEX` when planning. If you
+intentionally keep a mismatch, repeat `--allow-identity-change` on the
+write. The checksum decision, EEPROM permission and digest still apply.
+
 ![Confirmation for a change to EEPROM](images/eeprom-warning.png)
 
 An intentional, exact restore on a disposable **emulator** can use
@@ -248,7 +350,7 @@ it.
 ```sh
 "$d" provision --model 8210 \
   --mcu mcu.bin --ppm ppm.bin --eeprom "8210 virgin eeprom 003D0000.fls" \
-  --imei IMEI_8210 --port /dev/ttyUSB0 --power charger \
+  --imei IMEI_8210 --port /dev/ttyUSB0 --power relay-only \
   -o provisioned.fls
 ```
 
@@ -362,9 +464,9 @@ normal image-seed path applies. For the separate I²C EEPROM workflow, pass
 image has `kill_faid_check`.
 
 To read only the handset COBBA identity, use `dct3 cobba --port PORT
---model M [--power charger|button]`. Direct MBUS/FBUS service commands
-are available through `dct3 service`; they use our own framing and
-provisioning records rather than external Windows tools.
+--model M [--power SETUP]`. Choose the [power setup](#power-and-recovery)
+that matches the wiring. `dct3 service` talks directly to the handset
+over MBUS or FBUS.
 
 The desktop **Provision image...** dialog can use the service command to
 prepopulate its identity fields. Choose the ESP32 port and power mode,
@@ -391,9 +493,10 @@ extra `0xFF` after the security-record checksum; without it the IMEI does
 not commit. `--verify-only` reads and checks the IMEI without writing;
 `--simlock` includes `BA`. `--power-off` sends the MBUS `CE/1D 00 04 00 00`
 phone-test power-down command (also available from the desktop **Phone**
-menu). Charger-mode flash starts use it automatically if the station reports
-`ERR not_rest`, so an already-powered handset can be turned off before the
-next flash operation. Except for selector `0x75`, `BA` writes all ten
+menu). With **Battery + relay**, a live phone gets this request before
+the flash loader starts. The host waits for idle service lines after the
+relay opens. If the lines stay active, switch the phone off manually and
+retry. An idle phone needs no shutdown request. Except for selector `0x75`, `BA` writes all ten
 EEPROM pair slots with the `ff 01..ff 0a` suffix for every advertised
 selector, including the extended-command selectors such as `0x4F`, `0x57`,
 `0x7E`, `0x46`, `0x4B`, `0x4C`, `0x58`, `0x59`, `0x5A` and `0x7D`. The
@@ -408,8 +511,9 @@ original IMEI and `CC/01` readback. `CD/01` carries the 15 IMEI digits as
 numeric byte values (`3,5,0,...`), matching the 8250 service protocol.
 The final `65/08` UI settings reset is optional with `--no-reset` (or the
 desktop **Reset settings** checkbox). On a physical bridge use
-`--power button` when the handset is already powered on, or `--power
-charger` with a battery attached for a charger-started service session.
+`--power button` when the handset is already powered on. For a charger
+start with the battery fitted use `--power battery-relay` or, when both
+supplies switch together, `--power dual-relay`.
 
 `service --read` reports the software version, product code, order
 number, product and basic product serials, manufacture/purchase dates,
@@ -591,8 +695,10 @@ assumption unless specified with `--chip`.
 ### Real ESP32
 
 See [the measured pin map](../PINS.md) before connecting anything.
-The cable used here has white on GPIO18 **into the phone** and blue on
-GPIO19 **out of the phone**. GPIO25 drives MBUS open-drain. GPIO27
+For normal FBUS the cable used here has white on GPIO18 **into the phone**
+and blue on GPIO19 **out of the phone**. The dedicated **5510 Music DSP**
+mode swaps the ESP32 UART to TX19 and RX18. See the
+[5510 wiring notes](../PINS.md#nokia-5510-music-dsp). GPIO25 drives MBUS open-drain. GPIO27
 samples it. GPIO21 switches the charger positive. GPIO22 is reserved.
 
 Use a port such as `/dev/ttyUSB0` or `COM3`. `auto` requires one serial
@@ -606,7 +712,7 @@ d=dist/linux/dct3
 port=/dev/ttyUSB0
 "$d" ports
 "$d" status --port "$port"
-"$d" id --model 8210 --port "$port" --power charger
+"$d" id --model 8210 --port "$port" --power battery-relay
 "$d" read --model 8210 --port "$port" --lcd --start 200000 --end 20FFFF -o first64k.fls
 "$d" backup --model 8210 --port "$port" -o before
 "$d" audit --base before
@@ -614,18 +720,49 @@ port=/dev/ttyUSB0
 
 ### Power and recovery
 
-- **Charger relay** requires a relay board. RS01 holds GPIO21 high for the entire operation.
-  On this rig remove the battery. The cutoff is armed before applying
-  charger power. For a pulse only use `pulse --port PORT --ms 1000`.
-  The digital GPIO report alone cannot confirm contact closure.
-- **Power button** uses `--power button` with GPIO21 low. Disconnect the
-  charger, fit a charged battery and leave the phone off. At **WAIT** let
-  the phone switch off. If it stays on, reseat the battery. At **ARMED**
-  press power briefly and release it. The station waits up to 90 seconds
-  for idle lines and 60 seconds for a start. Stop or Ctrl+C cancels a
-  pending prompt. A complete backup normally takes one press. A separate
-  write needs another. The button sequence has been exercised with
-  simulated GPIOs.
+Select **Power** to match the bench. The desktop remembers the choice
+in an initialized store. An explicit `--power` takes priority. Both the
+desktop and CLI use the same station commands. GPIO21 reports its logic
+level only. The station cannot tell whether a battery is fitted or which
+contacts actually closed.
+
+- **Battery + relay** (`--power battery-relay`, the default) keeps the
+  battery connected. GPIO21 switches the charger. Start with the phone
+  off, or let the workstation request MBUS shutdown if the phone is on.
+  The loader releases the charger and requests CCONT shutdown at the end.
+- **Dual relay** (`--power dual-relay`) connects the battery and charger
+  together on GPIO21 high. Both disconnect when the job ends. The host
+  waits for the loader to acknowledge STOP before releasing the relay.
+- **Relay only** (`--power relay-only`, also `--power charger`) uses
+  the charger with the battery removed. It supports all available BT2
+  operations including NOR writes, I²C writes, verification and recovery.
+  A running-firmware service session may be too short without a battery.
+- **Battery + button** (`--power button`) leaves GPIO21 low. Disconnect the
+  charger and fit a charged battery directly. For flash, EEPROM or COBBA
+  leave the phone off. At **WAIT** switch off or reseat the battery.
+  At **ARMED** press the key briefly and release it. The station allows
+  90 seconds for idle lines and 60 seconds for a start. Stop or Ctrl+C
+  cancels a pending prompt. A complete backup normally takes one press.
+  For MBUS and FBUS, turn the phone on normally and wait for startup.
+
+For service with a relay, the host holds GPIO21 high through the session.
+The charger can wake the phone from off. A service packet requires running
+firmware. MBUS listens for a checksummed startup broadcast. FBUS allows
+three seconds for the firmware to start with a battery fitted. **Relay only**
+can resume individual MBUS identity queries across short boots. The host
+checks COBBA and the flash seed again before accepting a combined result.
+
+If a relay-powered identity read fails, the desktop offers **Retry** only
+after confirming that GPIO21 is low. Fit a battery independently of any
+relay, switch on and wait for startup. Retry repeats the read in manual
+mode. Cancel keeps the previous power setup. A terminal prompts once.
+Scripts exit with a message to repeat the read with `--power button`.
+This fallback never replays a write. After a matched full readback on a
+selected handset, the desktop offers a separate post-boot service check.
+
+Use `pulse --port PORT --ms 1000` for a relay test. On a dual-relay bench
+that pulse connects both supplies.
+
 - `status` should report `RS01  One start per operation`. Legacy bridges
   cycle the charger between segments. The host refuses multi-start button
   transfers on them. Single ID remains available on button-capable v2
@@ -695,7 +832,11 @@ the saved file with the approved target.
 
 ### Sector order
 
-Both write paths process program sectors from high to low, then settings
+For a parked emulator, preview, simulation, safe retry planning and
+fast writes follow ascending CPU addresses, including the vector sector
+first when selected. The physical order below is used for recovery.
+
+On hardware both write paths process program sectors from high to low, then settings
 sectors from high to low. If the sector at `0x200000` needs writing, it
 goes last. Within each sector the loader programs pages at increasing
 addresses. File offsets, word order and the [board address map](flash-catalogue.md#four-mib-address-maps)
@@ -725,22 +866,26 @@ two VERIFY probes and the per-sector/final wire readbacks:
     -o journal-base.fls target.fls
 ```
 
-The host builds an erase-plus-program plan for the selected scope without
-reading the phone. Each sector uses the `EraseBlind` (`C3J1` op 4) job;
-program jobs following it target the known erased baseline. The ARM
+Check the exact erase units first with `plan --fast` and the same input,
+layout and chip. Fast mode skips the live pre-read. Each selected sector
+uses the `EraseBlind` (`C3J1` op 4) job, then programs against the erased
+baseline. A short custom file ends at its last byte. Supply a Base for
+partial sectors or gaps between MCU and PPM so the plan can rebuild those
+bytes from the backup. If those bytes may have changed, use a safe write. The ARM
 loader still checks the chip/CFI geometry, erases, programs and verifies
 every programmed word and block CRC (`after_crc`) and returns the checked
 `C3R1` reply. The host validates the batch chain and every reply. No full
 readback is sent over the wire unless `--verify` is supplied.
 
-`--base IMAGE_OR_DIR` is optional in fast mode. When supplied, its path
-and digest are recorded in the journal as a recovery image so the previous
-state can be restored; fast planning still writes the requested target
-blind. Without `--base`, the journal records `backup none`. If a fast
+For whole sectors, `--base IMAGE_OR_DIR` is optional. The journal records
+the path and digest of a supplied backup for recovery. Fast mode assumes
+those bytes are current. Without `--base`, the journal records `backup none`. If a fast
 write fails without a backup image, the journal receives
 `recovery no-backup-image` and the error reports that a complete image
-must be re-flashed; with a backup it records the backup path. `--verify`
-performs the normal full reverse readback and saves the readback/audit.
+must be re-flashed. With a backup it records the backup path. `--verify`
+reads back the entire flash for a complete target. For a partial fast plan
+without a Base, only the written sectors can be compared. The journal and
+history identify that limited check. It cannot become a verified Base.
 `--no-verify` may also be used on the safe path to skip wire readbacks
 while retaining the live pre-read and plan. The emulator supports the
 same fast flags (`emu-flash --fast [--verify|--no-verify]`).
@@ -766,9 +911,10 @@ batches. A new write starts at the board default. Boards already at
 `16/8/6` stay there. An explicit `--pup-timing` fixes the timing for the run.
 The host can do this with existing RS01 stations that report the pin levels.
 
-In charger mode the phone must switch off when the relay drops. If a battery
-keeps it running, the station reports `ERR not_rest`. Wait for the transfer to
-stop before disconnecting power. Check the cable and contacts before another
+With a directly fitted battery, a lost loader session can leave the phone
+on even after the relay opens. A partially flashed phone may be unable to
+answer MBUS shutdown. If the station reports `ERR not_rest`, wait for the
+transfer to stop before switching off or disconnecting power. Check the cable and contacts before another
 attempt. A phone with a partly written program may need a fresh flash through
 the mask ROM.
 
@@ -784,18 +930,23 @@ the remaining changes against the current NOR or restore `.before`.
 
 ## Compressed transfers and BusC
 
-`--compress-read` and `--compress-write` independently enable LZ4-framed
-transfers on the slow PUP wire. They are off by default so existing raw RS01
-behavior remains the reference. The **Flash** menu in the desktop has the
-two toggle items; the same switches work on every CLI command that reads or
-writes:
+The CLI and a new desktop workspace request LZ4 for NOR reads and writes
+by default. This includes both backup passes, live comparisons, preflight
+batches, Verify and write readbacks. Compression changes the transfer on
+the handset wire. Saved files, hashes and the decision to run a readback
+are independent. A fast write still needs `--verify` for wire readback.
+
+The **Flash** menu has separate **LZ4 reads and verification** and
+**LZ4 writes** switches. The desktop remembers existing choices in the
+workspace store. Explicit command-line switches take precedence. Use
+`--no-compress-read` or `--no-compress-write` to force raw transfers in
+one direction, or both together to disable LZ4. `--compress-read` and
+`--compress-write` still work for scripts that select LZ4 explicitly.
 
 ```sh
-"$d" read --compress-read --model 5210 --port /dev/ttyUSB0 -o phone.fls
-"$d" verify --compress-read --model 5210 --port /dev/ttyUSB0 phone.fls
-"$d" write --fast --compress-write --verify --compress-read \
-    --model 5210 --port /dev/ttyUSB0 --scope full --overwrite-eeprom \
-    --confirm "$sha256" -o readback.fls target.fls
+"$d" read --model 5210 --port /dev/ttyUSB0 -o phone.fls
+"$d" verify --model 5210 --port /dev/ttyUSB0 phone.fls
+"$d" verify --no-compress-read --model 5210 --port /dev/ttyUSB0 phone.fls
 ```
 
 The board profile supplies the BusC word and SRAM size. The handset
@@ -815,8 +966,10 @@ the ESP32 validates the frame and decompresses to the same PAGE/PAGEZ
 contract. The physical link uses `SETUP`/`READX`/`BATCHX` resident commands;
 the emulator uses `readerz1/2/4` and `writerz<chip>` guests that execute the
 same codec, BusC write/readback and high-SRAM probe on the real ARM model.
-Raw fallback remains available by omitting `--compress-read` /
-`--compress-write`, or automatically on a profile without the capability.
+A block that would grow under LZ4 travels uncompressed in the same
+checked frame. A loader that cannot use the upper SRAM bank falls back
+to ordinary raw RS01. Internal RAM recovery, I²C and service-bus traffic
+do not use this transport.
 
 The implementation lives in
 [`xfer_codec.h`](../firmware/handset/xfer_codec.h); host/ESP tests cover
@@ -837,10 +990,10 @@ requested and must log the automatic raw RS01 fallback and use the
 configuration byte match the first four bytes of the corresponding stock
 fixture.
 
-On a fast write with only `--compress-read`, BusC/READX setup is deferred
-until the optional final readback starts, so raw programming is not preceded
-by a high-SRAM mapping change. `--compress-write` still performs `SETUP`
-before the first batch because the framed write path needs it.
+For a fast write with `--no-compress-write --verify`, the loader programs
+raw batches and defers `SETUP` until final readback. With LZ4 writes
+enabled, `SETUP` runs before the first batch. The audit records the
+sequence and page grouping after setup.
 
 The ESP32 chooses the bulk payload timing only after `RESIDENT`:
 `--pup-timing S,L,H`, `--read-timing L,H,G` and `--reply-timing L,H,G`

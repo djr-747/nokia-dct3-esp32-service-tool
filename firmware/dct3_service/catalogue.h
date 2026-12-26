@@ -109,7 +109,8 @@ struct Model {
   constexpr bool vpp() const { return externalVpp; }
   constexpr bool compressed() const { return busc != 0 && ramKib >= 128 && config != 0; }
 };
-constexpr Model models[] = {
+// Host code passes catalogue entries between translation units by address.
+inline constexpr Model models[] = {
 #include "boards.inc"
 };
 enum class Family : uint8_t { C3, B3, ST, Sharp, Amd, Atmel, I28F008, Array };
@@ -228,7 +229,7 @@ struct Chip {
     return offsetFromChip(sectorStartOffset(chipOffset(a, map)), map);
   }
 };
-constexpr Chip chips[] = {
+inline constexpr Chip chips[] = {
 #include "flash_chips.inc"
 };
 inline const Chip* findChip(uint32_t id) {

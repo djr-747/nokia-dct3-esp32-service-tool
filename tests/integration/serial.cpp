@@ -32,6 +32,7 @@ bool manualStart = false, batchSucceeded = false, powered = false, timer = false
 int master = -1;
 Bytes image(2 * MiB);
 const Model* eeBoard = nullptr;
+const char* installedProduct = nullptr;
 const Model* norBoard = &modelOf("8210");
 const Chip* norChip = &chipOf("008988c2");
 bool omitWiring = false;
@@ -187,7 +188,8 @@ void readPages(uint32_t start, unsigned pages, unsigned half, unsigned gap, uint
   }
   bt.back() = 255;
   if (eeBoard) {
-    auto tag = string("V P5.23\n12-12-00\n") + eeBoard->product + "\n(c) NMP.";
+    auto tag = string("V P5.23\n12-12-00\n") +
+               (installedProduct ? installedProduct : eeBoard->product) + "\n(c) NMP.";
     bt.insert(bt.begin() + 36, tag.begin(), tag.end());
   }
   for (size_t i = 1; i + 1 < bt.size(); ++i) bt.back() -= bt[i];
@@ -237,6 +239,8 @@ void handleBatch(size_t count, const uint8_t* code, uint32_t id, uint32_t lcd) {
 #include "resident_protocol.h"
 #undef DCT3_STATION
 
+enum class CloseFault { None, ChargerOff, WrongOperation, StillPowered };
+CloseFault closeFault = CloseFault::None;
 void serve(pid_t child, int stopAtBatch) {
   for (;;) {
     auto line = Serial.command();
@@ -302,6 +306,13 @@ void serve(pid_t child, int stopAtBatch) {
       }
       return;
     } else if (!legacy && line.starts_with("v3 ")) {
+      if (line == "v3 close powerdown" && closeFault != CloseFault::None) {
+        const string op = closeFault == CloseFault::WrongOperation ? "52454144" : "504f5745";
+        Serial.println("FAIL rs_send seq=1 op=" + op +
+                       " value=00000000 bits=192 first_bit=0 first_low=1 errors=192"
+                       " pins=0 active=1 clk=0/1 rx=0/0");
+        if (closeFault == CloseFault::StillPowered) Serial.println("DONE gpio21=1 rest=0");
+      }
       runResident(line.c_str() + 3, 0);
       if (residentActive()) {
         require(timer && locked && powered != manualStart, "Lost power during operation");
@@ -346,6 +357,11 @@ void invoke(const fs::path& dir, const string& name, std::vector<string> args, b
     args.insert(args.begin(), {"wine64", usbOnly ? "dist/cli/dct3.exe" : "dist/windows/dct3.exe"});
   args.insert(args.end(), {"--model", eeBoard ? eeBoard->name : norBoard->name, "--port",
                            winePrefix.empty() ? tty : "COM247"});
+  if (!eeBoard && norBoard != &modelOf(norBoard->name)) {
+    args.insert(args.end(), {"--flash-mib", std::to_string(norBoard->mib)});
+    if (norBoard->mib == 4)
+      args.insert(args.end(), {"--a21", norBoard->invertedA21() ? "inverted" : "direct"});
+  }
   std::vector<char*> argv;
   for (auto& a : args) argv.push_back(a.data());
   argv.push_back(nullptr);
@@ -390,6 +406,13 @@ string consoleOutput(const fs::path& path) {
   require(bool(in.read(text.data(), std::streamsize(size))), "Short test log " + pathText(path));
   return text;
 }
+void checkRecordedPair(const fs::path& store) {
+  // No --cobba or previous library. RS01 reports 00123456 in the bootstrap.
+  const auto snapshots = store / "boards/00123456/snapshots";
+  require(fs::is_directory(snapshots) && !fs::is_empty(snapshots) &&
+              fs::is_empty(store / "recovery") && fs::is_empty(store / "library/backup"),
+          "First backup was not filed under the detected handset");
+}
 void runEepromTests(const fs::path& dir) {
   image[0] = 0x20;
   for (const auto& name : {"5110", "6110", "6150", "8810"}) {
@@ -409,10 +432,17 @@ void runEepromTests(const fs::path& dir) {
       invoke(dir, prefix + "api-verify",
              {"eeprom", "verify", "--internal-ram", file("api")}, true);
     }
-    invoke(dir, prefix + "backup", {"eeprom", "backup", "-o", file("pair")}, true);
+    invoke(dir, prefix + "backup",
+           {"eeprom", "backup", "--store", file("library"), "-o", file("pair")}, true);
+    checkRecordedPair(dir / (prefix + "library"));
     require(readFile(dir / (prefix + "pair") / "A.bin") == original &&
                 readFile(dir / (prefix + "pair") / "B.bin") == original, "Bad EEPROM pair");
     if (name == std::string_view("6110")) {
+      installedProduct = "NSE-1";
+      invoke(dir, prefix + "cross-flashed",
+             {"eeprom", "verify", "--power", "relay-only", file("pair")}, true);
+      installedProduct = nullptr;
+      require(eeWrites == before && serialImage == original, "A firmware label changed I2C selection");
       transientEeErrors = 2;
       const auto failures = failedEeReads;
       invoke(dir, prefix + "retry-read", {"eeprom", "verify", file("pair")}, true);
@@ -498,11 +528,12 @@ void runMapTests(const fs::path& dir) {
   };
   const Case boards[] = {{"6210", 0x5f0000}, {"6250", 0x5f0000}, {"5210", 0x3f0000},
                          {"3330", 0x3f0000}, {"3350", 0x3f0000}, {"3410", 0x5f0000},
-                         {"5110", 0x2f0000}};
+                         {"5110", 0x2f0000}, {"8210@4D", 0x3f0000}, {"8210@4I", 0x5f0000}};
   for (auto [name, top] : boards) {
-    norBoard = &modelOf(name);
+    norBoard = &flashProfile(name);
     const auto& m = *norBoard;
-    norChip = &chipOf(m.mib == 1 ? "00898892" : "00898896");
+    norChip = &chipOf(m.mib == 1 ? "00898892" :
+                      std::string_view(m.name) == "8210" ? "008988C4" : "00898896");
     const string prefix = string(name) + "-";
     auto path = [&](const string& s) { return pathText(dir / (prefix + s)); };
     image.assign(m.size(), 0xff);
@@ -523,7 +554,6 @@ void runMapTests(const fs::path& dir) {
       std::vector<string> args{"write", "--fast", "--scope", "full", "--overwrite-eeprom", "--base",
                                path("original.fls"), "--custom", "--verify", "--confirm",
                                hash(target), "-o", path(label + ".fls"), path("full.fls")};
-      if (m.compressed()) args.insert(args.end(), {"--compress-write", "--compress-read"});
       invoke(dir, prefix + label, args, success);
       require(starts == previousStarts + 1, "Unexpected power cycle for " + label);
       if (!success) {
@@ -561,6 +591,70 @@ void runMapTests(const fs::path& dir) {
     require(sent == expected.size() && counter - pages == m.size() / Page, "Incomplete mapped restore");
     identical(image, target);
     identical(readFile(dir / (prefix + "restore.fls")), target);
+    if (prefix != "3330-" && prefix != "8210@4D-") continue;
+    // A real two-pass backup, cross-model program and readback through
+    // both ends of RS01. A donor product never selects the power or LCD.
+    invoke(dir, prefix + "backup", {"backup", "-o", path("base")}, true);
+    const bool fitted = prefix == "8210@4D-";
+    const string donor = fitted ? "NSM-4" : "NHM-5";
+    const uint32_t ppm = fitted ? 0x490000 : 0x421ff9;
+    const uint32_t end = fitted ? 0x580000 : 0x53fff7;
+    auto proposed = image;
+    const string tag = "V 5.31\n28-06-01\n" + donor + "\n";
+    std::copy(tag.begin(), tag.end(), proposed.begin() + 0x100);
+    const string header = string("PPM\0", 4) + tag;
+    std::copy(header.begin(), header.end(), proposed.begin() + (ppm - Base));
+    proposed[ppm - Base + 40] = 'A';
+    proposed[end - Base - 1] = 0x27;
+    auto donorBytes = proposed;
+    donorBytes[end - Base] ^= 0x81;
+    saveNew(dir / (prefix + "donor.fls"), donorBytes);
+    auto final = proposed;
+    // A live change in the custom tail must survive the write.
+    image[end - Base + 1] ^= 0x70;
+    final[end - Base + 1] = image[end - Base + 1];
+    expected = {probeBatch(image, Base, 1), probeBatch(image, Base, 6)};
+    const auto scoped = dct3::plan(*norChip, image, final, m.settings, 0, m.flashMap());
+    for (const auto& sector : scoped.sectors)
+      for (const auto& batch : sector.batches) expected.push_back(batch);
+    sent = 0;
+    invoke(dir, prefix + "cross",
+           {"write", "--base", path("base"), "--ppm-start", hex(ppm), "--program-end",
+            hex(end - 1), "--confirm", hash(proposed), "-o", path("cross.fls"),
+            path("donor.fls")}, true);
+    require(sent == expected.size() && consoleOutput(dir / (prefix + "cross.log")).find(donor)
+                                           != string::npos,
+            "Cross-model warning or requested flash batches missing");
+    identical(image, final);
+    identical(readFile(dir / (prefix + "cross.fls")), final);
+    if (!fitted) continue;
+
+    // No Base is available for the surrounding bytes. A short, aligned PPM
+    // covers one whole sector. Read the chip and verify exactly that sector.
+    Bytes patch(Main, 0xff);
+    patch[0] = 0x49;
+    patch.back() = 0x82;
+    saveNew(dir / (prefix + "patch.bin"), patch);
+    Bytes planImage(m.size(), 0xff);
+    std::copy(patch.begin(), patch.end(), planImage.begin() + (ppm - Base));
+    std::copy(patch.begin(), patch.end(), final.begin() + (ppm - Base));
+    const auto partial = fastPlan(m, *norChip, planImage, Scope::Ppm, ppm, ppm + Main);
+    expected.clear();
+    for (const auto& sector : partial.sectors)
+      for (const auto& batch : sector.batches) expected.push_back(batch);
+    sent = 0;
+    invoke(dir, prefix + "short",
+           {"write", "--fast", "--verify", "--scope", "ppm", "--ppm-start", hex(ppm),
+            "--program-end", hex(end - 1), "--custom", "--confirm", hash(planImage), "-o",
+            path("short.fls"), path("patch.bin")}, true);
+    identical(image, final);
+    identical(readFile(dir / (prefix + "short.fls")), final);
+    const auto log = consoleOutput(dir / (prefix + "short.fls.write.log"));
+    require(sent == expected.size() && partial.sectors.size() == 1 &&
+                log.find("verified-sector " + hex(ppm)) != string::npos &&
+                log.find("readback " + hash(final)) != string::npos &&
+                log.find("verified " + hash(planImage)) == string::npos,
+            "Unwritten bytes were erased or treated as verified");
   }
 }
 
@@ -600,14 +694,14 @@ void runButtonTests(const fs::path& dir) {
            {"read", "--power", "button", "--start", "200000", "--end", "201fff",
             "-o", pathText(dir / (label + ".fls"))}, success);
   };
-  badReadAt = reads;
+  badReadAt = reads + readzCalls;
   offsToContinue = 1;
   slice("button-resume", true);
   identical(readFile(dir / "button-resume.fls"), View(image).first(2 * Page));
   require(!starts && keys == 2 && !offsToContinue && log("button-resume").find("WAIT - switch") !=
                                                        string::npos, "Missing manual read retry");
   keys = 0;
-  badReadAt = reads;
+  badReadAt = reads + readzCalls;
   offsToContinue = 1;
   staleCobba = true;
   slice("button-swap", false);
@@ -621,7 +715,7 @@ void runButtonTests(const fs::path& dir) {
                               "--end", "200fff", "-o", pathText(dir / "dark.fls")}, true);
   expectDark = false;
   require(!starts && keys == 3, "Manual recovery energized a charger relay");
-  keys = reads = 0;
+  keys = reads = readzCalls = 0;
 }
 
 // Reproduce the final vector-sector transfer of a small custom program.
@@ -638,6 +732,9 @@ void runPayloadRetries(const fs::path& dir) {
   program[0] = 0x20;
   program[1] = board.config;
   program[0xc6b7] = 5;
+  // This replay fixture intentionally erases the rest of the program area.
+  // A short Custom file only covers the bytes it actually contains.
+  program.resize(board.preserve() - Base, 0xff);
   saveNew(dir / "payload.fls", program);
   Bytes target(board.size(), 0xff);
   std::copy(program.begin(), program.end(), target.begin());
@@ -653,7 +750,7 @@ void runPayloadRetries(const fs::path& dir) {
                              "--scope", "program", "--confirm", hash(target), "-o",
                              pathText(output), pathText(dir / "payload.fls")};
     if (manual) args.insert(args.end(), {"--pup-timing", "11,5,4"});
-    if (framed) args.push_back("--compress-write");
+    if (!framed) args.push_back("--no-compress-write");
     expected.clear();
     for (const auto& sec : plan.sectors) {
       retryFromBatch = expected.size();
@@ -717,20 +814,35 @@ void runTests(const fs::path& dir, bool full, bool recovery) {
   require(keys == 1 && !starts, "Old firmware single-press ID");
   keys = 0;
   legacy = false;
+  if (recovery) {
+    closeFault = CloseFault::ChargerOff;
+    invoke(dir, "id-relay-off", {"id"}, true);
+    closeFault = CloseFault::WrongOperation;
+    invoke(dir, "id-wrong-operation", {"id"}, false);
+    closeFault = CloseFault::StillPowered;
+    invoke(dir, "id-not-idle", {"id"}, false);
+    closeFault = CloseFault::None;
+    require(starts == 3 && !keys, "Unexpected additional start during shutdown");
+    starts = 0;
+  }
   if (recovery || !full) runButtonTests(dir);
   invoke(dir, "read",
          {"read", "--power", "button", "--start", "200FF9", "--end", "201080", "-o",
           path("slice.fls")},
          true);
   identical(View(image).subspan(0xff9, 0x88), readFile(dir / "slice.fls"));
-  require(keys == 1 && !starts && reads == 2, "Expected one button press for the entire read");
+  require(keys == 1 && !starts && reads == 0 && readzCalls == 2,
+          "Expected two default LZ4 pages from a single press");
   corrupt = true;
-  invoke(dir, "bad-crc", {"read", "--start", "200000", "--end", "200FFF", "-o", path("bad.fls")},
+  invoke(dir, "bad-crc", {"read", "--no-compress-read", "--start", "200000", "--end", "200FFF", "-o", path("bad.fls")},
          false);
   require(!fs::exists(dir / "bad.fls") && starts == 1, "CRC rejection");
   corrupt = false;
   if (!full) return;
-  invoke(dir, "backup", {"backup", "--power", "button", "-o", path("before")}, true);
+  invoke(dir, "backup",
+         {"backup", "--power", "button", "--store", path("library"), "-o", path("before")},
+         true);
+  checkRecordedPair(dir / "library");
   require(starts == 1 && keys == 2, "Manual backup start count");
   identical(image, readFile(dir / "before/A.fls"));
   identical(image, readFile(dir / "before/B.fls"));
@@ -738,15 +850,18 @@ void runTests(const fs::path& dir, bool full, bool recovery) {
     // Reject a page partway through a later segment. The discarded attempt
     // must leave no PAGE rows, and pass B continues the reopened session.
     const auto before = starts;
-    badReadAt = reads + 28;
-    offsToContinue = 1;
+    badReadAt = reads + readzCalls + 28;
+    // A real battery-out 8210 sometimes misses RS01 ready on the first restart.
+    failReadyAtStart = before + 2;
+    offsToContinue = 2;
     invoke(dir, "backup-reopen", {"backup", "-o", path("reopened")}, true);
-    require(starts == before + 2 && !offsToContinue, "Backup did not restart exactly once");
+    failReadyAtStart = ~0u;
+    require(starts == before + 3 && !offsToContinue, "Backup did not use its second retry");
     identical(image, readFile(dir / "reopened/A.fls"));
     identical(image, readFile(dir / "reopened/B.fls"));
     const auto a = readFile(dir / "reopened/A.audit");
     const auto log = string(a.begin(), a.end());
-    require(log.find("\nREOPEN 46001 213000 0\nSEG 218000 24 1 24\n") != string::npos,
+    require(log.find("\nREOPEN 46001 213000 1\nSEG 218000 24 2 25\n") != string::npos,
             "Missing evidence for restarted read segment");
     starts = before;
     badReadAt = ~0u;
@@ -808,6 +923,120 @@ void runTests(const fs::path& dir, bool full, bool recovery) {
   identical(target, image);
   identical(target, readFile(dir / "result.fls"));
   if (!recovery) {
+    // Program/raw writes preserve the handset settings. A live settings
+    // partition may change between backup and write; keep the new settings
+    // instead of rejecting the write or restoring the stale backup copy.
+    const std::string driftBase = "before-settings-drift";
+    invoke(dir, "backup-settings-drift",
+           {"backup", "--power", "button", "-o", path(driftBase)}, true);
+    const auto driftPair = readFile(dir / driftBase / "A.fls");
+    Bytes driftPatch(19, 255);
+    driftPatch[10] = 0x43;
+    saveNew(dir / "drift-patch.bin", driftPatch);
+    Bytes driftTarget = driftPair;
+    std::copy(driftPatch.begin(), driftPatch.end(),
+              driftTarget.begin() + (0x21FFF9 - Base));
+    const auto driftDigest = hash(driftTarget);
+    expected = {probeBatch(driftPair, Base, 1), probeBatch(driftPair, Base, 6)};
+    auto driftPlan = plan(chipOf("008988C2"), driftPair, driftTarget,
+                          modelOf("8210").settings, 0, modelOf("8210").flashMap(false));
+    for (const auto& sector : driftPlan.sectors)
+      for (const auto& batch : sector.batches) expected.push_back(batch);
+    const size_t settingsOffset = modelOf("8210").settings - Base;
+    image[settingsOffset] ^= 0x55;
+    const auto liveSettings = Bytes(image.begin() + settingsOffset, image.end());
+    sent = 0;
+    invoke(dir, "write-settings-drift",
+           {"write", "--power", "button", "--base", path(driftBase), "--scope", "raw",
+            "--start", "21FFF9", "--confirm", driftDigest, "-o",
+            path("settings-drift.fls"), path("drift-patch.bin")},
+           true);
+    require(std::equal(liveSettings.begin(), liveSettings.end(),
+                       image.begin() + settingsOffset) &&
+                std::equal(driftPatch.begin(), driftPatch.end(),
+                           image.begin() + (0x21FFF9 - Base)) &&
+                readFile(dir / "settings-drift.fls") == image,
+            "Program write did not preserve live settings drift");
+    const auto driftLog = consoleOutput(dir / "write-settings-drift.log");
+    require(driftLog.find("Live EEPROM changed since backup") != std::string::npos,
+            "Settings-drift program write did not report preserved EEPROM");
+
+    // A full target identical to Base would roll back the newer settings.
+    // A digest alone cannot authorize that replacement.
+    const auto beforeRefusal = image;
+    sent = 0;
+    invoke(dir, "write-unapproved-drift",
+           {"write", "--power", "button", "--custom", "--base", path(driftBase),
+            "--scope", "full", "--confirm", hash(driftPair), "-o",
+            path("unapproved-drift.fls"), path(driftBase + "/A.fls")}, false);
+    require(image == beforeRefusal && sent == 0 &&
+                consoleOutput(dir / "write-unapproved-drift.log").find(
+                    "Live EEPROM differs") != std::string::npos,
+            "Unapproved full restore did not stop before replacing live settings");
+
+    invoke(dir, "write-other-handset",
+           {"write", "--power", "button", "--custom", "--base", path(driftBase),
+            "--scope", "full", "--overwrite-eeprom", "--cobba", "deadcafe",
+            "--confirm", hash(driftPair), "-o", path("other-handset.fls"),
+            path(driftBase + "/A.fls")}, false);
+    require(image == beforeRefusal && sent == 0 &&
+                consoleOutput(dir / "write-other-handset.log").find(
+                    "differs from the selected handset") != std::string::npos,
+            "A valid cross-model donor disabled the physical handset check");
+
+    // Full writes plan from the live read, so drifted sectors are rewritten
+    // to the approved target instead of rejecting the full replacement.
+    Bytes fullDriftTarget = image;
+    fullDriftTarget[0x180000] ^= 0x66;
+    fullDriftTarget[settingsOffset] ^= 0x33;
+    saveNew(dir / "settings-drift-full-target.fls", fullDriftTarget);
+    expected = {probeBatch(image, Base, 1), probeBatch(image, Base, 6)};
+    auto fullDriftPlan = plan(chipOf("008988C2"), image, fullDriftTarget,
+                              modelOf("8210").settings, 0, modelOf("8210").flashMap(false));
+    for (const auto& sector : fullDriftPlan.sectors)
+      for (const auto& batch : sector.batches) expected.push_back(batch);
+    sent = 0;
+    invoke(dir, "write-settings-drift-full",
+           {"write", "--power", "button", "--custom", "--base", path(driftBase),
+            "--scope", "full", "--overwrite-eeprom", "--confirm", hash(fullDriftTarget), "-o",
+            path("settings-drift-full.fls"), path("settings-drift-full-target.fls")},
+           true);
+    require(image == fullDriftTarget &&
+                readFile(dir / "settings-drift-full.fls") == fullDriftTarget,
+            "Full write did not rewrite drifted settings against the live read");
+
+    // EEPROM-only writes preserve a cross-flashed live program instead of
+    // rejecting it against the stored Base backup.
+    const std::string eepromBase = "before-eeprom-live-drift";
+    invoke(dir, "backup-eeprom-live-drift",
+           {"backup", "--power", "button", "-o", path(eepromBase)}, true);
+    const auto eepromPairData = readFile(dir / eepromBase / "A.fls");
+    Bytes eepromDesired = eepromPairData;
+    eepromDesired[settingsOffset + 0x20] ^= 0x5a;
+    saveNew(dir / "eeprom-desired.fls", eepromDesired);
+    Bytes eepromLive = eepromPairData;
+    eepromLive[0x180000] ^= 0x77;
+    eepromLive[settingsOffset + 0x20] ^= 0x11;
+    image = eepromLive;
+    Bytes eepromFinal = eepromLive;
+    eepromFinal[settingsOffset + 0x20] = eepromDesired[settingsOffset + 0x20];
+    expected = {probeBatch(image, Base, 1), probeBatch(image, Base, 6)};
+    auto eepromPlan = plan(chipOf("008988C2"), image, eepromFinal,
+                           modelOf("8210").settings, 0, modelOf("8210").flashMap(false));
+    for (const auto& sector : eepromPlan.sectors)
+      for (const auto& batch : sector.batches) expected.push_back(batch);
+    sent = 0;
+    invoke(dir, "write-eeprom-live-drift",
+           {"write", "--power", "button", "--base", path(eepromBase), "--scope", "eeprom",
+            "--overwrite-eeprom", "--confirm", hash(eepromDesired), "-o",
+            path("eeprom-live-drift.fls"), path("eeprom-desired.fls")},
+           true);
+    require(image == eepromFinal && readFile(dir / "eeprom-live-drift.fls") == eepromFinal,
+            "EEPROM write did not preserve cross-flashed live program");
+    require(consoleOutput(dir / "write-eeprom-live-drift.log").find(
+                "preserving the current program for EEPROM write") != std::string::npos,
+            "EEPROM live-program preservation was not reported");
+
     Bytes fastTarget = image;
     fastTarget[0x180000] ^= 0x5a;
     fastTarget[0x1d0000] ^= 0x01;
@@ -817,13 +1046,13 @@ void runTests(const fs::path& dir, bool full, bool recovery) {
     for (const auto& sec : fastPlanData.sectors)
       for (const auto& batch : sec.batches) expected.push_back(batch);
     sent = 0;
-    const unsigned readsBefore = reads;
+    const unsigned readsBefore = reads + readzCalls;
     invoke(dir, "write-fast",
            {"write", "--fast", "--custom", "--overwrite-eeprom", "--power", "button", "--scope",
             "full", "--confirm", hash(fastTarget), "-o", pathText(dir / "fast-result.fls"),
             pathText(dir / "fast-target.fls")},
            true);
-    require(reads == readsBefore, "Fast write read flash back over the wire");
+    require(reads + readzCalls == readsBefore, "Fast write read flash back over the wire");
     require(sent == expected.size(), "Fast write missed batches");
     identical(fastTarget, image);
     require(!fs::exists(dir / "fast-result.fls"),
@@ -1050,7 +1279,7 @@ void runTests(const fs::path& dir, bool full, bool recovery) {
     reads = setupCalls = readzCalls = jobzCalls = 0;
     delayNextReadx = true;
     invoke(dir, "verify-compressed-read",
-           {"verify", "--compress-read", "--no-lcd", "--busc", "590f6520", "--ram-kib", "256",
+           {"verify", "--no-lcd", "--busc", "590f6520", "--ram-kib", "256",
             "--start", "200000",
             path("compressed-page.fls")},
            true);
@@ -1064,6 +1293,19 @@ void runTests(const fs::path& dir, bool full, bool recovery) {
            true);
     require(reads == 1 && readzCalls == 0 && setupCalls == 0,
             "Unsupported compressed read did not fall back to raw RS01");
+    for (bool dropped : {false, true}) {
+      const auto prior = starts;
+      reads = setupCalls = readzCalls = 0;
+      loseSetup = dropped;
+      rejectSetup = !dropped;
+      offsToContinue = unsigned(dropped);
+      invoke(dir, dropped ? "verify-setup-interrupted" : "verify-setup-rejected",
+             {"verify", "--start", "200000", path("compressed-page.fls")}, true);
+      require(reads == 1 && !readzCalls && setupCalls == 1 && !offsToContinue &&
+                  starts == prior + 1 + unsigned(dropped),
+              "Unconfirmed SETUP did not fall back to raw on a valid loader");
+      rejectSetup = false;
+    }
     Bytes compressedTarget = image;
     compressedTarget[0x180000] ^= 0x2a;
     compressedTarget[0x1d0000] ^= 0x55;
@@ -1076,7 +1318,7 @@ void runTests(const fs::path& dir, bool full, bool recovery) {
     sent = setupCalls = readzCalls = jobzCalls = 0;
     const unsigned readsBeforeZ = reads;
     invoke(dir, "write-fast-compressed",
-           {"write", "--fast", "--compress-write", "--verify", "--compress-read", "--no-lcd",
+           {"write", "--fast", "--verify", "--no-lcd",
             "--custom", "--overwrite-eeprom", "--scope", "full", "--confirm",
             hash(compressedTarget), "-o", path("compressed-result.fls"),
             path("compressed-target.fls")},
@@ -1100,7 +1342,7 @@ void runTests(const fs::path& dir, bool full, bool recovery) {
       for (const auto& batch : sec.batches) expected.push_back(batch);
     sent = setupCalls = readzCalls = jobzCalls = setupAfterSent = 0;
     invoke(dir, "write-fast-compress-read",
-           {"write", "--fast", "--compress-read", "--verify", "--no-lcd", "--custom",
+           {"write", "--fast", "--no-compress-write", "--verify", "--no-lcd", "--custom",
             "--overwrite-eeprom", "--scope", "full", "--confirm", hash(readbackTarget), "-o",
             path("fast-compress-read-result.fls"),
             path("fast-compress-read-target.fls")},

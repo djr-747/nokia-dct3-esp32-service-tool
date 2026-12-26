@@ -1,4 +1,5 @@
 #include "eeprom.hpp"
+#include "store.hpp"
 #include "provision.hpp"
 #include "../firmware/handset/serial_eeprom.h"
 #include <algorithm>
@@ -50,28 +51,93 @@ void compareEeprom(View expected, View actual) {
     if (expected[i] != actual[i]) throw Error("EEPROM differs at byte 0x" + hex(i, 4));
 }
 
-struct EepromProvisionMap {
-  // Record 0x0001 is the low identity/security block. Its internal layout is
-  // fixed per model; the record IDs below are from the firmware's static
-  // external-EEPROM record directory.
-  uint8_t flidOff = 0x14;       // record 0x0001 FAID/FLASH-ID record
-  uint8_t simlockOff = 0x20;    // record 0x0001 SIMlock pair area
-  uint8_t simlockPairs = 1;     // 24-byte pair slots present in this layout
-  bool verbatimSimlock = false; // no IMEI-derived transit pad in the EEPROM
-  bool recordAreaCksum = true;  // legacy 0x3E sum over 0x00..0x3D
-  uint16_t originalImeiOff = 0x5C; // encoded original IMEI inside record 0x0001
-  uint16_t secStateOff = 0;     // record 0x0701 (8 bytes; bytes 6-7 checksum)
-  uint16_t secLevelOff = 0;     // record 0x0702 security-level setting
-  bool secCodeNewKey = false;   // cipher uses E2 16 3B BC instead of 00 FF FF FF
-  uint16_t faid704 = 0;         // 5110/5110i record 0x0704 identity-derived record
-  uint16_t faid706 = 0;         // 5110/5110i record 0x0706 identity-derived record
-  uint16_t faid705 = 0;         // record 0x0705 presence marker
-  uint16_t faid707 = 0;         // record 0x0707 presence marker
-};
+std::array<uint8_t, 12> simlockPad(View imeiRecord) {
+  std::array<uint8_t, 24> x{};
+  for (size_t i = 0; i < 12; ++i) x[i] = x[12 + i] = imeiRecord[i];
+  for (size_t i = 0; i < 12; ++i) {
+    const unsigned p = unsigned(x[2 * i]) * unsigned(x[2 * i + 1]);
+    x[2 * i] = uint8_t(p);
+    x[2 * i + 1] = uint8_t(p >> 8);
+  }
+  std::array<uint8_t, 12> pad{};
+  for (size_t j = 0; j < 12; ++j) {
+    uint8_t s = uint8_t(~x[23 - j]), r = 0;
+    for (int b = 0; b < 8; ++b)
+      if (s & (1u << b)) r |= uint8_t(1u << (7 - b));
+    pad[j] = r;
+  }
+  return pad;
+}
 
-EepromProvisionMap provisionMap(const Model& m) {
+void provisionOffline(const Options& o, const Model& m, View data, const Observer& obs) {
+  require(!o.imei.empty(), "Supply --imei with the handset IMEI");
+  std::array<uint8_t, 4> cobba{}, flashCrc{}, hash{};
+  bool haveCobba = false, haveFlashCrc = false, haveHash = false;
+  if (!o.msid.empty()) {
+    auto msid = decode(o.msid);
+    require(msid.size() == 13, "MSID must be 13 bytes");
+    decodeMsid(View(msid), flashCrc, cobba, hash);
+    haveCobba = haveFlashCrc = haveHash = true;
+    if (!o.cobba.empty()) {
+      auto c = decode(o.cobba);
+      require(c.size() == 4 && std::equal(c.begin(), c.end(), cobba.begin()),
+              "COBBA conflicts with --msid");
+    }
+  }
+  if (!o.cobba.empty()) {
+    auto c = decode(o.cobba);
+    require(c.size() == 4, "COBBA serial must be four bytes");
+    std::copy(c.begin(), c.end(), cobba.begin());
+    haveCobba = true;
+  }
+  require(haveCobba, "Supply --cobba or --msid for the external EEPROM identity");
+  if (!o.flashCrc.empty()) {
+    auto f = decode(o.flashCrc);
+    require(f.size() == 4, "Flash CRC field must be four bytes");
+    if (haveFlashCrc)
+      require(std::equal(f.begin(), f.end(), flashCrc.begin()), "Flash CRC conflicts with --msid");
+    std::copy(f.begin(), f.end(), flashCrc.begin());
+    haveFlashCrc = true;
+  }
+  std::optional<View> crcView, hashView;
+  if (haveFlashCrc) crcView = View(flashCrc.data(), flashCrc.size());
+  if (haveHash) hashView = View(hash.data(), hash.size());
+  auto id = buildIdentity(m, o.imei, View(cobba.data(), cobba.size()), crcView, hashView, false);
+  if (!o.msid.empty()) {
+    auto msid = decode(o.msid);
+    require(std::equal(msid.begin(), msid.end(), id.msid.begin()),
+            "Minted MSID does not match --msid");
+  }
+  Bytes out(data.begin(), data.end());
+  provisionEeprom(out, m, id, o.seccode.empty() ? "12345" : o.seccode, o.originalImei);
+  saveImage(o.output, out, obs);
+  auto shown = id;
+  shown.lock2 = encodeRom6Lock2(id.algo, View(cobba.data(), cobba.size()));
+  obs.say(identitySummary(shown));
+}
+
+void offline(const Options& o, const Model& m, View data, const Observer& obs) {
+  auto checked = checkEeprom(m, data);
+  for (const auto& r : checked.records) {
+    obs.say("EEPROM 0x" + hex(r.offset, 4) + "  stored " + hex(r.stored, 2 * r.width) +
+            "  expected " + hex(r.expected, 2 * r.width) +
+            (r.stored == r.expected ? "  OK" : "  mismatch"));
+  }
+  obs.say(std::to_string(checked.changes) +
+          (checked.changes == 1 ? " checksum mismatch" : " checksum mismatches"));
+  if (o.eepromAction == "check") {
+    require(!checked.changes, "EEPROM checks did not all pass");
+    return;
+  }
+  const auto again = checkEeprom(m, checked.corrected);
+  require(!again.changes, "Repaired image failed validation");
+  saveImage(o.output, checked.corrected, obs);
+}
+}  // namespace
+
+EepromLayoutInfo eepromLayout(const Model& m) {
   const std::string_view name = m.name;
-  EepromProvisionMap map;
+  EepromLayoutInfo map;
   if (name == "3210") {
     map = {.flidOff = 0x14, .simlockOff = 0x20, .simlockPairs = 10,
            .verbatimSimlock = true, .recordAreaCksum = false,
@@ -134,95 +200,69 @@ EepromProvisionMap provisionMap(const Model& m) {
   return map;
 }
 
-std::array<uint8_t, 12> simlockPad(View imeiRecord) {
-  std::array<uint8_t, 24> x{};
-  for (size_t i = 0; i < 12; ++i) x[i] = x[12 + i] = imeiRecord[i];
-  for (size_t i = 0; i < 12; ++i) {
-    const unsigned p = unsigned(x[2 * i]) * unsigned(x[2 * i + 1]);
-    x[2 * i] = uint8_t(p);
-    x[2 * i + 1] = uint8_t(p >> 8);
-  }
-  std::array<uint8_t, 12> pad{};
-  for (size_t j = 0; j < 12; ++j) {
-    uint8_t s = uint8_t(~x[23 - j]), r = 0;
-    for (int b = 0; b < 8; ++b)
-      if (s & (1u << b)) r |= uint8_t(1u << (7 - b));
-    pad[j] = r;
-  }
-  return pad;
-}
-
-void provisionOffline(const Options& o, const Model& m, View data, const Observer& obs) {
-  require(!o.imei.empty(), "Supply --imei with the handset IMEI");
-  std::array<uint8_t, 4> cobba{}, flashCrc{}, hash{};
-  bool haveCobba = false, haveFlashCrc = false, haveHash = false;
-  if (!o.msid.empty()) {
-    auto msid = decode(o.msid);
-    require(msid.size() == 13, "MSID must be 13 bytes");
-    decodeMsid(View(msid), flashCrc, cobba, hash);
-    haveCobba = haveFlashCrc = haveHash = true;
-    if (!o.cobba.empty()) {
-      auto c = decode(o.cobba);
-      require(c.size() == 4 && std::equal(c.begin(), c.end(), cobba.begin()),
-              "COBBA conflicts with --msid");
-    }
-  }
-  if (!o.cobba.empty()) {
-    auto c = decode(o.cobba);
-    require(c.size() == 4, "COBBA serial must be four bytes");
-    std::copy(c.begin(), c.end(), cobba.begin());
-    haveCobba = true;
-  }
-  require(haveCobba, "Supply --cobba or --msid for the external EEPROM identity");
-  if (!o.flashCrc.empty()) {
-    auto f = decode(o.flashCrc);
-    require(f.size() == 4, "Flash CRC field must be four bytes");
-    if (haveFlashCrc)
-      require(std::equal(f.begin(), f.end(), flashCrc.begin()), "Flash CRC conflicts with --msid");
-    std::copy(f.begin(), f.end(), flashCrc.begin());
-    haveFlashCrc = true;
-  }
-  std::optional<View> crcView, hashView;
-  if (haveFlashCrc) crcView = View(flashCrc.data(), flashCrc.size());
-  if (haveHash) hashView = View(hash.data(), hash.size());
-  auto id = buildIdentity(m, o.imei, View(cobba.data(), cobba.size()), crcView, hashView, false);
-  if (!o.msid.empty()) {
-    auto msid = decode(o.msid);
-    require(std::equal(msid.begin(), msid.end(), id.msid.begin()),
-            "Minted MSID does not match --msid");
-  }
-  Bytes out(data.begin(), data.end());
-  provisionEeprom(out, m, id, o.seccode.empty() ? "12345" : o.seccode);
-  saveImage(o.output, out, obs);
-  auto shown = id;
-  shown.lock2 = encodeRom6Lock2(id.algo, View(cobba.data(), cobba.size()));
-  obs.say(identitySummary(shown));
-}
-
-void offline(const Options& o, const Model& m, View data, const Observer& obs) {
-  auto checked = checkEeprom(m, data);
-  for (const auto& r : checked.records) {
-    obs.say("EEPROM 0x" + hex(r.offset, 4) + "  stored " + hex(r.stored, 2 * r.width) +
-            "  expected " + hex(r.expected, 2 * r.width) +
-            (r.stored == r.expected ? "  OK" : "  mismatch"));
-  }
-  obs.say(std::to_string(checked.changes) +
-          (checked.changes == 1 ? " checksum mismatch" : " checksum mismatches"));
-  if (o.eepromAction == "check") {
-    require(!checked.changes, "EEPROM checks did not all pass");
-    return;
-  }
-  const auto again = checkEeprom(m, checked.corrected);
-  require(!again.changes, "Repaired image failed validation");
-  saveImage(o.output, checked.corrected, obs);
-}
-}  // namespace
-
 EepromReview reviewEeprom(const Model& m, const fs::path& path) {
   require(m.board.i2c.kib, "No external EEPROM profile");
   const auto source = load(m, path);
   source.requireRestorable();
   return {hash(source.data), !source.handset.empty()};
+}
+
+EepromIdentity decodeEepromIdentity(const Model& m, View data) {
+  EepromIdentity out;
+  if (!m.board.i2c.kib || data.size() != m.board.i2c.bytes()) return out;
+  const auto map = eepromLayout(m);
+  auto decodeBcd = [](const uint8_t* p, size_t n, std::string& digits) {
+    digits.clear();
+    for (size_t i = 0; i < n; ++i) {
+      const unsigned hi = p[i] >> 4, lo = p[i] & 15;
+      if (hi > 9 || lo > 9) return false;
+      digits.push_back(char('0' + hi));
+      digits.push_back(char('0' + lo));
+    }
+    return !digits.empty();
+  };
+  std::string digits;
+  if (data.size() >= 0x13 && decodeBcd(data.data() + 0x0C, 7, digits)) {
+    const int check = luhnDigit(digits);
+    if (check >= 0) out.imei = digits + char('0' + check);
+  }
+  if (size_t(map.originalImeiOff) + 8 <= data.size()) {
+    std::array<uint8_t, 8> plain{};
+    for (size_t i = 0; i < 8; ++i) plain[i] = uint8_t(data[map.originalImeiOff + i] ^ 0x65u);
+    if (decodeBcd(plain.data(), 7, digits)) {
+      const int check = luhnDigit(digits);
+      if (check >= 0) out.originalImei = digits + char('0' + check);
+    }
+  }
+  if (!out.imei.empty() && size_t(map.secStateOff) + 8 <= data.size()) {
+    static constexpr std::array<uint8_t, 4> oldKey = {0x00, 0xFF, 0xFF, 0xFF};
+    static constexpr std::array<uint8_t, 4> newKey = {0xE2, 0x16, 0x3B, 0xBC};
+    const auto& key = map.secCodeNewKey ? newKey : oldKey;
+    std::array<uint8_t, 4> packed{};
+    for (size_t i = 0; i < 4; ++i)
+      packed[i] = uint8_t(data[map.secStateOff + i] ^ uint8_t(out.imei[11 + i]) ^ key[i]);
+    const unsigned n = packed[0];
+    bool digitsOk = n == 5;
+    std::string code;
+    auto push = [&](unsigned v) {
+      if (v > 9 || code.size() >= 5) {
+        digitsOk = false;
+        return;
+      }
+      code.push_back(char('0' + v));
+    };
+    push(packed[1] >> 4);
+    push(packed[1] & 15);
+    push(packed[2] >> 4);
+    push(packed[2] & 15);
+    push(packed[3] >> 4);
+    uint32_t sum = 0x11;
+    for (char c : out.imei) sum += uint8_t(c);
+    const uint16_t stored = uint16_t((uint16_t(data[map.secStateOff + 6]) << 8) |
+                                     data[map.secStateOff + 7]);
+    if (digitsOk && code.size() == 5 && (sum & 0xFFFFu) == stored) out.seccode = code;
+  }
+  return out;
 }
 
 EepromCheck checkEeprom(const Model& m, View data) {
@@ -285,11 +325,11 @@ EepromCheck checkEeprom(const Model& m, View data) {
 }
 
 void provisionEeprom(Bytes& data, const Model& m, const ProvisionIdentity& id,
-                     std::string_view seccode) {
+                     std::string_view seccode, std::string_view originalImei) {
   sizeCheck(m, data);
   require(!std::all_of(data.begin(), data.end(), [&](uint8_t b) { return b == data.front(); }),
           "Uniform EEPROM image. Restore a known backup before provisioning records.");
-  const auto map = provisionMap(m);
+  const auto map = eepromLayout(m);
   require(id.imei15.size() == 15, "Invalid IMEI for external EEPROM provisioning");
   require(seccode.size() == 5, "Security code must be five digits");
   std::array<uint8_t, 3> code{};
@@ -320,10 +360,21 @@ void provisionEeprom(Bytes& data, const Model& m, const ProvisionIdentity& id,
     }
   }
   {
-    const int check = luhnDigit(id.imei14);
+    std::string orig14 = id.imei14;
+    if (!originalImei.empty()) {
+      std::string orig15;
+      require(parseImei(originalImei, orig14, orig15), "Original IMEI must be 14 or 15 digits");
+    }
+    std::array<uint8_t, 7> origBcd{};
+    for (size_t i = 0; i < 7; ++i) {
+      const uint8_t hi = uint8_t(orig14[2 * i] - '0');
+      const uint8_t lo = uint8_t(orig14[2 * i + 1] - '0');
+      origBcd[i] = uint8_t((hi << 4) | lo);
+    }
+    const int check = luhnDigit(orig14);
     require(check >= 0, "IMEI must be 14 digits");
     std::array<uint8_t, 8> encoded{};
-    for (size_t i = 0; i < 7; ++i) encoded[i] = uint8_t(id.imeiBcd[i] ^ 0x65u);
+    for (size_t i = 0; i < 7; ++i) encoded[i] = uint8_t(origBcd[i] ^ 0x65u);
     encoded[7] = uint8_t(uint8_t(check << 4) ^ 0x65u);
     std::copy(encoded.begin(), encoded.end(), data.begin() + map.originalImeiOff);
   }
@@ -365,17 +416,18 @@ std::string Session::openEeprom(bool restore, bool refresh) {
     return "unbound";
   }
   require(haveCobba, "Missing COBBA ID in EEPROM bootstrap");
-  require(id.product.empty() || id.product == request.model->product,
-          "Installed product code differs from the EEPROM profile");
+  // A cross-flashed program can identify itself as a different product.
+  // EEPROM wiring follows the selected board. openResident checked capacity
+  // and COBBA, and restore checks the original backup's handset digest.
   return hash(cobbaIdentity);
 }
 
-Bytes Session::readEeprom(const std::string& label) {
+Bytes Session::readEeprom(const std::string& label, ReadPass pass) {
   require(resident && eepromMode, "Open the EEPROM reader first");
   const auto size = request.model->board.i2c.bytes();
   Bytes data;
   data.reserve(size);
-  obs.update(label, 0, size);
+  obs.readProgress(label, 0, size, pass);
   for (uint32_t at = 0; at < size; at += EE_CHUNK) {
     obs.checkpoint();
     link.command("v3 eeget " + hex(at, 4));
@@ -398,7 +450,7 @@ Bytes Session::readEeprom(const std::string& label) {
             "EEPROM transfer CRC failed at 0x" + hex(at, 4));
     kept(1 + retries);
     append(data, bytes);
-    obs.update(label, at + EE_CHUNK, size);
+    obs.readProgress(label, at + EE_CHUNK, size, pass);
   }
   return data;
 }
@@ -439,7 +491,44 @@ void Session::writeEeprom(View image, const std::string& approval, bool refresh)
   }
 }
 
-void eepromCommand(const Options& o, const Observer& obs) {
+void checkEepromCrossFlash(const Options& o, const Model& m, View data,
+                           const std::string& handset, Store& store,
+                           const Observer& obs) {
+  std::string owner;
+  if (!o.cobba.empty()) {
+    owner = normalizeCobba(o.cobba);
+    if (!store.boardExists(owner)) owner.clear();
+  } else if (handset != "unbound" && !handset.empty()) {
+    owner = findBoardByHandsetDigest(store, handset);
+  }
+  if (owner.empty() || !store.boardExists(owner)) return;
+  const auto saved = store.boardIdentity(owner);
+  if (saved.imei.empty() && saved.originalImei.empty()) return;
+  const auto eid = decodeEepromIdentity(m, data);
+  IdentityReview review;
+  if (!saved.imei.empty() && eid.imei != saved.imei)
+    review.issue(obs, "EEPROM IMEI " + (eid.imei.empty() ? "is missing or invalid" : eid.imei) +
+          ". Expected " + saved.imei + ".");
+  if (!saved.originalImei.empty() && eid.originalImei != saved.originalImei)
+    review.issue(obs, "Original IMEI differs from the handset record.");
+  try {
+    const auto faid = data.subspan(eepromLayout(m).flidOff, 12);
+    const auto seed = decodeFaidFlashCrc(m, faid, decode(owner));
+    if (!saved.flashCrc.empty() && lower(encode(seed)) != lower(saved.flashCrc))
+      review.issue(obs, "FAID does not match the handset's recorded firmware.");
+  } catch (const Error&) {
+    review.issue(obs, "FAID is invalid for this handset.");
+  }
+  if (review.detail.empty()) return;
+  if (!saved.imei.empty() && !o.cobba.empty()) review.repair = IdentityRepair::FromStore;
+  review.decision = owner + "/" + saved.id + "/" + saved.flashCrc + "/" + hash(data);
+  if (!o.allowIdentityChange ||
+      (!o.identityDecision.empty() && o.identityDecision != review.decision))
+    throw IdentityMismatch(std::move(review));
+  obs.say("WARNING: Keeping the EEPROM identity (--allow-identity-change)");
+}
+
+CommandResult eepromCommand(const Options& o, const Observer& obs) {
   require(o.request.model && o.request.model->board.i2c.kib, "No external EEPROM profile");
   const auto& m = *o.request.model;
   const auto& action = o.eepromAction;
@@ -451,6 +540,11 @@ void eepromCommand(const Options& o, const Observer& obs) {
   require(o.files.size() == unsigned(!(backup || read)), "Incorrect EEPROM input count");
   if (!verify && action != "check")
     require(!o.output.empty() && !fs::exists(o.output), "Choose a new EEPROM output path");
+  std::optional<Store> store;
+  if (!o.storeRoot.empty() && !read && !backup) {
+    store.emplace(o.storeRoot);
+    require(store->initialized(), "No store at " + pathText(store->root));
+  }
   obs.say(std::string(m.name) + "  " + m.product + "  I2C " +
           std::to_string(m.board.i2c.kib) + " KiB  " +
           (m.board.i2c.banked() ? "banked address" : "two-byte address"));
@@ -459,8 +553,13 @@ void eepromCommand(const Options& o, const Observer& obs) {
     target = load(m, o.files.front());
     obs.say("Input SHA-256 " + hash(target.data));
   }
-  if (action == "provision") return provisionOffline(o, m, target.data, obs);
-  if (local) return offline(o, m, target.data, obs);
+  if (store && !target.data.empty() && (restore || action == "provision"))
+    checkEepromCrossFlash(o, m, target.data, target.handset, *store, obs);
+  if (local) {
+    if (action == "provision") provisionOffline(o, m, target.data, obs);
+    else offline(o, m, target.data, obs);
+    return {};
+  }
   // A repaired binary has no handset metadata. The original pair can
   // constrain its use to the same phone and the same starting contents.
   std::optional<Image> original;
@@ -491,15 +590,18 @@ void eepromCommand(const Options& o, const Observer& obs) {
   if (read || verify) {
     auto data = session.readEeprom("EEPROM read");
     session.finish();
-    if (read) return saveImage(o.output, data, obs);
+    if (read) {
+      saveImage(o.output, data, obs);
+      return recordCapture(o, session.connectedCobba(), obs);
+    }
     compareEeprom(target.data, data);
     obs.say("Verified the entire EEPROM  SHA-256 " + hash(data));
-    return;
+    return {};
   }
   require(fs::create_directories(o.output), "Cannot create a new EEPROM backup directory");
-  auto first = session.readEeprom("EEPROM backup A");
+  auto first = session.readEeprom("EEPROM backup", ReadPass::First);
   saveImage(o.output / "A.bin", first, obs);
-  auto second = session.readEeprom("EEPROM backup B");
+  auto second = session.readEeprom("EEPROM backup", ReadPass::Second);
   saveImage(o.output / "B.bin", second, obs);
   compareEeprom(first, second);
   saveText(o.output / "pair.txt", std::string("DCT3-I2C/1 ") + m.name + " " +
@@ -507,10 +609,44 @@ void eepromCommand(const Options& o, const Observer& obs) {
   const auto saved = load(m, o.output);
   require(saved.data == first && saved.handset == handset, "EEPROM backup validation failed");
   obs.say("Verified two complete EEPROM reads in " + pathText(o.output));
-  if (!restore) return session.finish();
+  if (!restore) {
+    session.finish();
+    return recordCapture(o, session.connectedCobba(), obs);
+  }
   require(!original || first == original->data,
           "Live EEPROM differs from --base. No pages programmed.");
   require(!refresh || target.data == first, "Live EEPROM differs from the approved refresh image");
+  std::string storeOwner;
+  std::string prewriteSnapshot;
+  if (store) {
+    if (!o.cobba.empty()) {
+      storeOwner = normalizeCobba(o.cobba);
+      if (!store->boardExists(storeOwner)) storeOwner.clear();
+    } else if (target.handset != "unbound" && !target.handset.empty()) {
+      storeOwner = findBoardByHandsetDigest(*store, target.handset);
+    }
+    if (!storeOwner.empty() && store->boardExists(storeOwner)) {
+      SnapshotRecord snap;
+      snap.kind = "pre-write";
+      snap.trust = "verified-pair";
+      snap.model = m.name;
+      snap.digest = hash(first);
+      snap.source = pathText(o.output);
+      snap.audit = "verified";
+      snap.notes = std::string("pre-write EEPROM backup before ") +
+                   (refresh ? "refresh" : "restore");
+      std::vector<SnapshotInput> inputs;
+      for (const auto& [role, name] :
+           std::vector<std::pair<const char*, const char*>>{{"A", "A.bin"}, {"B", "B.bin"},
+                                                            {"manifest", "pair.txt"}}) {
+        auto file = o.output / name;
+        if (fs::is_regular_file(file)) inputs.push_back({role, name, readFile(file)});
+      }
+      prewriteSnapshot = store->addBoardSnapshot(storeOwner, snap, inputs);
+      obs.say("Recorded pre-write EEPROM snapshot " + prewriteSnapshot + " under board " +
+              storeOwner);
+    }
+  }
   if (refresh || target.data != first)
     session.writeEeprom(target.data, o.approval, refresh);
   else
@@ -520,5 +656,24 @@ void eepromCommand(const Options& o, const Observer& obs) {
   saveImage(o.output / "readback.bin", final, obs);
   compareEeprom(target.data, final);
   obs.say("Verified every EEPROM byte against the requested image.");
+  CommandResult result{WriteVerification::Full};
+  if (store && !storeOwner.empty() && store->boardExists(storeOwner)) {
+    WriteRecord write;
+    write.mode = refresh ? "eeprom-refresh" : "eeprom-restore";
+    write.targetPath = pathText(o.files.front());
+    write.targetSha = hash(target.data);
+    write.readback = o.output / "readback.bin";
+    write.verification = WriteVerification::Full;
+    write.allowIdentityChange = o.allowIdentityChange;
+    write.prewriteSnapshot = prewriteSnapshot;
+    try {
+      recordWriteResult(*store, storeOwner, m, write);
+      result.stored = true;
+      obs.say("Recorded EEPROM write event under board " + storeOwner);
+    } catch (const Error& e) {
+      obs.say(std::string("WARNING   EEPROM verified but history could not be saved. ") + e.what());
+    }
+  }
+  return result;
 }
 }  // namespace dct3

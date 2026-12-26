@@ -58,6 +58,8 @@ class FbusReader {
   Bytes buf_;
 };
 
+struct FbusTimeout : ServiceUnavailable { using ServiceUnavailable::ServiceUnavailable; };
+
 struct FbusSession {
   ServiceLink& link;
   FbusReader reader;
@@ -88,12 +90,20 @@ struct FbusSession {
     link.write(View(wire));
     const auto deadline =
         Clock::now() + std::chrono::milliseconds(overrideMs ? overrideMs : timeoutMs);
-    bool acked = false;
+    bool acked = false, sawStartup = false;
     for (;;) {
-      auto chunk = link.read(200);
+      auto chunk = link.read(25);
       if (!chunk.empty()) reader.feed(View(chunk));
       while (auto reply = reader.next()) {
         if (reply->src != Phone) continue;
+        if (reply->dst == 0xff && reply->type == 0xd0) {
+          if (sawStartup || acked || number > 1)
+            throw ServiceUnavailable(link.relayPowered()
+                ? "The phone restarted before replying on FBUS. MBUS may work on the relay."
+                : "The phone restarted during FBUS service. Wait for startup before retrying.");
+          sawStartup = true;
+          continue;
+        }
         if (reply->dst == 0x28) continue;  // MU4 board traffic
         if (reply->dst != Pc) continue;
         if (reply->type == 0xD0 || reply->type == 0xF4) continue;
@@ -109,7 +119,10 @@ struct FbusSession {
         sendAck(reply->type, replySeq);
         return Bytes(reply->body.begin(), reply->body.end() - 2);
       }
-      require(Clock::now() < deadline, "FBUS service reply timeout");
+      if (Clock::now() >= deadline)
+        throw FbusTimeout(link.relayPowered()
+            ? "No FBUS reply. Check the cable and try Read identity over MBUS."
+            : "No FBUS reply. Switch on normally, wait for startup and check the cable.");
     }
   }
 };
@@ -199,7 +212,7 @@ bool fbusReadOptionalText(FbusSession& s, const std::function<void(const std::st
     field = std::move(text);
     say(std::string("FBUS ") + label + " " + field);
     return true;
-  } catch (const Error&) {
+  } catch (const FbusTimeout&) {
     return false;
   }
 }
@@ -240,7 +253,7 @@ void fbusReadExtendedInfo(FbusSession& s, ServiceResult& result,
       for (size_t i = 0; i < result.simlock.size(); ++i)
         say("FBUS SIMlock " + std::to_string(i + 1) + " " + result.simlock[i]);
     }
-  } catch (const Error&) {
+  } catch (const FbusTimeout&) {
   }
 }
 
@@ -257,13 +270,15 @@ void fbusWriteOriginalImei(FbusSession& s, std::string_view imei15,
   require(reply.size() >= 3 && reply[2] == 0xCD, "Malformed original IMEI write reply");
 }
 
+struct FbusWriteRejected : Error { using Error::Error; };
+
 void fbusWriteSecurity(FbusSession& s, uint8_t cmd, View data, View after = {}) {
   const auto frame = mbusSecurity(cmd, data, 0, s.selector, after);
   auto parsed = parseMbusFrame(View(frame));
   require(parsed.has_value(), "Internal MBUS security build failed");
   const auto reply = s.exchange(0x40, View(parsed->payload), 0x40);
-  require(reply.size() >= 4 && reply[3] == 0x01,
-          "Phone rejected FBUS security write (status 0)");
+  require(reply.size() >= 4 && reply[2] == cmd + 1, "Malformed FBUS security write reply");
+  if (reply[3] != 0x01) throw FbusWriteRejected("Phone rejected FBUS security write");
   require(reply.size() >= 6 && reply[4] == s.selector,
           "Phone rejected FBUS security write (wrong selector)");
 }
@@ -300,7 +315,7 @@ void fbusWriteAndVerify(FbusSession& s, const ProvisionIdentity* id,
         } else {
           fbusWriteSecurity(s, 0xB6, View(data));
         }
-      } catch (const Error&) {
+      } catch (const FbusWriteRejected&) {
         if (s.selector != 0x4F) throw;
         say("FBUS B6 rejected; trying legacy IMEI write (67)");
         writeLegacyImei();

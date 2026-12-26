@@ -1,6 +1,6 @@
 // DCT3 ROM programmer and reader. Classic ESP32, active-high relay IN2.
 // USB 921600 8N1. GPIO25 and GPIO18 are open-drain for flashing.
-// FBUS service drives GPIO18 push-pull. GPIO19 and GPIO27 observe.
+// FBUS drives GPIO18, or GPIO19 only in the explicit 5510 music DSP mode.
 #include <Arduino.h>
 #include <driver/gpio.h>
 #include <esp_timer.h>
@@ -12,28 +12,7 @@ constexpr uint32_t MAX_MS = 10000;
 static esp_timer_handle_t cutoff;
 static bool pulsing = false;
 static uint32_t started, duration;
-static HardwareSerial fbus(2);
-static HardwareSerial mbus(1);
-static bool busOpen = false, busCharger = false, busIsFbus = false;
-
-static int hexNibble(char c) {
-  if (c >= '0' && c <= '9') return c - '0';
-  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-  return -1;
-}
-
-static bool decodeHex(const char* text, uint8_t* out, size_t& count) {
-  const size_t n = strlen(text);
-  if (n % 2 || n / 2 > 256) return false;
-  count = n / 2;
-  for (size_t i = 0; i < count; ++i) {
-    const int hi = hexNibble(text[2 * i]), lo = hexNibble(text[2 * i + 1]);
-    if (hi < 0 || lo < 0) return false;
-    out[i] = uint8_t((hi << 4) | lo);
-  }
-  return true;
-}
+#include "service_bus.h"
 
 #ifdef DCT3_STATION
 static bool parseBt2Crc(const char* text, uint32_t& value) {
@@ -47,161 +26,6 @@ static bool parseBt2Crc(const char* text, uint32_t& value) {
   return true;
 }
 #endif
-
-static void printBus(const char* prefix, const uint8_t* data, size_t n) {
-  Serial.print(prefix);
-  for (size_t i = 0; i < n; ++i) Serial.printf(" %02x", data[i]);
-  Serial.println();
-}
-
-static void busClose(bool announce) {
-  if (!busOpen) return;
-  if (busCharger) {
-    gpio_set_level(CHARGER, 0);
-    esp_timer_stop(cutoff);
-  }
-  if (busIsFbus)
-    fbus.end();
-  else
-    mbus.end();
-  const bool wasFbus = busIsFbus;
-  busOpen = false;
-  busCharger = false;
-  busIsFbus = false;
-  initBus();
-  if (announce) Serial.println(wasFbus ? "FBUS CLOSED gpio21=0" : "MBUS CLOSED gpio21=0");
-}
-
-static void busCommand(const char* input, bool isFbus) {
-  const char* prefix = isFbus ? "FBUS" : "MBUS";
-  const char* err = isFbus ? "ERR fbus" : "ERR mbus";
-  char buf[640];
-  if (strlen(input) >= sizeof buf) {
-    Serial.println(err);
-    return;
-  }
-  strcpy(buf, input);
-  char* ctx = nullptr;
-  char* args[4] = {};
-  unsigned n = 0;
-  for (char* t = strtok_r(buf, " ", &ctx); t && n < 4; t = strtok_r(nullptr, " ", &ctx))
-    args[n++] = t;
-  if (!n) {
-    Serial.println(err);
-    return;
-  }
-#ifdef DCT3_FAMILY
-  if (residentActive()) {
-    Serial.println("ERR busy");
-    return;
-  }
-#endif
-  if (!strcmp(args[0], "open")) {
-    bool chargerArg = false, inv = false;
-    if (n >= 2) {
-      if (!strcmp(args[1], "charger")) chargerArg = true;
-      else if (isFbus && !strcmp(args[1], "inv")) inv = true;
-      else {
-        Serial.println(err);
-        return;
-      }
-    }
-    if (n == 3) {
-      if (isFbus && chargerArg && !strcmp(args[2], "inv")) inv = true;
-      else {
-        Serial.println(err);
-        return;
-      }
-    }
-    if (busOpen || pulsing || n > 3) {
-      Serial.println(err);
-      return;
-    }
-    initBus();
-    if (isFbus) {
-      fbus.begin(115200, SERIAL_8N1, BLUE, WHITE, inv);
-      // initBus() leaves WHITE in open-drain mode for PUP. FBUS TX must
-      // idle high push-pull so the phone sees a valid UART idle level.
-      GPIO.pin[WHITE].pad_driver = 0;
-    } else {
-      // MBUS is single-wire, 9600 8O1, open-drain TX with the phone's pull-up.
-      // Match the proven dct3dspbridge setup: RX on GPIO27, TX on GPIO25, the
-      // UART TX pad open-drain, and a 2 KiB RX buffer for echo + reply bursts.
-      mbus.setRxBufferSize(2048);
-      mbus.begin(9600, SERIAL_8O1, RED, FCLK);
-      GPIO.pin[FCLK].pad_driver = 1;
-    }
-    busOpen = true;
-    busCharger = chargerArg;
-    busIsFbus = isFbus;
-    if (busCharger) {
-      if (esp_timer_start_once(cutoff, 26000000) != ESP_OK) {
-        busClose(false);
-        Serial.println("ERR timer");
-        return;
-      }
-      gpio_set_level(CHARGER, 1);
-    }
-    Serial.printf("%s OPEN gpio21=%d\n", prefix, gpio_get_level(CHARGER));
-    return;
-  }
-  if (!strcmp(args[0], "close")) {
-    if (!busOpen || n != 1) {
-      Serial.println(err);
-      return;
-    }
-    busClose(true);
-    return;
-  }
-  if (!busOpen || (strcmp(args[0], "xact") && strcmp(args[0], "read"))) {
-    Serial.println(err);
-    return;
-  }
-  if (n > 3) {
-    Serial.println(err);
-    return;
-  }
-  if (busCharger && esp_timer_restart(cutoff, 26000000) != ESP_OK) {
-    busClose(false);
-    Serial.println("ERR timer");
-    return;
-  }
-  HardwareSerial* bus = isFbus ? &fbus : &mbus;
-  uint8_t tx[256], rx[512];
-  size_t txLen = 0;
-  uint32_t waitMs = 500;
-  if (!strcmp(args[0], "xact")) {
-    if (n < 2 || !decodeHex(args[1], tx, txLen)) {
-      Serial.println(err);
-      return;
-    }
-    if (n == 3) waitMs = strtoul(args[2], nullptr, 10);
-    if (waitMs > 2000) {
-      Serial.println(err);
-      return;
-    }
-    bus->write(tx, txLen);
-    bus->flush();
-  } else {
-    if (n < 2 || n > 2) {
-      Serial.println(err);
-      return;
-    }
-    waitMs = strtoul(args[1], nullptr, 10);
-    if (waitMs > 2000) {
-      Serial.println(err);
-      return;
-    }
-  }
-  size_t rxLen = 0;
-  const uint32_t start = millis();
-  while (millis() - start < waitMs && rxLen < sizeof rx) {
-    while (bus->available() && rxLen < sizeof rx) rx[rxLen++] = uint8_t(bus->read());
-    if (millis() - start >= waitMs) break;
-    delay(1);
-  }
-  printBus(prefix, rx, rxLen);
-}
 
 // Runs on the ESP timer task even if USB output blocks or the host disappears.
 static void switchOff(void*) {
@@ -236,6 +60,12 @@ static void command(const char* line) {
     stopPulse("off");
   } else if (!strcmp(line, "status")) {
     report("status");
+  } else if (!strncmp(line, "fbus ", 5)) {
+    busCommand(line + 5, true);
+  } else if (!strncmp(line, "mbus ", 5)) {
+    busCommand(line + 5, false);
+  } else if (busOpen) {
+    Serial.println("ERR busy");
 #ifdef DCT3_STATION
   } else if (!strcmp(line, "bt2 default")) {
     if (pulsing || busOpen || residentActive()) {
@@ -285,10 +115,6 @@ static void command(const char* line) {
     } else {
       Serial.println("ERR pup");
     }
-  } else if (!strncmp(line, "fbus ", 5)) {
-    busCommand(line + 5, true);
-  } else if (!strncmp(line, "mbus ", 5)) {
-    busCommand(line + 5, false);
 #ifdef DCT3_FAMILY
   } else if (!strcmp(line, "caps")) {
     // Keep the versioned USB protocol token for existing hosts.
@@ -415,6 +241,7 @@ void setup() {
 }
 
 void loop() {
+  serviceBusIdle();
 #ifdef DCT3_FAMILY
   if (residentActive() && !esp_timer_is_active(cutoff)) abortResident(cutoff);
 #endif

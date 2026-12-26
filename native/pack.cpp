@@ -92,7 +92,7 @@ std::string makeCatalogue() {
     require(boards.insert(m.name).second, "Duplicate board " + std::string(m.name));
     require((m.panel != Panel::None) == (m.config != 0), "Missing panel configuration");
     if (!m.config) continue;
-    const auto size = capacity(m.mib), style = panelName(m.panel);
+    const auto style = panelName(m.panel);
     auto [hpi, inserted] = earlyHpi.emplace(style, m.board.earlyHpi);
     require(inserted || hpi->second == m.board.earlyHpi, "Conflicting HPI map for " + style);
     const auto serial = m.board.i2c;
@@ -101,8 +101,6 @@ std::string makeCatalogue() {
                            serial.kib == 16 || serial.kib == 32)),
             "Invalid serial EEPROM profile for " + std::string(m.name));
     if (serial.kib) lists["EE_PANELS"].insert(style);
-    lists["LCD_" + size].insert(style);
-    if (!m.vpp()) lists["WRITE_" + size].insert(style);
     std::string flags;
     switch (m.board.supply) {
       case Supply::Ramp56C3:
@@ -110,8 +108,14 @@ std::string makeCatalogue() {
       case Supply::Ramp54: flags = "-DCCONT_RAMP"; break;
       case Supply::Direct: break;
     }
-    auto [it, added] = supply.emplace(style + size, flags);
-    require(added || it->second == flags, "Conflicting supply drivers for " + style + size);
+    for (unsigned mib : {1u, 2u, 4u}) {
+      if (!supportsWindow(m, mib)) continue;
+      const auto size = capacity(mib);
+      lists["LCD_" + size].insert(style);
+      if (!m.vpp()) lists["WRITE_" + size].insert(style);
+      auto [it, added] = supply.emplace(style + size, flags);
+      require(added || it->second == flags, "Conflicting supply drivers for " + style + size);
+    }
   }
   for (const auto& [style, early] : earlyHpi)
     if (early) out << "HPI_" << style << " := -DDCT3_HPI_EARLY\n";
@@ -218,7 +222,9 @@ std::string displays(const fs::path& base, ProgramBus target, bool writer,
   std::set<std::pair<std::string, unsigned>> types;
   for (const auto& m : models) {
     require((m.panel != Panel::None) == (m.config != 0), "Missing panel configuration");
-    if (m.config && !(writer && m.vpp())) types.emplace(panelName(m.panel), m.mib);
+    if (!m.config || (writer && m.vpp())) continue;
+    for (unsigned mib : {1u, 2u, 4u})
+      if (supportsWindow(m, mib)) types.emplace(panelName(m.panel), mib);
   }
   std::string header;
   WriterDictionary dictionary;

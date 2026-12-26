@@ -15,7 +15,7 @@ ls -l "${WINEPREFIX:-$HOME/.wine}/dosdevices"/com*
 
 On one test system `com33` pointed at `/dev/ttyUSB0`. The number varies.
 In the desktop, enter the corresponding port, click **Check** to query
-the ESP32, select the physical board and click **ID**. A Nokia 6110
+the ESP32, select the physical board and click **Identify**. A Nokia 6110
 identified as `NSE-3` with flash ID `00898892` in this configuration.
 Only one application can use the USB device at a time.
 
@@ -45,22 +45,61 @@ terminal to COM3 instead.
 | --- | --- | --- |
 | MBUS | 9600 baud, 8 data bits, odd parity, 1 stop bit | GPIO25 and GPIO27 share the MBUS wire |
 | FBUS | 115200 baud, 8 data bits, no parity, 1 stop bit | GPIO18 to phone RX, GPIO19 from phone TX |
+| 5510 Music DSP | 115200 baud, 8 data bits, no parity, 1 stop bit | GPIO19 TX, GPIO18 RX |
 
-Both use a common ground. Disable software and hardware flow control.
+All modes use a common ground. Disable software and hardware flow control.
 The host selects the ESP32 UART with `--bus`. Changing the Windows baud
 rate or control lines does not switch that UART or operate the relay.
 
 **Check the [cable levels](../PINS.md#logic-levels).** In FBUS mode
-GPIO18 is a push-pull output. A pull-up divider on the flash clock or
+GPIO18 is a push-pull output. The 5510 DSP mode drives GPIO19 instead.
+A pull-up divider on the flash clock or
 data lead cannot limit an actively driven high. Use level translation.
+
+## Desktop controls
+
+1. In the Linux desktop, choose **Phone → Serial passthrough** or **F8**.
+   Select the ESP32 USB port and the handset bus. For MBUS, leave **Echo**
+   on **Wire** unless the client needs another setting.
+2. To make COM3 available in Wine, enter the full path to the unused
+   `dosdevices/com3` link in the existing prefix. Leave the field empty for
+   a native client that accepts a `/dev/pts/N` path. Another option is to
+   tick **Use existing pair** and enter the bridge end of the pair.
+3. Click **Start**, wait for **Running** and open the client port. The
+   counters show bytes sent to and received from the handset. **Ctrl+C**
+   copies the displayed port.
+4. Close the client connection and press **Stop**. Wait for **Stopped**
+   before starting another operation.
+
+The native Windows desktop and CLI use a pre-existing virtual COM pair.
+For example, with the station on COM3 and COM8 paired with COM9, enter COM8
+as the bridge end and open COM9 in the client. The equivalent command is
+`dct3 bridge --port COM3 --bus fbus --tty COM8`.
+
+## Nokia 5510 music DSP
+
+For a tool such as [RetroHack's 5510 DSP service tool](https://retrohack.eu/gsm/nokia-5510-dsp-repair-tool/),
+choose **5510 Music DSP** or pass `--bus 5510-dsp`. The updated ESP32 firmware
+swaps TX and RX, leaves the charger off and acknowledges the mode explicitly.
+Check the [cable direction](../PINS.md#nokia-5510-music-dsp) before starting.
+Do not swap the wires again. DSP servicing stays in the external tool.
+Use an existing serial pair if its port picker cannot list a pseudo-terminal.
+If the desktop reports that the bridge did not confirm the swapped mode,
+update the station firmware before continuing.
+
+![Windows passthrough dialog with the swapped 5510 TX and RX pins selected](images/passthrough-5510.png)
 
 ## Start the bridge
 
 1. Build the Linux command with `make cli` or `make desktop`. Use an ESP32
    running this project's service firmware. Close any other application
    using its USB port.
-2. Fit the phone battery and start the phone normally. Wait for it to
-   boot. The bridge leaves the charger relay off.
+2. For the default command below, fit a charged battery, unplug the charger
+   and start the phone normally. Wait for startup. The CLI bridge defaults
+   to `--power button`. For MBUS and FBUS you can instead specify
+   `--power battery-relay`, `--power dual-relay` or `--power relay-only`.
+   The desktop uses the main window's Power selection. Both keep the relay
+   on until Stop in these modes. **5510 Music DSP** always leaves it off.
 3. Select the Wine prefix used by the program and an unused port. The
    following example uses an existing prefix and COM3.
 
@@ -149,7 +188,7 @@ if [ "$(readlink "$link")" = /dev/tnt1 ]; then unlink "$link"; fi
   link. A forced process termination can leave an old link. Check it
   before removing it. A pseudo-terminal number may have been reused.
 - **Testing** — `make check-passthrough` runs the Linux bridge between
-  private terminals. `make check-wine-bridge` uses a Win32 serial client
-  on COM246 in a prepared `DCT3_TEST_WINEPREFIX`. Both buses passed the
-  binary round trip with a simulated ESP32. Individual legacy programs
-  and physical handsets need separate verification.
+  private terminals. `make check-wine-bridge` tests the Windows serial
+  client and Windows bridge host in a prepared `DCT3_TEST_WINEPREFIX`
+  using temporary COM mappings. It exercises FBUS, MBUS and 5510 Music DSP
+  against a simulated ESP32. Check the actual cable and handset separately.

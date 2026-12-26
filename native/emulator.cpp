@@ -158,10 +158,11 @@ std::string Session::emuStatus() {
   auto& m = modelOf(name);
   emuAsic = number(asic, 16);
   emuChip = number(chip, 16);
-  require(size == m.size() && emuAsic > 0 && emuAsic < 255, "Unsupported emulator board");
-  require(!request.model || std::string_view(request.model->name) == name,
+  if (!request.model) request.model = &m;
+  require(std::string_view(request.model->name) == name,
           "Emulator is configured for Nokia " + name);
-  request.model = &m;
+  require(size == request.model->size() && emuAsic > 0 && emuAsic < 255,
+          "Emulator flash capacity or ASIC differs from the selected configuration");
   return "Emulator  " + text;
 }
 Identity Session::emuBoot() {

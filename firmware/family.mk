@@ -6,7 +6,7 @@ ARM_FLAGS := -mcpu=arm7tdmi -marm -mbig-endian -Os -Wall -Wextra -Werror -std=c1
  -ffreestanding -fno-builtin -nostdlib -fno-stack-protector -fno-unwind-tables \
  -fno-asynchronous-unwind-tables -Wl,--build-id=none -Wl,-EB -DRESTORE_ONLY \
  -I$(ARM) -I$(PAYLOAD) -T$(ARM)/writer.ld
-CATALOGUE := $(SKETCH)/catalogue.h $(SKETCH)/boards.inc $(SKETCH)/flash_chips.inc $(SKETCH)/legacy.h
+CATALOGUE := $(SKETCH)/catalogue.h $(SKETCH)/flash_window.h $(SKETCH)/boards.inc $(SKETCH)/flash_chips.inc $(SKETCH)/legacy.h
 READER_NAMES := reader map reader1 reader2 reader4
 .PHONY: family station payload
 $(PAYLOAD)/pack: native/pack.cpp native/core.cpp native/core.hpp native/bench.hpp native/ledger.hpp native/survey.hpp $(CATALOGUE)

@@ -1,18 +1,31 @@
 #pragma once
 #include "core.hpp"
+#include "power.hpp"
 #include "../firmware/handset/progress.h"
 #include <memory>
 #include <chrono>
 namespace dct3 {
+enum class ReadPass { Single, First, Second };
+enum class PowerPrompt { None, SwitchOff, PressPower, StartingService };
 struct Observer {
   std::function<void(const std::string&)> log;
   std::function<void(const std::string&, uint32_t, uint32_t)> progress;
   std::function<bool()> cancelled;
+  std::function<void(PowerPrompt)> prompt{};
+  void powerPrompt(PowerPrompt state) const {
+    if (prompt) prompt(state);
+  }
   void say(const std::string& line) const {
     if (log) log(line);
   }
   void update(std::string label, uint32_t i, uint32_t n) const {
     if (progress) progress(label, i, n);
+  }
+  void readProgress(const std::string& label, uint32_t done, uint32_t total, ReadPass pass) const {
+    if (pass == ReadPass::Single) return update(label, done, total);
+    const bool second = pass == ReadPass::Second;
+    update(label + (second ? " (pass 2 of 2)" : " (pass 1 of 2)"),
+           (second ? total : 0) + done, 2 * total);
   }
   bool stopping() const { return cancelled && cancelled(); }
   void checkpoint() const { require(!stopping(), "Stopped at a transaction boundary"); }
@@ -26,6 +39,7 @@ struct Link {
   std::string line(unsigned timeoutMs = 4000, size_t limit = 512, const Observer* wait = nullptr);
   void command(std::string text);
 };
+std::string resolvePort(const std::string& name);
 std::unique_ptr<Link> openPort(const std::string& name);
 std::unique_ptr<Link> connectEmulator(const std::string& endpoint);
 inline bool emulatorPort(std::string_view name) { return name.starts_with("emu:"); }
@@ -38,16 +52,24 @@ struct Identity {
   std::string summary() const;
 };
 Identity decodeId(View frame);
-enum class Power { Charger, Button };
-std::string powerName(Power p);
+enum class WriteVerification { None, LoaderCrc, WrittenSectors, Full };
+struct StationState {
+  std::string report;
+  bool phoneActive;
+};
+StationState stationState(Link& link);
 struct Request {
   const Model* model = nullptr;
   std::string port;
-  Power power = Power::Charger;
+  std::string expectedCobba;  // Canonical lower-case hex when the operation targets a board.
+  Power power = Power::BatteryRelay;
   fs::path directory, result;
   uint32_t start = 0, end = 0;
   bool overwrite = false, arbitrary = false, verifyFull = true;
-  bool compressRead = false, compressWrite = false;
+  bool recovery = false;
+  // Prefer LZ4 for NOR data in both directions. SETUP must still confirm
+  // the station, BusC mapping and upper SRAM before any framed transfers.
+  bool compressRead = true, compressWrite = true;
   bool internalRam = false;
   std::optional<uint32_t> busc;
   std::optional<uint16_t> ramKib;
@@ -84,23 +106,26 @@ struct Session {
   ~Session();
   Session(const Session&) = delete;
   Session& operator=(const Session&) = delete;
-  std::string status();
   Identity identify();
-  void finish(bool powerDown = false);
+  void finish();
   void pulse(unsigned ms);
   void resume();
   Bytes capture(uint32_t start, uint32_t end, bool reverse = false,
                 const std::string& label = "Reading", LcdStage stage = LCD_READ);
   void backup();
   std::string openEeprom(bool restore, bool refresh);
-  Bytes readEeprom(const std::string& label);
+  Bytes readEeprom(const std::string& label, ReadPass pass = ReadPass::Single);
   void writeEeprom(View image, const std::string& approval, bool refresh);
   std::array<uint8_t, 4> cobba();
-  void restore(const Pair& pair, View target, Scope scope, const std::string& approval,
-               bool preflight, uint32_t refresh = 0);
-  void fastWrite(View desired, Scope scope, uint32_t start, uint32_t end,
-                 const std::string& approval, const fs::path& backupPath = {},
-                 const std::optional<Digest>& backupDigest = {});
+  std::string connectedCobba() const { return haveCobba ? encode(cobbaIdentity) : std::string(); }
+  // Return the final image digest, including live partitions retained by the selected scope.
+  std::string restore(const Pair& pair, View target, Scope scope, const std::string& approval,
+                      bool preflight, uint32_t refresh = 0,
+                      const std::function<void(View, View)>& beforeWrite = {},
+                      ProgramBounds bounds = {});
+  WriteVerification fastWrite(View desired, Scope scope, uint32_t start, uint32_t end,
+                              const std::string& approval, const fs::path& backupPath = {},
+                              const std::optional<Digest>& backupDigest = {});
 
  private:
   std::string message(unsigned timeout = 4000);
@@ -108,19 +133,22 @@ struct Session {
   const Chip& device(bool writing = false);
   Bytes segment(uint32_t start, unsigned count, bool fast, uint32_t progress = 0);
   bool hasLcd = false, familyLcd = false;
-  bool supportsResident = false, resident = false;
+  bool supportsResident = false, resident = false, phoneActive = false;
   uint32_t sequence = 0, romAck = 0, bootReady = 0;
   void beginResident(bool writing, bool eeprom = false, bool refresh = false);
   void selectBt2();
   void openResident(bool writing, bool eeprom, bool refresh);
-  void restartResident(bool writing);
+  enum class NorTransfer { Read, Write, ReadWrite };
+  const Chip& prepareTransfer(NorTransfer transfer);
+  void restartResident(NorTransfer transfer);
+  bool residentWriter = false;
   unsigned payloadStep = 0;
   std::string slowPayloadOnRetry(const std::string& report);
   bool eepromMode = false;
   void kept(unsigned count);
   unsigned segmentPages(bool reverse) const;
   void beginAudit(bool reverse);
-  void saveReadback(View desired, bool powerDown = false);
+  std::string saveReadback(View desired, std::span<const Sector> written = {});
   uint32_t lcdTag(LcdStage stage, unsigned done, unsigned end, unsigned total,
                   unsigned units) const;
   std::string prefix() const;
@@ -129,6 +157,7 @@ struct Session {
   void sendJob(unsigned index, const Batch& b, const Digest& next, uint32_t progress,
                unsigned shown = ~0u);
   void dropResident();
+  void prepareRelayStart();
   bool ensureTransfer();
   bool xferSupported = false, xferTried = false, xferReady = false;
   uint32_t xferBusc = 0, xferRamKib = 0;

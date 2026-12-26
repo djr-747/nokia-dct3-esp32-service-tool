@@ -1,4 +1,5 @@
 #include "app.hpp"
+#include "power.hpp"
 #include <csignal>
 #include <iostream>
 #ifdef _WIN32
@@ -6,10 +7,20 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <io.h>
+#else
+#include <unistd.h>
 #endif
 namespace {
 volatile std::sig_atomic_t interrupt = 0;
 extern "C" void requestStop(int) { interrupt = 1; }
+bool interactiveTerminal() {
+#ifdef _WIN32
+  return _isatty(_fileno(stdin)) && _isatty(_fileno(stderr));
+#else
+  return isatty(STDIN_FILENO) && isatty(STDERR_FILENO);
+#endif
+}
 int launch(const std::vector<std::string>& args) {
   using namespace dct3;
   try {
@@ -30,7 +41,25 @@ int launch(const std::vector<std::string>& args) {
                    lastProgress = std::move(line);
                  },
                  [] { return interrupt != 0; }};
-    run(o, obs);
+    try {
+      run(o, obs);
+    } catch (const BatteryRetry& retry) {
+      if (interrupt || !usesRelay(o.request.power) ||
+          !((o.command == "service" && o.readService) ||
+            (o.command == "board" && o.boardAction == "postcheck"))) throw;
+      std::cerr << retry.bus << " read failed. " << retry.what() << "\n"
+                << batteryReadSteps(o.request.power) << "\n";
+      if (!interactiveTerminal()) {
+        std::cerr << "Repeat the read with --power button.\n";
+        return 1;
+      }
+      std::cerr << "Retry the " << retry.bus << " read on battery power? [y/N] " << std::flush;
+      std::string reply;
+      if (!std::getline(std::cin, reply) || interrupt ||
+          (lower(reply) != "y" && lower(reply) != "yes")) return interrupt ? 130 : 1;
+      o.request.power = Power::Button;
+      run(o, obs);
+    }
     return 0;
   } catch (const std::exception& e) {
 #if defined(_WIN32) && !defined(DCT3_USB_ONLY)

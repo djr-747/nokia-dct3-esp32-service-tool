@@ -40,9 +40,11 @@ Do not open them as handset images in the flasher.
 
 4. See PINS.md and service-wiring.svg before connecting a phone. Direct
    3.3 V wiring exceeds the published limits of the 8210 service port.
-   Use level translation. A charger relay is required for automatic
-   power cycling. A charged battery and the power button also work with
-   the manual start procedure in START-HERE.txt in the host archive.
+   Use level translation. Match Power in the desktop to the wiring.
+   GPIO21 controls the charger in all relay modes. Choose Dual relay only
+   if the same output also disconnects the battery when low. For a fixed
+   battery and no relay, use Battery + button. See START-HERE.txt in the
+   host archive for the start and stop procedure.
 
 The station and reader build from the same source. Use make station
 or make family and the Arduino CLI instructions in the source README

@@ -2,12 +2,20 @@
 HOST := native
 WINCXX ?= x86_64-w64-mingw32-g++
 HOST_FLAGS := -std=c++20 -Wall -Wextra -Wpedantic -Werror -I$(SKETCH) -I$(HOST) -O2 -MMD -MP
-HOST_COMMON := core images fiasco nor serial emulator session restore eeprom provision imagecheck knk service fbus cli app
-HOST_UI := desktop dialogs draw main
+HOST_COMMON := core json zip images fiasco nor serial emulator session restore eeprom \
+               provision imagecheck knk store assets bundle compose identity target_identity history \
+               store_cli capture viewer service phone_service fbus passthrough cli app
+HOST_UI_COMMON := desktop desktop_text desktop_jobs desktop_review desktop_target \
+                  desktop_library desktop_layout desktop_service desktop_browser desktop_bridge \
+                  desktop_viewer desktop_recipes workspace library library_model \
+                  dialogs menus draw draw_library draw_viewer
+HOST_UI := $(HOST_UI_COMMON) main
 LX := build/host/linux
 NT := build/host/windows
-LX_OBJS := $(addprefix $(LX)/,$(addsuffix .o,$(HOST_COMMON) passthrough))
+LX_OBJS := $(addprefix $(LX)/,$(addsuffix .o,$(HOST_COMMON)))
 NT_OBJS := $(addprefix $(NT)/,$(addsuffix .o,$(HOST_COMMON)))
+LX_UI_OBJS := $(addprefix $(LX)/,$(addsuffix .o,$(HOST_UI_COMMON)))
+NT_UI_OBJS := $(addprefix $(NT)/,$(addsuffix .o,$(HOST_UI_COMMON)))
 LX_GUI := $(addprefix $(LX)/,$(addsuffix .o,$(HOST_UI) x11))
 NT_GUI := $(addprefix $(NT)/,$(addsuffix .o,$(HOST_UI) win32))
 X_LIBS := -lX11 -lxcb -lXau -lXdmcp -pthread
@@ -27,7 +35,7 @@ $(LX)/usb-%.o: $(HOST)/%.cpp
 $(NT)/usb-%.o: $(HOST)/%.cpp
 	@mkdir -p $(@D)
 	$(WINCXX) $(HOST_FLAGS) -DDCT3_USB_ONLY -D_WIN32_WINNT=0x0601 -DUNICODE -D_UNICODE -c $< -o $@
-dist/cli/dct3: $(addprefix $(LX)/,$(addsuffix .o,$(USB_COMMON) passthrough))
+dist/cli/dct3: $(addprefix $(LX)/,$(addsuffix .o,$(USB_COMMON)))
 	@mkdir -p $(@D)
 	$(CXX) -static -s -pthread -o $@ $^
 dist/cli/dct3.exe: $(addprefix $(NT)/,$(addsuffix .o,$(USB_COMMON)))
@@ -61,9 +69,13 @@ $(WINDOWS) $(WIN_GUI): $(NT_OBJS) $(NT_GUI)
 # the local bench's developer package.
 UNICORN_PREFIX ?= $(firstword $(wildcard .venv/lib/python*/site-packages/unicorn))
 .PHONY: check-desktop
-check-desktop: build/native/test-desktop
+check-desktop: build/native/test-desktop build/native/test-desktop-bridge
 	build/native/test-desktop
-build/native/test-desktop: tests/native/desktop.cpp $(LX_OBJS) $(LX)/desktop.o $(LX)/dialogs.o $(LX)/draw.o
+	build/native/test-desktop-bridge
+build/native/test-desktop-bridge: tests/native/desktop_bridge.cpp $(LX_OBJS) $(LX_UI_OBJS)
+	@mkdir -p $(@D)
+	$(CXX) $(HOST_FLAGS) -pthread $^ -lutil -o $@
+build/native/test-desktop: tests/native/desktop.cpp $(LX_OBJS) $(LX_UI_OBJS)
 	@mkdir -p $(@D)
 	$(CXX) $(HOST_FLAGS) -pthread $^ -o $@
 
@@ -86,8 +98,11 @@ build/native/test-serial: tests/integration/serial.cpp tests/integration/residen
 .PHONY: check-passthrough check-wine-bridge
 check-passthrough: cli build/native/test-passthrough
 	build/native/test-passthrough
-check-wine-bridge: cli build/native/test-passthrough build/native/test-com.exe
+check-wine-bridge: cli build/native/test-passthrough build/native/test-com.exe build/native/test-windows-bridge.exe
 	build/native/test-passthrough --wine
+build/native/test-windows-bridge.exe: tests/integration/passthrough.cpp $(NT_OBJS) $(NT_UI_OBJS)
+	@mkdir -p $(@D)
+	$(WINCXX) $(HOST_FLAGS) -DDCT3_TEST_DESKTOP_BRIDGE -static -s $^ -lws2_32 -o $@
 build/native/test-passthrough: tests/integration/passthrough.cpp $(LX)/core.o
 	@mkdir -p $(@D)
 	$(CXX) $(HOST_FLAGS) $^ -lutil -o $@
@@ -119,9 +134,17 @@ check-recovery: desktop build/native/test-serial
 check-win-recovery: windows build/native/test-serial
 	build/native/test-serial --wine --recovery
 
-check-native: build/native/test-core build/native/test-station
+check-native: build/native/test-core build/native/test-station build/native/test-service-bus build/native/test-flash-layout
 	build/native/test-core
+	build/native/test-flash-layout
 	build/native/test-station
+	build/native/test-service-bus
+build/native/test-flash-layout: tests/native/flash_layout.cpp $(LX_OBJS)
+	@mkdir -p $(@D)
+	$(CXX) $(HOST_FLAGS) -pthread $^ -o $@
+build/native/test-service-bus: tests/native/service_bus.cpp $(SKETCH)/service_bus.h
+	@mkdir -p $(@D)
+	$(CXX) $(HOST_FLAGS) $< -o $@
 # Compile only. The separate bench executable has no automatic hardware target.
 build/native/test-refresh build/native/test-rate: build/native/test-%: tests/integration/%.cpp $(LX_OBJS)
 	@mkdir -p $(@D)
@@ -132,7 +155,7 @@ build/native/test-service-emu: tests/integration/service_emu.cpp $(LX_OBJS)
 build/native/test-station: tests/native/station.cpp $(SKETCH)/pup_payload.h $(SKETCH)/family_protocol.h $(PAYLOAD)/family_images.h $(PAYLOAD)/station_images.h $(LX)/core.o $(LX)/images.o $(LX)/fiasco.o $(LX)/nor.o
 	@mkdir -p $(@D)
 	$(CXX) $(HOST_FLAGS) -I$(PAYLOAD) $< $(LX)/core.o $(LX)/images.o $(LX)/fiasco.o $(LX)/nor.o -o $@
-build/native/test-core: tests/native/core.cpp native/survey.hpp $(LX_OBJS) $(LX)/desktop.o $(LX)/dialogs.o $(LX)/draw.o $(PAYLOAD)/family_images.h $(PAYLOAD)/emulator_images.h
+build/native/test-core: tests/native/core.cpp native/survey.hpp $(LX_OBJS) $(LX_UI_OBJS) $(PAYLOAD)/family_images.h $(PAYLOAD)/emulator_images.h
 	@mkdir -p $(@D)
 	$(CXX) $(HOST_FLAGS) -I$(PAYLOAD) -pthread $(filter-out %.h %.hpp,$^) -o $@
 check-emulator: desktop

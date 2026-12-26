@@ -224,6 +224,22 @@ const Model& modelOf(std::string_view key) {
   require(found, "Unknown DCT3 model " + name);
   return *found;
 }
+std::string profileKey(const Model& model) {
+  const auto& stock = modelOf(model.name);
+  if (model.mib == stock.mib && model.flashMap() == stock.flashMap()) return model.name;
+  return std::string(model.name) + "@" + std::to_string(model.mib) +
+         (model.invertedA21() ? "I" : "D");
+}
+const Model& flashProfile(std::string_view key) {
+  auto model = findFlashProfile(std::string(key).c_str());
+  require(model && profileKey(*model) == key, "Unrecognised flash profile " + std::string(key));
+  return *model;
+}
+const Model& configuredWindow(const Model& board, unsigned mib, FlashMap map) {
+  const auto* fitted = flashWindow(board, mib, map);
+  require(fitted, "Unsupported flash capacity or A21 mapping for " + std::string(board.name));
+  return *fitted;
+}
 const Chip& chipOf(std::string_view key) {
   std::string name(key);
   name.erase(std::remove(name.begin(), name.end(), ':'), name.end());
