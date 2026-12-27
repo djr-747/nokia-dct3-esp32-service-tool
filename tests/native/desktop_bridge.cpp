@@ -1,10 +1,13 @@
 // Drive the actual GUI task and cancellation loop with a simulated station.
 #include "desktop.hpp"
 #include "service.hpp"
+#include "reset_phone.hpp"
 #include <fcntl.h>
 #include <iostream>
 #include <poll.h>
 #include <pty.h>
+#include <sstream>
+#include <thread>
 #include <unistd.h>
 
 namespace {
@@ -16,7 +19,7 @@ struct PortPair {
   char path[128]{};
   int master, slave;
   PortPair() { require(openpty(&master, &slave, path, nullptr, nullptr) == 0, "openpty"); }
-  ~PortPair() { ::close(slave); ::close(master); }
+  ~PortPair() { ::close(slave); if (master >= 0) ::close(master); }
   std::string command() {
     std::string text;
     for (;;) {
@@ -49,6 +52,185 @@ Options stationOptions(const PortPair& station) {
   opt.powerSpecified = true;
   return opt;
 }
+void testChargingWake() {
+  PortPair station;
+  auto opt = stationOptions(station);
+  opt.request.power = Power::DualRelay;
+  Desktop app(opt);
+  app.perform(WakePhone);
+  require(app.busy && station.command() == "fbus open charger", "Wake did not select charger FBUS");
+  station.reply("FBUS OPEN gpio21=1");
+  const std::string boot = "FBUS 1eff00d000030101e000ff2d";
+  require(station.command().starts_with("fbus read "), "Expected a passive startup read");
+  station.reply(boot);
+  auto expect = [&](std::string_view command) {
+    for (;;) {
+      const auto request = station.command();
+      if (request == command) return;
+      require(request.starts_with("fbus read "), "Unexpected FBUS command during wake: " + request);
+      auto ms = std::stoi(request.substr(10));
+      require(ms >= 0 && ms <= 80, "Wake stopped polling for a restart");
+      std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+      station.reply("FBUS");
+    }
+  };
+  expect("fbus xact 1e000c0400060001000101601362 12");
+  station.reply("FBUS 1e0c007f000204001a71 1e0c0004000b0108000204000001030145005d09");
+  expect("fbus xact 1e000c7f000204051678 4");
+  station.reply("FBUS");
+  expect("fbus xact 1e000c0c000900010042010d01014100534a 12");
+  station.reply("FBUS 1e0c007f00020c011270 1e0c000c00070108004301014600584d");
+  expect("fbus xact 1e000c7f00020c061e7b 4");
+  station.reply(boot);  // Restart in the receive window on our ACK.
+  expect("fbus xact 1e000c0c000900010042020d01014200534a 12");
+  station.reply("FBUS");
+  expect("fbus read 100");
+  app.tick();
+  require(app.busy && app.powerPrompt == PowerPrompt::HoldingPower,
+          "GUI did not hold both relays on after restart");
+  app.perform(Stop);
+  station.reply("FBUS");
+  require(station.command() == "fbus close", "Wake stop did not release power");
+  station.reply("FBUS CLOSED gpio21=0");
+  require(app.task.wait_for(std::chrono::seconds(3)) == std::future_status::ready, "Wake stop");
+  app.tick();
+  require(!app.busy && app.powerPrompt == PowerPrompt::None && app.lastResult == "Stopped",
+          "Wake left the service task active");
+}
+
+void testSettingsReset(bool fb, reset_test::Scenario scenario, Power power = Power::DualRelay,
+                       bool requestExit = false) {
+  using reset_test::Scenario;
+  PortPair station;
+  reset_test::Phone phone(fb, scenario);
+  auto opt = stationOptions(station);
+  opt.request.power = power;
+  Desktop app(opt);
+  app.perform(Service);
+  app.serviceForm.imei = phone.identity.imei15;
+  app.serviceForm.fbus = fb;
+  app.perform(SvcWrite);
+  require(app.modal == Modal::Question && app.question == Question::Service, "Write review");
+  app.perform(Confirm);
+  const std::string bus = fb ? "fbus " : "mbus ";
+  const std::string tag = fb ? "FBUS" : "MBUS";
+  require(station.command() == bus + "open charger", "Wrong service bus or power");
+  station.reply(tag + " OPEN gpio21=1");
+  bool released = false, waiting = false;
+  unsigned held = 0;
+  for (;;) {
+    const auto line = station.command();
+    require(line.starts_with(bus), "Unexpected station operation during reset: " + line);
+    std::istringstream input(line.substr(bus.size()));
+    std::string op, data;
+    input >> op;
+    Bytes rx;
+    if (op == "xact") {
+      input >> data;
+      phone.write(decode(data));
+      rx = std::exchange(phone.pending, {});
+    } else if (op == "read") {
+      unsigned ms;
+      require(bool(input >> ms), "Missing service wait");
+      if (!phone.resets) {
+        if (!fb && ms == 20) rx = mbusFrame(0xff, 0, 0xd0, Bytes{1}, 1);
+      } else if (!phone.sentReport) {
+        app.tick();
+        require(app.busy && app.powerPrompt == PowerPrompt::SavingSettings,
+                "Missing save wait in GUI");
+        if (!waiting && requestExit && !fb) app.quit();
+        waiting = true;
+        app.key(Key::Escape);
+        app.perform(Backup);
+        app.perform(ReleasePower);
+        require(!app.releasePower && !app.stopping && !app.close && app.busy,
+                "Premature power release or backup");
+        if (scenario == Scenario::Disconnect) {
+          station.reply("ERR disconnected");
+          break;
+        }
+        rx = phone.read(ms);
+      } else {
+        app.tick();
+        require(ms == 100 && phone.ackedReport && app.busy &&
+                    app.powerPrompt == PowerPrompt::ReleaseAfterReset,
+                "Phone report did not hold power");
+        if (!held && requestExit && fb) app.quit();
+        require(!app.stopping && !app.close && app.exitPending == requestExit,
+                "Close interrupted the relay hold");
+        if (scenario == Scenario::LostHold) {
+          // Exercise an actual PTY hangup in addition to the station's
+          // explicit error response while waiting for the report.
+          ::close(station.master);
+          station.master = -1;
+          break;
+        }
+        if (++held == 1) {
+          app.key(Key::Escape);
+          app.key(Key::Enter);
+          app.key(Key::Space);
+          app.perform(Backup);
+          require(!app.releasePower && !app.stopping, "Stray key or backup released power");
+          try {
+            (void)openPort(station.path);
+            throw Error("Another client opened the port before power release");
+          } catch (const Error& e) {
+            require(std::string_view(e.what()) == "Port is in use", e.what());
+          }
+        } else {
+          require(held == 2, "Release power ignored");
+          if (fb) {
+            app.key(Key::Tab);
+            app.key(Key::Enter);
+          } else app.perform(ReleasePower);
+          released = true;
+        }
+      }
+    } else if (op == "close") {
+      require((released || scenario == Scenario::Rejected) && phone.ackedReport,
+              "Cut power on a service reply");
+      station.reply(tag + " CLOSED gpio21=0");
+      break;
+    } else throw Error("Unexpected station command: " + line);
+    station.reply(tag + (rx.empty() ? "" : " " + encode(rx)));
+  }
+  require(app.task.wait_for(std::chrono::seconds(4)) == std::future_status::ready,
+          "Settings reset left the GUI busy");
+  app.tick();
+  require(waiting && !app.busy && phone.resets == 1 && phone.writes == 3, "Lost save or replay");
+  if (scenario == Scenario::Rejected) {
+    require(app.lastResult == "Rejected" && app.modal == Modal::Info &&
+                app.body.find("FF/65") != std::string::npos,
+            "Application rejection displayed as a timeout or a saved reset");
+  } else if (scenario == Scenario::Disconnect || scenario == Scenario::LostHold) {
+    if (station.master >= 0) {
+      pollfd p{station.master, POLLIN, 0};
+      require(poll(&p, 1, 5) == 0, "Close or off sent after losing the reset transaction");
+    }
+    require(!app.close && !app.exitPending && app.lastResult == "Unconfirmed" &&
+                app.modal == Modal::Info &&
+                app.body.find("unconfirmed") != std::string::npos &&
+                app.body.find("No power-off command sent") != std::string::npos,
+            "Disconnect after reset did not warn the operator");
+    require((app.body.find("65/00") != std::string::npos) == phone.sentReport,
+            "Power hold failure misreported the handset reply");
+  } else {
+    require(app.lastResult == "Reported" &&
+                app.progress.find("not verified") != std::string::npos,
+            "Reset result reported persistence");
+    require(app.close == requestExit && released, "Close did not wait for power release");
+    if (requestExit) return;
+    // Start the next backup as soon as the operator releases power. Stop
+    // at the first station query so the test cannot use a real loader.
+    app.perform(Backup);
+    require(app.busy && station.command() == "status", "Backup could not acquire released port");
+    station.reply("ERR fixture ends here");
+    require(app.task.wait_for(std::chrono::seconds(4)) == std::future_status::ready,
+            "Backup did not stop on missing station state");
+    app.tick();
+  }
+}
+
 void testBatteryRetry() {
   PortPair station;
   auto opt = stationOptions(station);
@@ -252,6 +434,18 @@ int main() {
   try {
     test();
     testBatteryRetry();
+    testChargingWake();
+    for (bool fb : {false, true}) {
+      testSettingsReset(fb, reset_test::Scenario::Delayed);
+      testSettingsReset(fb, reset_test::Scenario::Delayed, Power::BatteryRelay);
+      testSettingsReset(fb, reset_test::Scenario::Delayed, Power::RelayOnly);
+      testSettingsReset(fb, reset_test::Scenario::Delayed, Power::DualRelay, true);
+      testSettingsReset(fb, reset_test::Scenario::Disconnect);
+      testSettingsReset(fb, reset_test::Scenario::Rejected);
+      testSettingsReset(fb, reset_test::Scenario::LostHold, Power::DualRelay, true);
+    }
+    std::cout << "PASS desktop MBUS/FBUS settings wait, disconnect, power release and backup ordering\n";
+    std::cout << "PASS desktop FBUS wake, dual relay hold and release\n";
     std::cout << "PASS desktop passthrough sessions, pin-swap negotiation and cancellation\n";
   } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';

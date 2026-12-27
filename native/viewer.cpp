@@ -562,6 +562,20 @@ MemoryDiff diffMemory(const Model& m, View before, View after, bool eeprom,
     throw Error("Cannot diff images with different sizes");
   auto va = inspectMemory(m, before, eeprom, context);
   auto vb = inspectMemory(m, after, eeprom, context);
+  if (!eeprom) {
+    switch (checkStoredSettings(m, before, after)) {
+      case SettingsReadback::Matched:
+        diff.storedSettings = "Store A field 0701 matches across both images.";
+        break;
+      case SettingsReadback::Different:
+        diff.storedSettings = "Store A field 0701 differs between the images.";
+        break;
+      case SettingsReadback::Incomplete:
+        diff.storedSettings = "Cannot compare field 0701. Check Store A in both images.";
+        break;
+      case SettingsReadback::Unmapped: break;
+    }
+  }
   auto ints = categories(vb);
   auto intsA = categories(va);
   ints.insert(ints.end(), intsA.begin(), intsA.end());
@@ -986,6 +1000,7 @@ void viewerCommand(const Options& o, const Observer& obs, bool eeprom) {
     context.msid = o.msid;
     auto diff = diffMemory(m, a, b, eeprom, recipe, context);
     obs.say(diff.summary);
+    if (!diff.storedSettings.empty()) obs.say(diff.storedSettings);
     for (const auto& r : diff.ranges)
       obs.say("  0x" + hex(r.start, 6) + "..0x" + hex(r.start + r.length - 1, 6) + "  " +
               std::to_string(r.length) + " bytes  " + r.label);

@@ -6,12 +6,17 @@
 #include <chrono>
 namespace dct3 {
 enum class ReadPass { Single, First, Second };
-enum class PowerPrompt { None, SwitchOff, PressPower, StartingService };
+enum class PowerPrompt {
+  None, SwitchOff, PressPower, StartingService, HoldingPower, SavingSettings, ReleaseAfterReset
+};
 struct Observer {
   std::function<void(const std::string&)> log;
   std::function<void(const std::string&, uint32_t, uint32_t)> progress;
   std::function<bool()> cancelled;
   std::function<void(PowerPrompt)> prompt{};
+  // Closing the window or terminating a task must not authorize cutting a
+  // switched handset supply after a settings reset.
+  std::function<bool()> releasePower{};
   void powerPrompt(PowerPrompt state) const {
     if (prompt) prompt(state);
   }
@@ -93,6 +98,7 @@ struct Pair {
   Bytes data;
   bool emulated = false;
   uint8_t asic = 0;
+  SettingsReadback settings = SettingsReadback::Unmapped;
 };
 Pair readPair(const fs::path& dir);
 void auditReadback(const fs::path& file, const Pair& original);
@@ -112,7 +118,7 @@ struct Session {
   void resume();
   Bytes capture(uint32_t start, uint32_t end, bool reverse = false,
                 const std::string& label = "Reading", LcdStage stage = LCD_READ);
-  void backup();
+  SettingsReadback backup();
   std::string openEeprom(bool restore, bool refresh);
   Bytes readEeprom(const std::string& label, ReadPass pass = ReadPass::Single);
   void writeEeprom(View image, const std::string& approval, bool refresh);

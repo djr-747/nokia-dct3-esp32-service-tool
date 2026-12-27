@@ -69,6 +69,7 @@ enum Control {
   Write,
   Verify,
   Stop,
+  ReleasePower,
   Port,
   PortList,
   Refresh,
@@ -139,6 +140,7 @@ enum Control {
   Stay,
   Provision,
   Service,
+  WakePhone,
   PowerOffPhone,
   Passthrough,
   BridgeFbus,
@@ -370,8 +372,12 @@ struct Completion {
   std::string cobba, imei, originalImei, msid, flashCrc, seccode, serial;
   fs::path provisioned, eepromImage;
   bool refreshTreeAfter = false, passthrough = false;
+  bool wokePhone = false;
+  std::string settingsReset;
+  bool resetUnconfirmed = false, resetRejected = false;
   std::optional<IdentityReview> identityPrompt;
   WriteVerification write = WriteVerification::None;
+  SettingsReadback settings = SettingsReadback::Unmapped;
   bool handsetIdentify = false, handsetSramFailed = false, invalidServiceImei = false;
   std::string readOwner, librarySummary, retryBus;
   ServiceAction readAction = ServiceAction::Read;
@@ -566,6 +572,7 @@ struct Desktop {
   std::string stagedIdentityDecision;
   std::future<Completion> task;
   std::atomic<bool> stopping = false;
+  std::atomic<bool> releasePower = false;
   std::mutex mutex;
   std::deque<Notice> pending;
   PowerPrompt powerPrompt = PowerPrompt::None;

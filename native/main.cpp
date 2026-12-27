@@ -13,7 +13,7 @@
 #endif
 namespace {
 volatile std::sig_atomic_t interrupt = 0;
-extern "C" void requestStop(int) { interrupt = 1; }
+extern "C" void requestStop(int signal) { interrupt = signal; }
 bool interactiveTerminal() {
 #ifdef _WIN32
   return _isatty(_fileno(stdin)) && _isatty(_fileno(stderr));
@@ -40,12 +40,20 @@ int launch(const std::vector<std::string>& args) {
                    if (i <= n && line != lastProgress) std::cerr << line << "\n";
                    lastProgress = std::move(line);
                  },
-                 [] { return interrupt != 0; }};
+                 [] { return interrupt != 0; },
+                 [&](PowerPrompt prompt) {
+                   if (prompt == PowerPrompt::ReleaseAfterReset)
+                     std::cout << (cutsSupply(o.request.power) ? "Release power" : "Release charger")
+                               << " with Ctrl+C when saving has finished." << std::endl;
+                   if (prompt == PowerPrompt::HoldingPower)
+                     std::cout << "Press Ctrl+C to disconnect the battery and charger." << std::endl;
+                 },
+                 [] { return interrupt == SIGINT; }};
     try {
       run(o, obs);
     } catch (const BatteryRetry& retry) {
       if (interrupt || !usesRelay(o.request.power) ||
-          !((o.command == "service" && o.readService) ||
+          !((o.command == "service" && o.service == ServiceOperation::Read) ||
             (o.command == "board" && o.boardAction == "postcheck"))) throw;
       std::cerr << retry.bus << " read failed. " << retry.what() << "\n"
                 << batteryReadSteps(o.request.power) << "\n";

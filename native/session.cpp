@@ -254,7 +254,8 @@ StationState stationState(Link& link) {
   link.command("status");
   auto report = link.line();
   auto f = fields(report, "STATE status");
-  require(!get(f, "gpio21"), "Charger is already active");
+  require(!get(f, "gpio21"), "Charger is already active. Wait for the station to release "
+                             "the relay before starting another operation.");
   const auto mbus = get(f, "mbus"), blue = get(f, "blue"), white = get(f, "white");
   require((mbus | blue | white) <= 1, "Invalid station pin state");
   return {report, bool(mbus || blue || white)};
@@ -954,7 +955,7 @@ void Session::beginAudit(bool reverse) {
   if (resident)
     evidence("OPEN " + to_string(romAck) + " " + to_string(bootReady) + " " + to_string(sequence));
 }
-void Session::backup() {
+SettingsReadback Session::backup() {
   auto dir = request.directory;
   require(!dir.empty() && !fs::exists(dir), "Choose a new backup directory");
   auto& chip = prepareTransfer(NorTransfer::Read);
@@ -971,17 +972,22 @@ void Session::backup() {
     saveText(dir / (name + ".audit"), transcript);
     transcript.clear();
     obs.say(name + ".fls  " + hash(data));
-    if (!pass)
-      first = std::move(data);
-    else
-      identical(first, data);
+    if (!pass) first = std::move(data);
+    else identical(first, data);
   }
   finish();
   saveText(dir / "pair.txt", std::string(link.emulated() ? "DCT3-EMU-PAIR/2 " : "DCT3-PAIR/2 ") +
                                  profileKey(m) + " " + hex(chip.id, 8) + " " + hash(first) + " " +
                                  hex(id.asic, 2) + "\n");
-  (void)readPair(dir);
+  const auto settings = readPair(dir).settings;
   obs.say("Verified two independent reads. Backup " + pathText(dir));
+  if (settings == SettingsReadback::Incomplete)
+    obs.say("WARNING   Backup saved. Store A has no single complete live generation with a "
+            "readable field 0701. Let the phone finish startup and make another backup.");
+  if (settings == SettingsReadback::Matched)
+    obs.say("Verified storage readback. Live Store A and field 0701 match across both reads. "
+            "This does not establish which operation wrote the field.");
+  return settings;
 }
 
 std::array<uint8_t, 4> Session::cobba() {
@@ -1034,6 +1040,7 @@ Pair readPair(const fs::path& dir) {
   auto first = auditCapture(dir / "A.audit", a, m, c, Capture::First, emulated);
   auto second = auditCapture(dir / "B.audit", b, m, c, Capture::Second, emulated);
   require(first == second, "Mismatched backup session between passes");
-  return {&m, &c, std::move(a), emulated, uint8_t(silicon)};
+  const auto settings = checkStoredSettings(m, a, b);
+  return {&m, &c, std::move(a), emulated, uint8_t(silicon), settings};
 }
 }  // namespace dct3

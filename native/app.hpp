@@ -2,7 +2,7 @@
 #include "link.hpp"
 
 namespace dct3 {
-inline constexpr char Version[] = "DCT3 Flasher 0.2.4";
+inline constexpr char Version[] = "DCT3 Flasher 0.2.5";
 inline constexpr const char* ScopeNames[] = {"program", "mcu", "ppm", "eeprom",
                                              "raw",     "full", "blank"};
 inline constexpr const char* ScopeLabels[] = {"MCU + PPM",      "MCU only",     "PPM only",
@@ -31,6 +31,7 @@ struct IdentityMismatch : Error {
         review(std::move(review)) {}
   IdentityReview review;
 };
+enum class ServiceOperation { Read, Provision, Wake, PowerOff };
 struct Options {
   std::string command = "gui", eepromAction, imageAction, knkAction;
   std::string storeAction, boardAction, libraryAction;
@@ -57,8 +58,9 @@ struct Options {
   std::string echo = "wire";
   fs::path tty, portLink;
   unsigned pulseMs = 0;
-  bool detailed = false, stay = false, simlock = false, verifyOnly = false, readService = false;
-  bool resetSettings = true, powerOffService = false, powerSpecified = false;
+  ServiceOperation service = ServiceOperation::Provision;
+  bool detailed = false, stay = false, simlock = false, verifyOnly = false;
+  bool resetSettings = true, powerSpecified = false;
   bool compressReadSpecified = false, compressWriteSpecified = false;
   bool imageChecksums = false, imageImei = false, imageSeccode = false, imageClearCounter = false;
   bool fast = false, verify = true, verifySpecified = false;
@@ -103,6 +105,7 @@ struct CommandResult {
   WriteVerification write = WriteVerification::None;
   std::string capturedBase{}, captureOwner{};
   bool stored = false;
+  SettingsReadback settings = SettingsReadback::Unmapped;
 };
 CommandResult recordCapture(const Options& job, std::string_view serial, const Observer& obs);
 CommandResult run(Options opt, const Observer& obs);

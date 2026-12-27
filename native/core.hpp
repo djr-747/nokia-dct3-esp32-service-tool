@@ -118,6 +118,7 @@ std::string firmwareWarning(const Model& hardware, View image);
 // Only for in-flash record offsets and stock calibration. The physical
 // board remains authoritative for the memory map and all station commands.
 const Model& settingsProfile(const Model& hardware, View image);
+enum class SettingsReadback { Unmapped, Incomplete, Matched, Different };
 std::string settingsLayoutWarning(const Model& hardware, View previous, View desired);
 uint32_t overlaySettings(const Model& hardware, Bytes& image, View settings);
 Bytes assemble(const Model& m, const std::vector<Bytes>& packs);

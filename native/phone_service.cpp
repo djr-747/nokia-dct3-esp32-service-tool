@@ -22,6 +22,43 @@ void closeService(BridgeServiceLink& link, const Observer& obs) {
               ? std::string("Service bus closed. ") + relayReleased(link.power())
               : "Service bus closed. Switch the phone off before using the flash loader.");
 }
+
+// Some phones report 65/00 while the NOR is still being programmed. Keep
+// exclusive ownership until the operator releases the relay. Battery + button
+// always requires a manual power cycle to enter the loader.
+void finishReset(BridgeServiceLink& link, ServiceResult& result, const Observer& obs) {
+  if (result.resetReported && result.resetIssue.empty()) obs.say(result.resetSummary());
+  if (link.relayPowered() && !result.resetRejected) {
+    if (result.resetReported && result.resetIssue.empty() && obs.releasePower && !obs.stopping()) {
+      obs.say("The relay is on. Wait for the phone to finish saving before starting a backup.");
+      obs.powerPrompt(PowerPrompt::ReleaseAfterReset);
+      try {
+        while (!obs.releasePower() && !obs.stopping()) (void)link.transfer({}, 100);
+        if (!obs.releasePower()) result.resetIssue = "Stopped before power release.";
+      } catch (const Error& e) {
+        result.resetIssue = std::string("Lost the station while holding power. ") + e.what();
+      }
+    } else if (result.resetIssue.empty()) {
+      result.resetIssue = "Power release was not confirmed after the handset reply.";
+    }
+    if (!result.resetIssue.empty()) {
+      result.resetIssue += " No power-off command sent. Check the station's automatic cutoff "
+                           "before reconnecting or starting a backup.";
+      obs.powerPrompt(PowerPrompt::None);
+      return;
+    }
+  }
+  obs.powerPrompt(PowerPrompt::None);
+  try {
+    link.releaseAfterReset();
+    if (link.relayPowered()) obs.say(relayReleased(link.power()));
+    if (!link.relayPowered() && !result.resetRejected)
+      obs.say("Leave the battery fitted until the phone finishes saving.");
+  } catch (const Error& e) {
+    if (!result.resetIssue.empty()) result.resetIssue += " ";
+    result.resetIssue += std::string("Station release unconfirmed. ") + e.what();
+  }
+}
 }  // namespace
 
 ServiceResult powerDownPhone(Link& port, Power power, const Observer& obs) {
@@ -79,15 +116,23 @@ ServiceResult readConnectedIdentity(const std::string& portName, ServiceBus bus,
 }
 
 ServiceResult serviceCommand(const Options& o, const Observer& obs) {
+  require(!o.request.port.empty(), "Select a port with --port");
+  require(!emulatorPort(o.request.port), "Service commands need a physical ESP32 bridge");
+  if (o.service == ServiceOperation::Wake) {
+    require(o.bus == "fbus", "Wake from charging uses FBUS.");
+    requireWakePower(o.request.power);
+    obs.checkpoint();
+    auto port = openPort(o.request.port);
+    wakeChargingPhone(*port, o.request.power, obs);
+    return {};
+  }
   require(o.request.model, "Select a phone with --model");
   const auto& m = *o.request.model;
   require(o.bus == "mbus" || o.bus == "fbus", "Choose MBUS or FBUS for identity service.");
-  require(!o.request.port.empty(), "Select a port with --port");
-  require(!emulatorPort(o.request.port), "Service commands need a physical ESP32 bridge");
   const ServiceBus bus = o.bus == "fbus" ? ServiceBus::Fbus : ServiceBus::Mbus;
-  require(!o.powerOffService || (!o.readService && bus == ServiceBus::Mbus),
+  require(o.service != ServiceOperation::PowerOff || bus == ServiceBus::Mbus,
           "Choose power down by itself over MBUS");
-  if (o.readService) {
+  if (o.service == ServiceOperation::Read) {
     auto result = readConnectedIdentity(o.request.port, bus, o.request.power, obs);
     result.requireHandset(o.cobba);
     obs.say("Phone IMEI " + result.imei15 +
@@ -111,7 +156,7 @@ ServiceResult serviceCommand(const Options& o, const Observer& obs) {
   }
   obs.checkpoint();
   auto port = openPort(o.request.port);
-  if (o.powerOffService) {
+  if (o.service == ServiceOperation::PowerOff) {
     if (!stationState(*port).phoneActive) {
       obs.say("Handset lines already idle. The relay remains off.");
       return {};
@@ -153,20 +198,27 @@ ServiceResult serviceCommand(const Options& o, const Observer& obs) {
   options.verifyOnly = o.verifyOnly;
   options.writeSimlock = o.simlock;
   options.resetSettings = o.resetSettings;
+  options.beforeReset = [&] {
+    obs.checkpoint();
+    obs.say("Identity verified before the UI settings reset.");
+    obs.powerPrompt(PowerPrompt::SavingSettings);
+  };
   auto log = [&](const std::string& line) { obs.say(line); };
-  const auto result = bus == ServiceBus::Fbus
+  auto result = bus == ServiceBus::Fbus
                           ? runFbusServiceProvision(link, m, o.imei, cobbaView, crcView,
                                                     hashView, options, log)
                           : runServiceProvision(link, m, o.imei, cobbaView, crcView, hashView,
                                                 options, log);
-  closeService(link, obs);
+  if (result.resetSent || !result.resetIssue.empty())
+    finishReset(link, result, obs);
+  else
+    closeService(link, obs);
   obs.say("Service IMEI " + result.imei15 +
           (result.originalImei.empty() ? "" : "  Original IMEI " + result.originalImei) +
           (result.haveMsid
                ? "  MSID " + encode(View(result.msid.data(), result.msid.size())) +
                      "  Flash CRC " + encode(View(result.flashCrc.data(), result.flashCrc.size()))
-               : "  MSID unavailable") +
-          (result.resetSent ? "  settings reset sent" : ""));
+               : "  MSID unavailable"));
   return result;
 }
 

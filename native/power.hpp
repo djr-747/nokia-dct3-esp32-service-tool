@@ -18,6 +18,11 @@ inline constexpr PowerSetup powerSetups[] = {
 };
 constexpr const PowerSetup& setupOf(Power p) { return powerSetups[static_cast<size_t>(p)]; }
 constexpr bool usesRelay(Power p) { return p != Power::Button; }
+inline void requireWakePower(Power p) {
+  require(p == Power::BatteryRelay || p == Power::DualRelay,
+          "Wake from charging needs a battery and a charger relay. "
+          "Choose Battery + relay or Dual relay to match the wiring.");
+}
 constexpr bool cutsSupply(Power p) { return p == Power::RelayOnly || p == Power::DualRelay; }
 constexpr const char* stationPower(Power p) { return usesRelay(p) ? "charger" : "button"; }
 constexpr const char* powerName(Power p) { return setupOf(p).label; }

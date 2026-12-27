@@ -30,6 +30,9 @@ cleanup() {
   if [ "${KEEP:-0}" = 1 ]; then echo "Kept $d"; else rm -rf "$d"; fi
 }
 trap cleanup EXIT
+# A service test uses disposable handsets. Keep all SIM changes inside the
+# test directory and never connect a virtual handset to an external link.
+export GSM_LINK=0
 
 "$dct3" split --model 8210 -o "$d/split" "$image" >/dev/null
 "$dct3" provision --model 8210 \
@@ -57,17 +60,21 @@ wait_pty() {
   return 1
 }
 
+# These identity checks terminate each disposable VM as soon as the client
+# exits. A UI reset would still be saving then. The separate station test
+# holds the connection through the delayed save and both backup passes.
 echo "MBUS service sequence"
 (
   cd "$emu"
-  exec env ROM6_IDENTITY=0 ./run fubu boot "FW=$d/provisioned.fls" MODEL=8210 MBUSPTY=1 \
+  exec env SIM_OUT="$d/8210-mbus.swiccfs" ROM6_IDENTITY=0 \
+    ./run fubu boot "FW=$d/provisioned.fls" MODEL=8210 MBUSPTY=1 \
     4000000000 >"$d/mbus.log" 2>&1
 ) &
 pid=$!
 pts=$(wait_pty "$d/mbus.log" 'Slave = /dev/pts/[0-9]*' | awk '{print $3}')
 [ -n "$pts" ] || { cat "$d/mbus.log"; exit 1; }
 sleep 5
-out=$("$test_emu" "$pts" 8210 490154203310018 - simlock 2>&1)
+out=$("$test_emu" "$pts" 8210 490154203310018 - simlock no-reset 2>&1)
 echo "$out"
 grep -q 'SERVICE OK  IMEI 490154203310018' <<<"$out"
 kill "$pid" 2>/dev/null || true
@@ -77,7 +84,7 @@ unset pid
 echo "FBUS service sequence"
 (
   cd "$emu"
-  exec env SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy GUIREALTIME=0 \
+  exec env SIM_OUT="$d/8210-fbus.swiccfs" SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy GUIREALTIME=0 \
     ./run fubu gui "FW=$d/provisioned.fls" MODEL=8210 10000000000 \
       cosim=1 FBUSPTY=1 DSP54_COBBA_REG5=0x821 DSP54_COBBA_REG6=0x042 \
       >"$d/fbus.log" 2>&1
@@ -86,7 +93,7 @@ pid=$!
 pts=$(wait_pty "$d/fbus.log" 'peer=/dev/[^ ]*' | cut -d= -f2)
 [ -n "$pts" ] || { cat "$d/fbus.log"; exit 1; }
 sleep 10
-out=$("$test_emu" --fbus "$pts" 8210 490154203310018 - simlock 2>&1)
+out=$("$test_emu" --fbus "$pts" 8210 490154203310018 - simlock no-reset 2>&1)
 echo "$out"
 grep -q 'SERVICE OK  IMEI 490154203310018' <<<"$out"
 kill "$pid" 2>/dev/null || true
@@ -96,7 +103,8 @@ unset pid
 echo "3350 MBUS service write/verify"
 (
   cd "$emu"
-  exec env ROM6_IDENTITY=0 ./run fubu boot "FW=$d/provisioned3350.fls" MODEL=3350 \
+  exec env SIM_OUT="$d/3350.swiccfs" ROM6_IDENTITY=0 \
+    ./run fubu boot "FW=$d/provisioned3350.fls" MODEL=3350 \
     MBUSPTY=1 DSP54_COSIM=1 DSP54_COBBA_REG5=0x335 DSP54_COBBA_REG6=0x042 200000000 \
     >"$d/3350.log" 2>&1
 ) &
@@ -104,7 +112,7 @@ pid=$!
 pts=$(wait_pty "$d/3350.log" 'Slave = /dev/pts/[0-9]*' | awk '{print $3}')
 [ -n "$pts" ] || { cat "$d/3350.log"; exit 1; }
 sleep 10
-out=$("$test_emu" "$pts" 3350 490154203310018 - simlock 2>&1)
+out=$("$test_emu" "$pts" 3350 490154203310018 - simlock no-reset 2>&1)
 echo "$out"
 grep -q 'SERVICE OK  IMEI 490154203310018' <<<"$out"
 kill "$pid" 2>/dev/null || true
@@ -114,7 +122,8 @@ unset pid
 echo "5210 MBUS service write/verify"
 (
   cd "$emu"
-  exec env ROM6_IDENTITY=0 DSP54_COSIM=1 DSP54_COBBA_REG5=0x521 DSP54_COBBA_REG6=0x042 \
+  exec env SIM_OUT="$d/5210.swiccfs" ROM6_IDENTITY=0 DSP54_COSIM=1 \
+    DSP54_COBBA_REG5=0x521 DSP54_COBBA_REG6=0x042 \
     ./run fubu boot "FW=$d/provisioned5210.fls" MODEL=5210 MBUSPTY=1 300000000 \
     >"$d/5210.log" 2>&1
 ) &
@@ -122,7 +131,7 @@ pid=$!
 pts=$(wait_pty "$d/5210.log" 'Slave = /dev/pts/[0-9]*' | awk '{print $3}')
 [ -n "$pts" ] || { cat "$d/5210.log"; exit 1; }
 sleep 10
-out=$("$test_emu" "$pts" 5210 490154205210026 - simlock 2>&1)
+out=$("$test_emu" "$pts" 5210 490154205210026 - simlock no-reset 2>&1)
 echo "$out"
 grep -q 'SERVICE OK  IMEI 490154205210026' <<<"$out"
 kill "$pid" 2>/dev/null || true

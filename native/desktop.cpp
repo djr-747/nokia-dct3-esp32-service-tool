@@ -273,7 +273,8 @@ void Desktop::drop(std::vector<fs::path> paths) {
 }
 void Desktop::perform(Control id, int value) {
   dirty = true;
-  if (busy && id != Stop && id != Exit && id != PageUp && id != PageDown && id != ScrollTrack)
+  if (busy && id != Stop && id != ReleasePower && id != Exit && id != PageUp &&
+      id != PageDown && id != ScrollTrack)
     return;
   try {
     doAction(id, value);
@@ -399,15 +400,18 @@ void Desktop::doAction(Control id, int value) {
       setFocus(SvcImei);
       dirty = true;
       return;
+    case WakePhone:
     case PowerOffPhone: {
-      require(!port.empty(), "Select a port");
-      require(!emulated(), "MBUS power-off needs a physical ESP32 bridge");
+      require(!port.empty() && !emulated(), "Select the USB port connected to the ESP32.");
+      const bool wake = id == WakePhone;
+      if (wake) requireWakePower(options.request.power);
       Options o;
       o.command = "service";
       o.request.port = port;
       o.request.power = options.request.power;
       o.request.model = options.request.model;
-      o.powerOffService = true;
+      o.service = wake ? ServiceOperation::Wake : ServiceOperation::PowerOff;
+      o.bus = wake ? "fbus" : "mbus";
       launch(std::move(o), false);
       return;
     }
@@ -701,10 +705,25 @@ void Desktop::doAction(Control id, int value) {
       launch(std::move(next), true);
       return;
     }
+    case ReleasePower:
+      if (busy && powerPrompt == PowerPrompt::ReleaseAfterReset && !stopping) {
+        releasePower = true;
+        progress = "Releasing power...";
+      }
+      return;
     case Stop:
+      // Once 65/08 is on its way, Stop (including a window close) cannot
+      // cancel the save. Keep polling until the bounded reply wait ends,
+      // then honour a pending close after the operator releases the relay.
+      if (powerPrompt == PowerPrompt::SavingSettings ||
+          powerPrompt == PowerPrompt::ReleaseAfterReset) return;
       if (busy && !stopping.exchange(true)) {
         if (modal == Modal::Passthrough) {
           progress = "Closing serial passthrough...";
+          return;
+        }
+        if (powerPrompt == PowerPrompt::HoldingPower) {
+          progress = "Releasing power...";
           return;
         }
         say("Stopping at the next safe boundary. Keep power connected.", Red);

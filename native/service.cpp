@@ -1,4 +1,6 @@
 #include "service.hpp"
+#include "mbus_frame.hpp"
+#include "settings_reset.hpp"
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -8,61 +10,6 @@
 namespace dct3 {
 namespace {
 using Clock = std::chrono::steady_clock;
-
-class FrameReader {
- public:
-  void feed(View data) {
-    if (data.empty()) return;
-    buf_.insert(buf_.end(), data.begin(), data.end());
-  }
-  // A shutdown can truncate a frame in its length bytes. A subsequent D0
-  // burst must not be consumed as the tail of that reply. At 9600 8O1, 48 ms
-  // of idle spans over 40 character times. Keep ordinary USB fragments.
-  void poll(View data) {
-    if (data.empty()) {
-      if (++idleReads_ >= 4) clear();
-    } else {
-      idleReads_ = 0;
-      feed(data);
-    }
-  }
-  void clear() { buf_.clear(); idleReads_ = 0; }
-  std::optional<MbusParsed> next() {
-    for (;;) {
-      auto it = std::find(buf_.begin(), buf_.end(), uint8_t(0x1F));
-      if (it == buf_.end()) {
-        buf_.clear();
-        return std::nullopt;
-      }
-      if (it != buf_.begin()) buf_.erase(buf_.begin(), it);
-      if (buf_.size() < 6) return std::nullopt;
-      size_t total = 0;
-      if (buf_[3] == 0x7F) {
-        total = 6;
-      } else {
-        const size_t len = (size_t(buf_[4]) << 8) | buf_[5];
-        total = 6 + len + 2;
-      }
-      if (total > 4096) {
-        buf_.erase(buf_.begin());
-        continue;
-      }
-      if (buf_.size() < total) return std::nullopt;
-      View candidate(buf_.data(), total);
-      auto parsed = parseMbusFrame(candidate);
-      if (!parsed) {
-        buf_.erase(buf_.begin());
-        continue;
-      }
-      buf_.erase(buf_.begin(), buf_.begin() + ptrdiff_t(total));
-      return parsed;
-    }
-  }
-
- private:
-  unsigned idleReads_ = 0;
-  Bytes buf_;
-};
 
 struct MbusRestart : ServiceUnavailable {
   MbusRestart() : ServiceUnavailable("The phone restarted during MBUS service.") {}
@@ -82,7 +29,7 @@ void finishStartupBurst(ServiceLink& link) {
 
 struct ServiceSession {
   ServiceLink& link;
-  FrameReader reader;
+  mbus::Reader reader;
   uint8_t seq = 0;
   unsigned timeoutMs;
   const std::function<void(const std::string&)>& log;
@@ -594,13 +541,8 @@ void serviceWriteAndVerify(ServiceSession& s, const ProvisionIdentity* id,
                 " (got " + (result.originalImei.empty() ? "(none)" : result.originalImei) + ")");
   }
 
-  if (!options.verifyOnly && options.resetSettings) {
-    say("Reset UI settings (65/08)");
-    const std::array<uint8_t, 1> arg = {0x00};
-    const auto frame = mbusCommand(0x65, 0x08, true, View(arg), s.seq);
-    s.link.write(View(frame));
-    result.resetSent = true;
-  }
+  if (!options.verifyOnly && options.resetSettings)
+    resetUiSettings(s.link, ServiceBus::Mbus, s.seq, options, result, say);
 }
 }  // namespace
 
@@ -748,7 +690,7 @@ void BridgeServiceLink::waitForBoot(const Observer& obs) {
   // phone's checksummed startup broadcast, with a bounded fallback for
   // handsets that do not broadcast. Do not consume a passthrough client's data.
   if (bus_ == ServiceBus::Mbus) {
-    FrameReader startup;
+    mbus::Reader startup;
     bool ready = false;
     for (unsigned i = 0; i < 40 && !ready; ++i) {
       obs.checkpoint();
@@ -775,14 +717,33 @@ void BridgeServiceLink::waitForBoot(const Observer& obs) {
 }
 
 BridgeServiceLink::~BridgeServiceLink() {
+  // Never send close or off on a failed transfer or an exception during a
+  // save. The station's independent relay cutoff is still armed.
+  if (protectSupply_) return;
   try {
     close();
   } catch (...) {
   }
 }
 
+void BridgeServiceLink::beginSettingsReset() {
+  require(!cancelled_ || !cancelled_(), "Stopped before resetting UI settings.");
+  // Even with a fitted battery the next automatic backup can request an
+  // MBUS shutdown. Keep that path locked out while saving.
+  protectSupply_ = relayPowered();
+  // Stop is deferred until the bounded reset wait finishes. This also
+  // covers a reply arriving in the receive window of the request.
+  cancelled_ = {};
+}
+
+void BridgeServiceLink::releaseAfterReset() {
+  protectSupply_ = false;
+  close();
+}
+
 void BridgeServiceLink::close() {
   if (!open_) return;
+  require(!protectSupply_, "The handset supply is held after a settings reset.");
   const bool mbus = bus_ == ServiceBus::Mbus;
   open_ = false;
   try {

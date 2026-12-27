@@ -2293,7 +2293,7 @@ class FakeServicePhone final : public ServiceLink {
         reply = {0x01, 0x01, 0xCE, 0x1D, 0x00};
       } else if (cmd == 0x65) {
         sawReset = true;
-        return;
+        reply = {0x01, 0x01, 0x65, 0x00};
       }
     }
     if (reply.empty()) return;
@@ -2435,7 +2435,7 @@ void serviceBootReads(const ProvisionIdentity& id) {
 void serviceProvisioning() {
   auto fb = parse({"service", "--port", "/dev/null", "--model", "8210", "--read", "--bus",
                    "fbus"});
-  check(fb.bus == "fbus" && fb.readService, "service --bus fbus parse");
+  check(fb.bus == "fbus" && fb.service == ServiceOperation::Read, "service --bus fbus parse");
   auto mb = parse({"service", "--port", "/dev/null", "--model", "8210", "--read"});
   check(mb.bus == "mbus" && mb.request.power == Power::BatteryRelay,
         "service defaults to MBUS with battery and charger relay");
@@ -2455,7 +2455,7 @@ void serviceProvisioning() {
                    "490154208210015", "--no-reset"});
   check(!nr.resetSettings, "service --no-reset parse");
   check(parse({"service", "--port", "/dev/null", "--model", "8210", "--power-off"})
-            .powerOffService,
+            .service == ServiceOperation::PowerOff,
         "service --power-off parse");
   reject([] { (void)parse({"service", "--bus", "can", "--read"}); }, "invalid service bus");
   reject([] { parse({"service", "--read", "--power-off"}); }, "Conflicting read and power off");
@@ -2477,7 +2477,8 @@ void serviceProvisioning() {
   options.writeSimlock = true;
   options.settleMs = 0;
   auto result = runServiceProvision(phone, id, options);
-  check(result.msidMatched && result.verified && result.resetSent, "service provisioning result");
+  check(result.msidMatched && result.verified && result.resetSent && result.resetReported &&
+            result.resetIssue.empty(), "service provisioning result");
   check(result.romver == "6", "service DSP ROM version");
   check(phone.sawImei && phone.sawFaid && phone.sawSimlock && phone.sawReset,
         "service writes IMEI, FAID, SIMlock and reset");

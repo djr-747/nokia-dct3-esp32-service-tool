@@ -39,8 +39,12 @@ Offline
   cobba --port PORT --model M [--power SETUP]
   service --port PORT --model M --imei IMEI [--cobba HEX] [--flash-crc HEX] [--simlock]
           [--no-reset] [--verify-only] [--power SETUP] [--bus mbus|fbus]
+          A UI reset reply can precede the final save. Relay modes hold power after
+          the reply. Press Ctrl+C once saving finishes. Use --no-reset to skip this step.
   service --port PORT --model M --read [--power SETUP] [--bus mbus|fbus] [--cobba HEX]
           [--store DIR] [--label TEXT]          Record identity into a store
+  service --port PORT --wake [--power battery-relay|dual-relay]
+          Wake from charging over FBUS only after mode 4. Dual relay stays on until Ctrl+C.
   service --port PORT --model M --power-off [--power SETUP]
           Send MBUS phone power-down (CE/1D) and exit
 
@@ -272,7 +276,7 @@ const std::map<std::string, std::string> allowed = {
     {"store", ""},
     {"board", ""},
     {"library", ""},
-    {"service", "port power model imei cobba msid flash-crc simlock no-reset verify-only read power-off bus store label"},
+    {"service", "port power model imei cobba msid flash-crc simlock no-reset verify-only read wake power-off bus store label"},
     {"status", "port"},
     {"pulse", "port power ms"},
     {"id", "port power model bt2"},
@@ -435,6 +439,7 @@ Options parse(const std::vector<std::string>& args) {
       continue;
     }
     if (arg == "-o") arg = "--output";
+    if (cmd == "service" && arg == "--power-on") arg = "--wake";
     require(arg.starts_with("--") && arg.size() > 2, "Unknown switch " + arg);
     auto key = arg.substr(2);
     require(valid.find(" " + key + " ") != std::string::npos && key.find(' ') == std::string::npos,
@@ -526,14 +531,7 @@ Options parse(const std::vector<std::string>& args) {
       o.resetSettings = false;
       continue;
     }
-    if (key == "read") {
-      o.readService = true;
-      continue;
-    }
-    if (key == "power-off") {
-      o.powerOffService = true;
-      continue;
-    }
+    if (key == "read" || key == "wake" || key == "power-off") continue;
     if (key == "fix-checksums" || key == "fix-imei" || key == "fix-seccode" ||
         key == "clear-seccode-counter") {
       if (key == "fix-checksums") o.imageChecksums = true;
@@ -837,11 +835,23 @@ Options parse(const std::vector<std::string>& args) {
   }
   if (cmd == "service") {
     require(o.files.empty(), "Service takes no image files");
-    require(unsigned(o.readService) + unsigned(o.powerOffService) + unsigned(seen.contains("imei")) == 1,
-            "Choose one service operation with --read, --power-off or --imei IMEI");
-    require(!o.powerOffService || (o.bus == "mbus" && !seen.contains("cobba")),
-            "Power off uses MBUS and takes no identity arguments");
-    require(o.readService || !(seen.contains("store") || seen.contains("label")),
+    require(seen.count("read") + seen.count("wake") + seen.count("power-off") +
+                seen.count("imei") == 1,
+            "Choose one service operation with --read, --wake, --power-off or --imei IMEI");
+    if (seen.contains("wake")) {
+      require(!seen.contains("bus") || o.bus == "fbus", "Wake from charging uses FBUS.");
+      require(!seen.contains("cobba"), "Wake takes no identity arguments.");
+      requireWakePower(o.request.power);
+      o.bus = "fbus";
+      o.service = ServiceOperation::Wake;
+    } else if (seen.contains("power-off")) {
+      require(o.bus == "mbus" && !seen.contains("cobba"),
+              "Power off uses MBUS and takes no identity arguments");
+      o.service = ServiceOperation::PowerOff;
+    } else if (seen.contains("read")) {
+      o.service = ServiceOperation::Read;
+    }
+    require(o.service == ServiceOperation::Read || !(seen.contains("store") || seen.contains("label")),
             "Recording a service identity requires --read");
     require(!seen.contains("label") || !o.storeRoot.empty(), "--label requires --store DIR");
     if (seen.contains("imei")) {

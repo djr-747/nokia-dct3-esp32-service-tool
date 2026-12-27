@@ -244,10 +244,14 @@ StoreABlock storeAOpen(Bytes& eeprom, uint32_t payload) {
   s.ok = true;
   return s;
 }
-bool storeARead(const StoreABlock& s, uint16_t off, uint8_t* out, size_t len) {
+bool storeARead(const StoreABlock& s, uint16_t off, uint8_t* out, size_t len,
+                bool requireCommitted = false) {
   if (!s.ok || size_t(off) + len > s.flatLen) return false;
   const uint8_t* f = s.bytes->data() + s.frame;
   std::memcpy(out, f + 0x26 + off, len);
+  // Legacy images can have unrelated or superseded entries with stale
+  // check bytes. Only the last writer of each requested byte contributes.
+  Bytes suspect(requireCommitted ? len : 0);
   size_t p = 0x26 + s.flatLen;
   while (p < s.end && f[p] != 0xFF) {
     const size_t hdr = f[p] ? 4 : 6;
@@ -258,15 +262,28 @@ bool storeARead(const StoreABlock& s, uint16_t off, uint8_t* out, size_t len) {
         n > size_t(s.flatLen - start))
       return false;
     const uint8_t* data = f + p + hdr;
+    // A backup can catch a journal entry after its payload was programmed
+    // but before the final header write. Be stricter for storage evidence
+    // than for the existing firmware-compatible viewer.
+    if (requireCommitted && (f[p] & 3u)) return false;
     // The firmware's boot EEPROM reader applies the latest structurally
     // framed update for a logical offset; the store-A check byte is written
     // by our new records but is not a read gate on this path.
     const size_t lo = std::max<size_t>(start, off);
     const size_t hi = std::min<size_t>(size_t(start) + n, size_t(off) + len);
-    if (lo < hi) std::memcpy(out + (lo - off), data + (lo - start), hi - lo);
+    if (lo < hi) {
+      std::memcpy(out + (lo - off), data + (lo - start), hi - lo);
+      if (requireCommitted)
+        std::fill_n(suspect.begin() + (lo - off), hi - lo, f[p + 1] != storeACheck(start, data, n));
+    }
     p += hdr + n + ((hdr + n) & 1u);
   }
-  return p <= s.end;
+  // A journal append can also stop before the length byte was written.
+  // A strict read must not silently fall back to the previous field value.
+  if (p > s.end) return false;
+  return !requireCommitted ||
+         (std::find(suspect.begin(), suspect.end(), 1) == suspect.end() &&
+          std::all_of(f + p, f + s.end, [](uint8_t value) { return value == 0xff; }));
 }
 bool storeAJournalEnd(const StoreABlock& s, size_t& endOut) {
   if (!s.ok) return false;
@@ -733,6 +750,49 @@ bool resolveRom6Field(View eeprom, uint32_t payloadOff, uint16_t off, uint8_t* o
   Bytes copy(eeprom.begin(), eeprom.end());
   StoreABlock sa = storeAOpen(copy, payloadOff);
   return storeARead(sa, off, out, len);
+}
+
+namespace {
+struct StoredField {
+  bool mapped = false;
+  std::optional<std::array<uint8_t, 8>> value;
+};
+
+StoredField storedUiField(const Model& model, View image) {
+  if (!model.settings || image.size() != model.size()) return {};
+  const auto offset = rom6SecurityCodeOffset(settingsProfile(model, image));
+  if (!offset) return {};
+  const auto eeprom = image.subspan(model.settings - Base);
+  // The normal viewer can prefer a candidate in a damaged image. A storage
+  // check requires one live generation and a complete, committed journal.
+  uint32_t payload = 0;
+  StoredField result;
+  for (size_t i = 0; i + 0x26 <= eeprom.size(); i += 0x800) {
+    const auto* header = eeprom.data() + i;
+    if (rd16be(header) != 0xf0f0 || rd16be(header + 4) != 1 ||
+        std::memcmp(header + 6, "EEPROM", 6) != 0) continue;
+    result.mapped = true;
+    if (rd16be(header + 2) != 0xfff8) continue;
+    if (payload) return result;
+    payload = uint32_t(i + 0x26);
+  }
+  if (!payload) return result;
+  Bytes copy(eeprom.begin(), eeprom.end());
+  const auto block = storeAOpen(copy, payload);
+  std::array<uint8_t, 8> field{};
+  if (storeARead(block, offset, field.data(), field.size(), true) &&
+      std::any_of(field.begin(), field.end(), [](auto byte) { return byte != 0xff; }))
+    result.value = field;
+  return result;
+}
+}  // namespace
+
+SettingsReadback checkStoredSettings(const Model& model, View first, View second) {
+  const auto a = storedUiField(model, first);
+  const auto b = storedUiField(model, second);
+  if (!a.mapped && !b.mapped) return SettingsReadback::Unmapped;
+  if (!a.value || !b.value) return SettingsReadback::Incomplete;
+  return *a.value == *b.value ? SettingsReadback::Matched : SettingsReadback::Different;
 }
 
 struct OrigImeiField {

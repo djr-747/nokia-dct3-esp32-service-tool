@@ -226,8 +226,16 @@ struct Library {
           note(n, "This model is unavailable. Export the bundle to access the file.");
         }
       }
-      field(n, "Verification", base ? "Verified for use as Base" : displayName(s.trust),
-            base ? Style::Verified : Style::Property);
+      if (s.settings == SettingsReadback::Incomplete) {
+        field(n, "Verification", "Two reads match. Check settings before use.", Style::Caution);
+        field(n, "Settings", "Store A or field 0701 is incomplete. Take another backup.",
+              Style::Caution);
+      } else {
+        field(n, "Verification", base ? "Verified for use as Base" : displayName(s.trust),
+              base ? Style::Verified : Style::Property);
+        if (s.settings == SettingsReadback::Matched)
+          field(n, "Settings", "Live Store A and field 0701 match across both reads.");
+      }
       field(n, "Model", s.model);
       if (!s.flashKey.empty()) {
         const auto& fitted = s.profile();

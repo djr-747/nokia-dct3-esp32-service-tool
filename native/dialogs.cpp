@@ -211,7 +211,8 @@ void Desktop::press(Canvas& canvas, int x, int y, bool twice) {
       down = c.id;
     return;
   }
-  if (busy && c.id != Stop && c.id != PageUp && c.id != PageDown && c.id != ScrollTrack)
+  if (busy && c.id != Stop && c.id != ReleasePower && c.id != PageUp &&
+      c.id != PageDown && c.id != ScrollTrack)
     return;
   if (c.id == ImageFile) {
     if (twice) perform(Open);
@@ -322,6 +323,13 @@ void Desktop::key(Key k, const std::string& s, bool ctrl, bool shift, bool alt) 
     }
   }
   if (busy) {
+    if (powerPrompt == PowerPrompt::ReleaseAfterReset) {
+      // A held Enter from the write review must not drop the supply.
+      if (k == Key::Tab) setFocus(ReleasePower);
+      else if (focus == ReleasePower && (k == Key::Enter || k == Key::Space))
+        perform(ReleasePower);
+      return;
+    }
     if (modal == Modal::Passthrough) {
       if (k == Key::Enter || k == Key::Space) perform(Stop);
       return;

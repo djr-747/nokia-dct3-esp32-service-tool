@@ -1376,18 +1376,32 @@ void testDialogNavigation(const fs::path& dir) {
   require(app.options.request.power == Power::Button, "Manual power selection");
   choosePower(Power::BatteryRelay);
   require(app.options.request.power == Power::BatteryRelay, "Battery + relay selection");
-  for (auto state : {PowerPrompt::SwitchOff, PowerPrompt::PressPower, PowerPrompt::StartingService}) {
+  for (auto state : {PowerPrompt::SwitchOff, PowerPrompt::PressPower, PowerPrompt::StartingService,
+                     PowerPrompt::HoldingPower, PowerPrompt::SavingSettings,
+                     PowerPrompt::ReleaseAfterReset}) {
     app.busy = true;
     app.powerPrompt = state;
-    (void)box(Stop);
+    if (state == PowerPrompt::SavingSettings) {
+      app.paint(canvas);
+      require(std::none_of(app.controls.begin(), app.controls.end(), [](const Hit& h) {
+                return h.id == Stop || h.id == ReleasePower;
+              }), "Save wait presented a way to cut power");
+    } else (void)box(state == PowerPrompt::ReleaseAfterReset ? ReleasePower : Stop);
     const auto text = state == PowerPrompt::SwitchOff ? "WAIT" :
-                      state == PowerPrompt::PressPower ? "ARMED" : "Starting the phone";
+                      state == PowerPrompt::PressPower ? "ARMED" :
+                      state == PowerPrompt::SavingSettings ? "Identity verified" :
+                      state == PowerPrompt::ReleaseAfterReset ? "Reset reported" :
+                      state == PowerPrompt::HoldingPower ? "Phone restarted" : "Starting the phone";
     require(std::any_of(canvas.texts.begin(), canvas.texts.end(),
                         [=](const auto& line) { return line.starts_with(text); }),
             "Power prompt lost its visible instructions");
     require(std::none_of(app.controls.begin(), app.controls.end(),
                          [](const Hit& h) { return h.id == Write || h.id == PowerList; }),
             "Background controls active while waiting for power");
+    if (state == PowerPrompt::ReleaseAfterReset)
+      require(std::find(canvas.texts.begin(), canvas.texts.end(), "Release charger") !=
+                  canvas.texts.end(),
+              "Fitted battery prompt obscured which relay would be released");
     app.busy = false;
     app.powerPrompt = PowerPrompt::None;
   }
@@ -1459,6 +1473,9 @@ void testDialogNavigation(const fs::path& dir) {
   require(box(VerifyFull).x + box(VerifyFull).w <= box(Simulate).x, "Verify overlaps Simulate");
   click(Menu, 1);
   auto menu = app.pop;
+  require(std::any_of(app.items.begin(), app.items.end(), [](const Item& item) {
+            return item.id == WakePhone && item.title.find("FBUS") != std::string::npos;
+          }), "FBUS charge wake missing from the Phone menu");
   auto item = std::find_if(app.items.begin(), app.items.end(),
                            [](const Item& i) { return i.id == SerialMemoryMenu; });
   require(item != app.items.end(), "EEPROM menu missing");
@@ -2257,6 +2274,22 @@ void testBoardFirst(const fs::path& dir) {
               afterWrite.items[0].title.find(readbackId) != std::string::npos,
           "Base picker does not label verified readback snapshots");
   afterWrite.perform(Cancel);
+
+  // A pair can be byte-identical during a rotation. Keep the image
+  // selectable for recovery without replacing the last sound Base.
+  baseSnap.settings = SettingsReadback::Incomplete;
+  auto interrupted = store.addBoardSnapshot(
+      "00AB82F1", baseSnap, {{"A", "A.fls", image}, {"B", "B.fls", image}});
+  Desktop afterRotation(parse({"gui", "--port", physicalPort, "--store", pathText(root)}));
+  require(afterRotation.activeBoardBackup == readbackId &&
+              afterRotation.source == boardSnapshotReference("00AB82F1", readbackId),
+          "A backup with incomplete settings replaced the previous Base");
+  afterRotation.perform(PickSource);
+  require(!afterRotation.items.empty() &&
+              afterRotation.items.front().title.find("Check settings") != std::string::npos &&
+              afterRotation.items.front().title.find(interrupted) != std::string::npos,
+          "The recovery copy was hidden or listed without its warning");
+  afterRotation.perform(Cancel);
 }
 
 void testLibraryIdentityEeprom(const fs::path& dir) {

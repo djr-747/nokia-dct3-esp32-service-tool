@@ -64,6 +64,8 @@ Json snapshotJson(const SnapshotRecord& r) {
   o["handset"] = r.handset;
   o["emulated"] = r.emulated;
   o["notes"] = r.notes;
+  if (r.settings == SettingsReadback::Matched) o["settings_readback"] = "matched";
+  if (r.settings == SettingsReadback::Incomplete) o["settings_readback"] = "incomplete";
   if (!r.writeScope.empty()) o["write_scope"] = r.writeScope;
   Json files = Json::makeArray();
   for (const auto& f : r.files) files.push(fileJson(f));
@@ -84,6 +86,11 @@ SnapshotRecord snapshotFromJson(const Json& o) {
   r.audit = o["audit"].stringOr();
   r.handset = o["handset"].stringOr();
   r.notes = o["notes"].stringOr();
+  if (o.contains("settings_readback")) {
+    const auto check = o["settings_readback"].stringOr();
+    if (check == "matched") r.settings = SettingsReadback::Matched;
+    if (check == "incomplete") r.settings = SettingsReadback::Incomplete;
+  }
   r.writeScope = o.contains("write_scope") ? o["write_scope"].stringOr() : "";
   r.emulated = o.contains("emulated") && o["emulated"].asBool();
   if (o.contains("files") && o["files"].isArray())

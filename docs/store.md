@@ -273,6 +273,14 @@ as NOR Base images. After a verified write, the new verified readback becomes
 the active Base. Preparing an older snapshot without a recorded write scope
 defaults to MCU + PPM.
 
+On supported layouts, the [settings check](native.md#ui-settings-reset-and-storage-readback)
+can flag an interrupted save even when both reads agree. The Library
+keeps this backup with the handset and labels it **Check settings** in
+the Base picker. It skips automatic selection, identity import from the
+image and the offer to copy its EEPROM into a target. You can still
+select the copy for recovery. Earlier records without a settings check
+keep their existing behaviour.
+
 **Recovery records** holds captures awaiting a handset. Use **Handset → Bind
 to board** on an unbound record to associate it with a verified COBBA. A
 matching legacy backup recipe stays on disk and is hidden when its model and
@@ -423,7 +431,11 @@ and any checksum note. Calibration and unknown regions are read-only.
 snapshots on the same board and groups firmware, settings, identity,
 calibration, checksum-only and NokiX changes with byte ranges, the identity
 delta (IMEI, original IMEI, COBBA, MSID, Flash CRC, security code, SIMlock)
-and recipe notes. **Edit a copy** stages semantic edits (IMEI,
+and recipe notes. On mapped in-flash layouts, it also compares the current
+value of Store A field `0701` independently of its position in the journal.
+Use a known-good image for that handset as the reference when
+[checking a UI reset](native.md#ui-settings-reset-and-storage-readback).
+**Edit a copy** stages semantic edits (IMEI,
 original-IMEI mirror, security code, counter, serial, SIMlock pair slot,
 COBBA/MSID/flash CRC), shows a preview diff and checksum validation, and
 warns when checksum repair would re-sign source data that was already stale.

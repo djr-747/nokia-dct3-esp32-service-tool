@@ -43,7 +43,8 @@ void offerSavedEeprom(const Options& opt, const IdentityRecord& saved, View targ
   if (!ref.starts_with(prefix)) return;
   Store store(opt.storeRoot);
   const auto snapshot = store.snapshot(saved.cobba, ref.substr(prefix.size()));
-  if (!snapshotUsableAsBase(snapshot) || &snapshot.profile() != &model ||
+  if (snapshot.settings == SettingsReadback::Incomplete ||
+      !snapshotUsableAsBase(snapshot) || &snapshot.profile() != &model ||
       snapshot.emulated != emulatorPort(opt.request.port))
     return;
   const auto data = store.readSnapshot(snapshot);

@@ -139,7 +139,7 @@ void Desktop::startHandsetIdentify(bool serviceOnly) {
     o.request.model = handsetForm.model;
     o.request.power = options.request.power;
     o.request.bt2 = options.request.bt2;
-    o.readService = true;
+    o.service = ServiceOperation::Read;
     o.bus = handsetForm.fbus ? "fbus" : "mbus";
     handsetForm.identifyNote.clear();
     if (serviceOnly) o.cobba = handsetForm.cobba;
@@ -323,7 +323,7 @@ void Desktop::runService(ServiceAction action) {
                                 : serviceForm.fbus)
               ? "fbus"
               : "mbus";
-  o.readService = !write;
+  o.service = write ? ServiceOperation::Provision : ServiceOperation::Read;
   if (forTree) {
     auto store = profileStore();
     o.storeRoot = store.root;
@@ -350,8 +350,11 @@ void Desktop::runService(ServiceAction action) {
            (serviceForm.fbus ? "FBUS" : "MBUS") + "\nIMEI    " + o.imei +
            "\nCOBBA    " + (o.cobba.empty() ? "From handset" : o.cobba) +
            "\n\nWARNING   This updates the handset identity." +
-           (o.simlock ? "\nSIMlock data will also be written." : "") +
-           (o.resetSettings ? "\nThe phone settings will be reset." : "");
+           (o.simlock ? "\nSIMlock data will also be written." : "");
+    if (o.resetSettings)
+      body += usesRelay(o.request.power)
+                  ? "\nReset UI settings. Keep the relay on until the phone finishes saving."
+                  : "\nReset UI settings. Keep the battery fitted until the phone finishes saving.";
     body += std::string("\n\n") + serviceStartHint(o.request.power);
     approved = std::move(o);
     modal = Modal::Question;

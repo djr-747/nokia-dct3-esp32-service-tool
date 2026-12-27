@@ -786,7 +786,8 @@ CommandResult run(Options o, const Observer& obs) {
     return {};
   }
   if (cmd == "service") {
-    serviceCommand(o, obs);
+    const auto result = serviceCommand(o, obs);
+    require(result.resetIssue.empty(), result.resetSummary());
     return {};
   }
   if (cmd == "store" || cmd == "board" || cmd == "library") {
@@ -1140,8 +1141,11 @@ CommandResult run(Options o, const Observer& obs) {
     return {};
   }
   if (cmd == "backup") {
-    s.backup();
-    return recordCapture(o, s.connectedCobba(), obs);
+    auto settings = s.backup();
+    auto capture = recordCapture(o, s.connectedCobba(), obs);
+    capture.settings = settings;
+    if (settings == SettingsReadback::Incomplete) capture.capturedBase.clear();
+    return capture;
   }
   if (preflight) {
     s.restore(*preflight, preflight->data, Scope::Program, "", true);

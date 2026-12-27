@@ -26,6 +26,7 @@ void Desktop::chooseMenu(int i) {
        {"Check bridge", State},
        {"Serial passthrough...\tF8", Passthrough},
        {"Service / identity...", Service},
+       {"Wake from charging (FBUS)", WakePhone},
        {"Power off phone (MBUS)", PowerOffPhone},
        {"External EEPROM", SerialMemoryMenu},
        {"Refresh ports", Refresh},

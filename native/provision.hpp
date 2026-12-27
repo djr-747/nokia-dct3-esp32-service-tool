@@ -59,6 +59,9 @@ struct Rom6IdentityView {
 // settings frame without modifying the image. Empty fields are unavailable or
 // malformed.
 Rom6IdentityView inspectRom6Identity(const Model& model, View image);
+// Compare the effective field in two images without interpreting it or
+// attributing it to a command. A backup still requires two identical images.
+SettingsReadback checkStoredSettings(const Model& model, View first, View second);
 
 bool locateRom6Identity(View eeprom, uint32_t& payloadOff);
 bool resolveRom6Field(View eeprom, uint32_t payloadOff, uint16_t off, uint8_t* out, size_t len);

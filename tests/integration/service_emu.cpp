@@ -1,4 +1,4 @@
-// Drive the real DCT3 MBUS service protocol against the development
+// Drive the real DCT3 MBUS and FBUS service protocols against the development
 // emulator's PTY bridge. No Wine and no legacy tool are involved.
 #include "service.hpp"
 #include <cerrno>
@@ -44,10 +44,12 @@ class PtyLink final : public ServiceLink {
   Bytes read(unsigned timeoutMs) override {
     pollfd p{fd_, POLLIN, 0};
     const int ready = ::poll(&p, 1, int(timeoutMs));
-    if (ready <= 0) return {};
+    if (ready == 0 || (ready < 0 && errno == EINTR)) return {};
+    require(ready > 0 && (p.revents & POLLIN), "Emulator PTY disconnected");
     Bytes out(512);
     const ssize_t n = ::read(fd_, out.data(), out.size());
-    if (n <= 0) return {};
+    if (n < 0 && (errno == EAGAIN || errno == EINTR)) return {};
+    require(n > 0, "Emulator PTY disconnected");
     out.resize(size_t(n));
     return out;
   }
@@ -62,7 +64,7 @@ int main(int argc, char** argv) {
     bool fbus = argc > 1 && std::string_view(argv[1]) == "--fbus";
     const int base = fbus ? 1 : 0;
     require(argc >= base + 5,
-            "test-service-emu [--fbus] PTY MODEL IMEI COBBA|- [verify-only] [simlock]");
+            "test-service-emu [--fbus] PTY MODEL IMEI COBBA|- [verify-only] [simlock] [no-reset]");
     auto& model = modelOf(argv[base + 2]);
     std::optional<Bytes> cobba;
     if (std::string_view(argv[base + 4]) != "-") {
@@ -88,9 +90,10 @@ int main(int argc, char** argv) {
                                        std::nullopt, options, log)
              : runServiceProvision(link, model, argv[base + 3], cobbaView, std::nullopt,
                                    std::nullopt, options, log);
+    if (!result.resetSummary().empty()) log(result.resetSummary());
+    if (!result.resetIssue.empty()) return 2;
     std::cout << "SERVICE OK  IMEI " << result.imei15 << "  MSID "
-              << encode(View(result.msid.data(), result.msid.size()))
-              << (result.resetSent ? "  reset" : "") << "\n";
+              << encode(View(result.msid.data(), result.msid.size())) << "\n";
     return 0;
   } catch (const std::exception& e) {
     std::cerr << "SERVICE FAIL: " << e.what() << "\n";

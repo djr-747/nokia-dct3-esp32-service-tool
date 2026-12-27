@@ -12,6 +12,7 @@ void Desktop::emit(Notice notice) {
 void Desktop::startTask(std::string label, Task work) {
   require(!busy, "Wait for the current operation to finish.");
   stopping = false;
+  releasePower = false;
   progress = std::move(label);
   percent = 0;
   lastResult = "Working";
@@ -23,7 +24,8 @@ void Desktop::startTask(std::string label, Task work) {
           [this](const std::string& line) { emit({line}); },
           [this](const std::string& label, uint32_t n, uint32_t total) { emit({label, n, total}); },
           [this] { return stopping.load(); },
-          [this](PowerPrompt state) { emit({{}, 0, 0, state}); }};
+          [this](PowerPrompt state) { emit({{}, 0, 0, state}); },
+          [this] { return releasePower.load(); }};
       work(result, obs);
     } catch (const BatteryRetry& e) {
       result.retryBus = e.bus;
@@ -42,6 +44,8 @@ void Desktop::launch(Options o, bool ask) {
     o.storeRoot = defaultStoreRoot();
   std::string label = ask ? "Review write" : o.command;
   if (o.command == "eeprom") label += " " + o.eepromAction;
+  if (o.command == "service" && o.service == ServiceOperation::Wake)
+    label = "Wake from charging (FBUS)";
   say("> " + label, Blue);
   if (!o.output.empty()) say("Output  " + pathText(o.output));
   startTask(label, [o = std::move(o), ask](Completion& result, const Observer& obs) {
@@ -144,6 +148,12 @@ void Desktop::launch(Options o, bool ask) {
         }
         if (o.allowIdentityChange && result.overwrite)
           result.review += "\nWARNING   You chose to keep the mismatched image identity.";
+      } else if (o.command == "service") {
+        const auto service = serviceCommand(o, obs);
+        result.settingsReset = service.resetSummary();
+        result.resetUnconfirmed = !service.resetIssue.empty();
+        result.resetRejected = service.resetRejected;
+        result.wokePhone = o.service == ServiceOperation::Wake;
       } else if (o.command == "status" && emulatorPort(o.request.port)) {
         auto req = o.request;
         req.model = nullptr;
@@ -162,6 +172,7 @@ void Desktop::launch(Options o, bool ask) {
         // replays a whole operation or changes the selected transfer mode.
         auto outcome = run(o, obs);
         result.write = outcome.write;
+        result.settings = outcome.settings;
         result.refreshTreeAfter = outcome.stored;
         result.captureOwner = std::move(outcome.captureOwner);
         result.capturedBase = std::move(outcome.capturedBase);
@@ -214,6 +225,11 @@ void Desktop::tick() {
     if (n.prompt) {
       powerPrompt = *n.prompt;
       if (powerPrompt == PowerPrompt::None) progress = "Working";
+      if (powerPrompt == PowerPrompt::SavingSettings) progress = "Waiting for UI settings reset";
+      if (powerPrompt == PowerPrompt::ReleaseAfterReset) {
+        setFocus(Nil);
+        progress = "Waiting for power release";
+      } else if (focus == ReleasePower) setFocus(Nil);
     } else if (n.total) {
       percent = unsigned(100ull * n.done / n.total);
       progress = n.message + "    " + std::to_string(n.done) + " / " + std::to_string(n.total);
@@ -281,6 +297,25 @@ void Desktop::endTask(Completion result) {
       alert("Operation failed", result.error);
     progress = stopping ? "Stopped" : result.error;
     lastResult = stopping ? "Stopped" : "Error";
+  } else if (!result.settingsReset.empty()) {
+    if (result.resetUnconfirmed) {
+      lastResult = result.resetRejected ? "Rejected" : "Unconfirmed";
+      const std::string state = result.resetRejected ? "Settings reset rejected" :
+                                                       "Settings reset unconfirmed";
+      progress = "Identity verified. " + state + ".";
+      say(result.settingsReset, Red);
+      // Don't hide a failed save or relay warning behind a pending close.
+      exitPending = false;
+      alert(state, "Identity verified before the reset.\n\n" + result.settingsReset +
+                   "\n\nCheck the handset before a backup or another write.");
+    } else {
+      lastResult = "Reported";
+      progress = "Reset reported. Persistence not verified.";
+    }
+  } else if (result.wokePhone) {
+    progress = stopping ? "Battery and charger disconnected" : "Phone restart observed";
+    lastResult = stopping ? "Stopped" : "Done";
+    percent = 100;
   } else if (result.invalidServiceImei) {
     // Never combine a retained IMEI with a new handset's service fields.
     percent = 100;
@@ -398,6 +433,12 @@ void Desktop::endTask(Completion result) {
     percent = 100;
     progress = "Ready";
     lastResult = "Done";
+    if (result.settings == SettingsReadback::Matched)
+      progress = "Backup verified. Live Store A and field 0701 match.";
+    if (result.settings == SettingsReadback::Incomplete) {
+      progress = "Backup saved. Check Store A before restoring.";
+      lastResult = "Check";
+    }
     if (result.write == WriteVerification::Full && !emulated() && !port.empty() &&
         !activeBoard.empty() && !stopping.load() && !exitPending) {
       question = Question::PostCheck;

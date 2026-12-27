@@ -229,21 +229,55 @@ void Desktop::paint(Canvas& c) {
   if (busy && powerPrompt != PowerPrompt::None) {
     controls.clear();
     textValues.clear();
-    const bool press = powerPrompt == PowerPrompt::PressPower;
-    const bool boot = powerPrompt == PowerPrompt::StartingService;
     const Rect prompt{(w - 490) / 2, (h - 146) / 2, 490, 146};
     p.foreground = true;
-    p.window(prompt, boot ? powerName(options.request.power) : "Power button");
-    p.word(prompt.x + 16, prompt.y + 49, boot ? "Starting the phone"
-             : press ? "ARMED    Press and release the power key now"
-                     : "WAIT    Switch the phone off", Bold, Navy);
-    const string tip = boot ? (options.request.power == Power::DualRelay
-                       ? "Both relays stay on until the service session ends."
-                       : "The charger relay stays on until the service session ends.")
-          : press ? "A brief press is enough. Leave the charger unplugged."
-                  : "Reseat the battery if needed. Wait for ARMED before pressing power.";
+    string title, headline, tip, button = "Stop";
+    Control action = Stop;
+    switch (powerPrompt) {
+      case PowerPrompt::PressPower:
+        title = "Power button";
+        headline = "ARMED    Press and release the power key now";
+        tip = "A brief press is enough. Leave the charger unplugged.";
+        break;
+      case PowerPrompt::SwitchOff:
+        title = "Power button";
+        headline = "WAIT    Switch the phone off";
+        tip = "Reseat the battery if needed. Wait for ARMED before pressing power.";
+        break;
+      case PowerPrompt::StartingService:
+        title = powerName(options.request.power);
+        headline = "Starting the phone";
+        tip = options.request.power == Power::DualRelay
+                  ? "Both relays stay on until the service session ends."
+                  : "The charger relay stays on until the service session ends.";
+        break;
+      case PowerPrompt::HoldingPower:
+        title = "Wake from charging (FBUS)";
+        headline = "Phone restarted. Check the display.";
+        tip = "Dual relay is on. Stop disconnects both supplies.";
+        break;
+      case PowerPrompt::SavingSettings:
+        title = exitPending ? "Reset UI settings - close pending" : "Reset UI settings";
+        headline = "Identity verified. Waiting for the reset reply.";
+        tip = "Keep power on. Saving may continue after the reply.";
+        action = Nil;
+        break;
+      case PowerPrompt::ReleaseAfterReset:
+        title = exitPending ? "Reset UI settings - close pending" : "Reset UI settings";
+        headline = "Reset reported. Persistence not verified.";
+        tip = exitPending ? "Once saving finishes, release the relay to close the window."
+                          : "Let the phone finish saving before releasing the relay.";
+        button = cutsSupply(options.request.power) ? "Release power" : "Release charger";
+        action = ReleasePower;
+        break;
+      case PowerPrompt::None:
+        break;
+    }
+    p.window(prompt, title);
+    p.word(prompt.x + 16, prompt.y + 49, headline, Bold, Navy);
     p.value({prompt.x + 13, prompt.y + 66, prompt.w - 26, 22}, tip, tip);
-    p.push({prompt.x + prompt.w - 112, prompt.y + 105, 96, 26}, Stop, "Stop");
+    const int buttonWidth = action == ReleasePower ? 146 : 126;
+    p.push({prompt.x + prompt.w - 16 - buttonWidth, prompt.y + 105, buttonWidth, 26}, action, button);
   } else if (textMenu) paintTextMenu(c);
 }
 
@@ -455,7 +489,7 @@ void Desktop::paintModal(Canvas& c, Modal page) {
     p.choice(x + 303, y + 34, serviceForm.verifyOnly ? Nil : SvcSimlock, "Include SIMlock",
              serviceForm.simlock);
     p.choice(x + 303, y + 61, serviceForm.verifyOnly ? Nil : SvcReset, "Reset settings after writing",
-             serviceForm.resetSettings);
+             !serviceForm.verifyOnly && serviceForm.resetSettings);
     y += 108;
     note(x, y, right, serviceStartHint(options.request.power));
     note(x, y + 20, right, cobbaStartHint(options.request.power));

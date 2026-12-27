@@ -205,7 +205,13 @@ BoardImportResult importBoardAsset(Store& store, const fs::path& input,
       snap.asic = asicText;
       snap.emulated = pair.emulated;
       snap.audit = "verified";
-      decodedNor = inspectRom6Identity(*pair.model, pair.data);
+      snap.settings = pair.settings;
+      // A pair can faithfully capture an interrupted Store A rotation.
+      // Preserve it for recovery without learning an identity from it.
+      if (snap.settings == SettingsReadback::Incomplete)
+        detected["settings_incomplete"] = true;
+      else
+        decodedNor = inspectRom6Identity(*pair.model, pair.data);
       detected["size"] = int64_t(pair.data.size());
       detected["emulated"] = pair.emulated;
       if (decodedNor.valid()) {

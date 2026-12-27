@@ -4,7 +4,7 @@ WINCXX ?= x86_64-w64-mingw32-g++
 HOST_FLAGS := -std=c++20 -Wall -Wextra -Wpedantic -Werror -I$(SKETCH) -I$(HOST) -O2 -MMD -MP
 HOST_COMMON := core json zip images fiasco nor serial emulator session restore eeprom \
                provision imagecheck knk store assets bundle compose identity target_identity history \
-               store_cli capture viewer service phone_service fbus passthrough cli app
+               store_cli capture viewer service phone_service settings_reset fbus fbus_wake passthrough cli app
 HOST_UI_COMMON := desktop desktop_text desktop_jobs desktop_review desktop_target \
                   desktop_library desktop_layout desktop_service desktop_browser desktop_bridge \
                   desktop_viewer desktop_recipes workspace library library_model \
@@ -72,9 +72,9 @@ UNICORN_PREFIX ?= $(firstword $(wildcard .venv/lib/python*/site-packages/unicorn
 check-desktop: build/native/test-desktop build/native/test-desktop-bridge
 	build/native/test-desktop
 	build/native/test-desktop-bridge
-build/native/test-desktop-bridge: tests/native/desktop_bridge.cpp $(LX_OBJS) $(LX_UI_OBJS)
+build/native/test-desktop-bridge: tests/native/desktop_bridge.cpp tests/native/reset_phone.hpp $(LX_OBJS) $(LX_UI_OBJS)
 	@mkdir -p $(@D)
-	$(CXX) $(HOST_FLAGS) -pthread $^ -lutil -o $@
+	$(CXX) $(HOST_FLAGS) -pthread $(filter-out %.hpp,$^) -lutil -o $@
 build/native/test-desktop: tests/native/desktop.cpp $(LX_OBJS) $(LX_UI_OBJS)
 	@mkdir -p $(@D)
 	$(CXX) $(HOST_FLAGS) -pthread $^ -o $@
@@ -91,9 +91,18 @@ build/native/test-lcd build/native/test-resident: build/native/test-%: tests/nat
 	  -L$(UNICORN_PREFIX)/lib -l:libunicorn.so.2 -o $@
 
 .PHONY: check-native check-emulator
-build/native/test-serial: tests/integration/serial.cpp tests/integration/resident_stub.hpp firmware/handset/xfer_codec.h $(SKETCH)/family_protocol.h $(SKETCH)/resident_protocol.h $(SKETCH)/eeprom_protocol.h firmware/handset/serial_eeprom.h $(PAYLOAD)/family_images.h $(PAYLOAD)/station_images.h $(LX)/core.o $(LX)/images.o $(LX)/fiasco.o $(LX)/nor.o
+SERIAL_OBJS := $(LX)/core.o $(LX)/images.o $(LX)/fiasco.o $(LX)/nor.o $(LX)/provision.o
+build/native/test-serial: tests/integration/serial.cpp tests/integration/resident_stub.hpp tests/native/reset_phone.hpp \
+    native/service.hpp native/fbus_frame.hpp firmware/handset/xfer_codec.h $(SKETCH)/family_protocol.h \
+    $(SKETCH)/resident_protocol.h $(SKETCH)/eeprom_protocol.h firmware/handset/serial_eeprom.h \
+    $(PAYLOAD)/family_images.h $(PAYLOAD)/station_images.h $(SERIAL_OBJS)
 	@mkdir -p $(@D)
-	$(CXX) $(HOST_FLAGS) -I$(PAYLOAD) $< $(LX)/core.o $(LX)/images.o $(LX)/fiasco.o $(LX)/nor.o -lutil -o $@
+	$(CXX) $(HOST_FLAGS) -I$(PAYLOAD) $< $(SERIAL_OBJS) -lutil -o $@
+.PHONY: check-service-backup check-win-service-backup
+check-service-backup: cli build/native/test-serial
+	build/native/test-serial --usb-only --service
+check-win-service-backup: windows-cli build/native/test-serial
+	build/native/test-serial --wine --usb-only --service
 .PHONY: check-serial check-win-serial check-recovery check-win-recovery
 .PHONY: check-passthrough check-wine-bridge
 check-passthrough: cli build/native/test-passthrough
@@ -134,11 +143,19 @@ check-recovery: desktop build/native/test-serial
 check-win-recovery: windows build/native/test-serial
 	build/native/test-serial --wine --recovery
 
-check-native: build/native/test-core build/native/test-station build/native/test-service-bus build/native/test-flash-layout
+check-native: build/native/test-core build/native/test-station build/native/test-service-bus build/native/test-flash-layout build/native/test-fbus-wake build/native/test-settings-reset
 	build/native/test-core
 	build/native/test-flash-layout
 	build/native/test-station
 	build/native/test-service-bus
+	build/native/test-fbus-wake
+	build/native/test-settings-reset
+build/native/test-settings-reset: tests/native/settings_reset.cpp tests/native/reset_phone.hpp tests/native/image_fixture.hpp $(LX_OBJS)
+	@mkdir -p $(@D)
+	$(CXX) $(HOST_FLAGS) -pthread $(filter-out %.hpp,$^) -o $@
+build/native/test-fbus-wake: tests/native/fbus_wake.cpp $(LX_OBJS)
+	@mkdir -p $(@D)
+	$(CXX) $(HOST_FLAGS) -pthread $^ -o $@
 build/native/test-flash-layout: tests/native/flash_layout.cpp $(LX_OBJS)
 	@mkdir -p $(@D)
 	$(CXX) $(HOST_FLAGS) -pthread $^ -o $@
@@ -164,7 +181,7 @@ check-emulator: desktop
 check-emulator-compressed: desktop
 	tests/integration/emulator.sh --compressed
 .PHONY: check-service
-check-service: desktop build/native/test-service-emu
+check-service: desktop build/native/test-service-emu check-service-backup
 	bash tests/integration/service.sh
 .PHONY: check-refresh
 check-refresh: desktop build/native/test-refresh

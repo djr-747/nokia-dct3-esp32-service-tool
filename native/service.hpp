@@ -10,6 +10,8 @@ struct ServiceLink {
   virtual ~ServiceLink() = default;
   virtual void write(View data) = 0;
   virtual Bytes read(unsigned timeoutMs) = 0;
+  // Protect the supply before the first byte of the last mutating request.
+  virtual void beginSettingsReset() {}
   virtual void wake() {}
   virtual Power power() const { return Power::Button; }
   bool relayPowered() const { return usesRelay(power()); }
@@ -24,6 +26,9 @@ struct ServiceOptions {
   bool resetSettings = true;
   unsigned timeoutMs = 4000;
   unsigned settleMs = 500;
+  // Upper bound for the asynchronous reset, independent of normal command timing.
+  unsigned resetTimeoutMs = 45000;
+  std::function<void()> beforeReset{};
   std::function<void(const std::string&, uint32_t, uint32_t)> progress{};
 };
 
@@ -47,9 +52,14 @@ struct ServiceResult {
   std::array<std::string, 4> simlock;
   bool haveSimlock = false;
   bool verified = false, originalVerified = false;
-  bool resetSent = false, powerDownSent = false;
+  // verified and originalVerified cover the pre-reset identity reads only.
+  bool resetSent = false, resetReported = false, resetRejected = false;
+  bool powerDownSent = false;
+  std::string resetIssue;
+  std::string resetSummary() const;
 };
 
+void wakeChargingPhone(Link& port, Power power, const Observer& obs);
 ServiceResult powerDownPhone(Link& port, Power power, const Observer& obs);
 ServiceResult readConnectedIdentity(const std::string& port, ServiceBus bus, Power power,
                                     const Observer& obs);
@@ -90,12 +100,14 @@ class BridgeServiceLink final : public ServiceLink {
   BridgeServiceLink& operator=(const BridgeServiceLink&) = delete;
   void write(View data) override;
   Bytes read(unsigned timeoutMs) override;
+  void beginSettingsReset() override;
   void wake() override;
   Power power() const override { return power_; }
   void waitForBoot(const Observer& obs);
   // Empty TX polls the bus. Return every byte, including any single-wire echo.
   Bytes transfer(View tx, unsigned waitMs);
   void close();
+  void releaseAfterReset();
 
  private:
   Link& link_;
@@ -103,6 +115,7 @@ class BridgeServiceLink final : public ServiceLink {
   ServiceBus bus_;
   Power power_;
   bool open_ = false;
+  bool protectSupply_ = false;
   std::function<bool()> cancelled_{};
 };
 }  // namespace dct3

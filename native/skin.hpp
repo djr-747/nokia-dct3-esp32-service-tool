@@ -113,6 +113,8 @@ struct Skin {
   bool active(Control id) const {
     if (id == Nil) return false;
     if (id == Stop) return d.busy && !d.stopping;
+    if (id == ReleasePower)
+      return d.busy && d.powerPrompt == PowerPrompt::ReleaseAfterReset && !d.releasePower;
     return !d.busy || id == PageUp || id == PageDown || id == ScrollTrack ||
            id == DetailPageUp || id == DetailPageDown || id == DetailScrollTrack ||
            id == LogArea || id == StatusArea || id == TextValue;

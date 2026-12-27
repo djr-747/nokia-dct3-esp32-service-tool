@@ -33,7 +33,7 @@ struct MemoryDiff {
   std::vector<DiffRange> ranges;
   std::vector<std::string> identityDelta;
   std::vector<std::string> recipeNotes;
-  std::string summary;
+  std::string summary, storedSettings;
 };
 struct MemoryContext {
   std::string origin;  // image-read, hardware-read, service-read, user-asserted, derived

@@ -20,6 +20,7 @@ struct SnapshotRecord {
   const Model& profile() const;
   bool emulated = false;
   std::vector<SnapshotFile> files;
+  SettingsReadback settings = SettingsReadback::Unmapped;
   const SnapshotFile* image() const;
 };
 bool snapshotUsableAsBase(const SnapshotRecord& snapshot);

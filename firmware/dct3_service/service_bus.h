@@ -55,6 +55,9 @@ static void busClose(bool announce) {
 // A passthrough client polls continuously, even with no data. Release the
 // normally input-only BLUE line if the host disappears without sending close.
 static void serviceBusIdle() {
+  // A host that lost the reset reply can leave power to the existing cutoff.
+  // Once it fires, release the UART too so a fresh session can open safely.
+  if (busCharger && !esp_timer_is_active(cutoff)) busClose(false);
   if (musicDsp && millis() - lastBusPoll >= 5000) busClose(false);
 }
 
@@ -111,6 +114,9 @@ static void busCommand(const char* input, bool isFbus) {
       // Release the PUP open-drain driver before assigning WHITE as RX.
       if (swap) pinMode(WHITE, INPUT);
       fbus.setRxBufferSize(2048);
+      // retrohack.eu traced 5510 reads of 0x90 as 0x10 to UART timing.
+      // Override Arduino-ESP32 3.3.8's 1 MHz REF_TICK before opening FBUS.
+      fbus.setClockSource(UART_CLK_SRC_APB);
       fbus.begin(115200, SERIAL_8N1, rx, tx, inv);
       GPIO.pin[tx].pad_driver = 0;
     } else {

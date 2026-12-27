@@ -219,6 +219,7 @@ void Desktop::paintViewer(Canvas& c, Modal page) {
   } else {
     rows.push_back({memoryTitle, Navy, Bold});
     rows.push_back({memoryDiff.summary, Black});
+    if (!memoryDiff.storedSettings.empty()) rows.push_back({memoryDiff.storedSettings, Navy, Bold});
     if (!memoryDiff.identityDelta.empty()) rows.push_back({"Identity changes", Navy, Bold});
     for (const auto& delta : memoryDiff.identityDelta) rows.push_back({delta, Black});
     if (!memoryDiff.recipeNotes.empty()) rows.push_back({"Recipe expectations", Navy, Bold});

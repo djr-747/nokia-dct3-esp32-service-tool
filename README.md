@@ -4,11 +4,11 @@ Back up a Nokia DCT3 handset, inspect its firmware and restore it over USB.
 An ESP32 connects the phone’s FBUS and MBUS pins to the Windows or Linux
 desktop. The same operations are available from the command line.
 
-**[Download 0.2.4](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/tag/v0.2.4)** · [Get started](#get-started) · [First backup](#first-backup) · [Handset library](#board-profiles-and-libraries) · [Wiring](#esp32-wiring) · [What’s new](#changelog)
+**[Download 0.2.5](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/tag/v0.2.5)** · [Get started](#get-started) · [First backup](#first-backup) · [Handset library](#board-profiles-and-libraries) · [Wiring](#esp32-wiring) · [What’s new](#changelog)
 
 [![DCT3 Flasher programming an 8210 at 67 percent, with the MCU, PPM and EEPROM map above the sector verification log](docs/images/workstation-write.png)](docs/images/workstation-write.png)
 
-*Writing v5.31 with language pack A. The green messages show which sectors have passed readback. The Windows screenshots use a simulated 8210 and sample data.*
+*Writing v5.31 with language pack A. The green messages show which sectors have passed readback. The Windows screenshots use simulated handsets and sample data.*
 
 | [Handset library](#board-profiles-and-libraries) | [Snapshot viewer](#offline-image-checks) |
 | --- | --- |
@@ -17,7 +17,7 @@ desktop. The same operations are available from the command line.
 
 ## Get started
 
-1. Download the [Windows x64](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/download/v0.2.4/dct3-flasher-win64.zip) or [Linux x86-64](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/download/v0.2.4/dct3-flasher-linux-x86_64.tar.gz) package and the matching [ESP32 images](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/download/v0.2.4/dct3-esp32.zip). Check the [release hashes](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/download/v0.2.4/SHA256SUMS) before extracting.
+1. Download the [Windows x64](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/download/v0.2.5/dct3-flasher-win64.zip) or [Linux x86-64](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/download/v0.2.5/dct3-flasher-linux-x86_64.tar.gz) package and the matching [ESP32 images](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/download/v0.2.5/dct3-esp32.zip). Check the [release hashes](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/download/v0.2.5/SHA256SUMS) before extracting.
 2. With the phone disconnected, [install the ESP32 bridge](#install-the-esp32-bridge). Start with the read-only `family.bin` for backups. Use `station.bin` when you need to write.
 3. Open `dct3-gui.exe` on Windows or `./dct3` on Linux. Select the USB port and click **Check**. Look for **DCT3 reader (read only)** or **DCT3 station**.
 4. Check the [wiring](#esp32-wiring), select the physical board under **Phone** and match **Power** to your bench. Make a [verified backup](#first-backup) before changing anything.
@@ -257,6 +257,28 @@ dct3 eeprom check --model 6110 dct3-output/6110-original
 
 Backup compares two complete reads. Repair updates known checksum fields in a separate file. Restore saves the current chip first, skips matching pages and verifies every byte. For a repair, pass the original backup directory to `eeprom restore --base` to check the phone and its starting contents. See [EEPROM sizes, record checks and recovery](docs/eeprom.md) for supported boards and test coverage.
 
+## Waking a charging phone
+
+[![Phone menu with Wake from charging (FBUS) highlighted](docs/images/wake-detail.png)](docs/images/wake.png)
+
+Choose **Phone → Wake from charging (FBUS)** with a charged battery and the charger relay connected. Start with the phone off. The tool waits for the startup beacon, checks for charging mode and sends the mapped Power key once. With **Dual relay**, leave the window open to keep the handset powered. **Stop** disconnects both supplies.
+
+```sh
+dct3 service --port /dev/ttyUSB0 --wake --power battery-relay
+```
+
+The sequence worked on an 8210 running 8290 v5.22. It uses the handset's existing FBUS keypad service. [Wake and reset details](docs/native.md#waking-a-charging-phone) cover the startup checks and power controls.
+
+## After a UI settings reset
+
+[![The phone has reported a reset and the station is holding power](docs/images/release-detail.png)](docs/images/release.png)
+
+An identity write can also reset UI settings. Clear **Reset settings after writing** or pass `--no-reset` to skip it. **Verify only** always skips it.
+
+**Reset reported** means the phone answered. Flash programming can continue afterwards. Keep power connected. All relay modes hold the connection after the report. Wait for saving to finish before choosing **Release power** or **Release charger**, or pressing **Ctrl+C** in the CLI. A timeout or disconnect leaves the result **unconfirmed**. Check the phone and relay before taking a backup.
+
+On supported layouts, compare a fresh backup against a known-good image with **Compare snapshots** or `image diff`. The result shows whether the stored value of field `0701` matches. [How the storage check works](docs/native.md#ui-settings-reset-and-storage-readback).
+
 ## Serial passthrough
 
 Select the ESP32 port and choose **Phone → Serial passthrough** (**F8**).
@@ -272,7 +294,8 @@ separately powered phone. Add `--power battery-relay` for a charger start.
   select its partner, for example COM9, in the service program.
 - **5510 music DSP** needs the updated ESP32 firmware and a cable that
   supports [reversed UART directions](PINS.md#nokia-5510-music-dsp). It
-  swaps TX and RX for the external service tool. Normal FBUS is unchanged.
+  swaps TX and RX for the external service tool. Standard FBUS keeps its usual pinout.
+  Both modes use the APB clock at 115200 baud with the [retrohack.eu](https://retrohack.eu/gsm/nokia-5510-dsp-repair-tool/) timing fix.
 
 [![Serial passthrough with 5510 Music DSP selected, TX on GPIO19, RX on GPIO18 and COM8 as the bridge port](docs/images/passthrough-5510.png)](docs/images/passthrough-5510.png)
 
@@ -395,6 +418,15 @@ Remove IMEI, COBBA ID, serial numbers and personal data. Keep dumps, raw logs an
 
 ## Changelog
 
+### [0.2.5](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/tag/v0.2.5) — 27 December 2026
+
+- **Wake from charging.** Choose [Phone → Wake from charging (FBUS)](#waking-a-charging-phone) to start a charging phone without pressing the power button or patching its firmware.
+- **Keep power on after a reset.** MBUS and FBUS now wait for the handset’s [UI settings reset reply](#after-a-ui-settings-reset). Flash writes can continue afterwards. Relay modes wait for you to release power. A timeout or disconnect leaves the result **Unconfirmed**.
+- **Check what was saved.** Compare field `0701` against a known-good backup with **Compare snapshots** or `image diff`. The Library keeps interrupted captures for recovery and skips them when choosing a Base automatically.
+- **Update the ESP32 firmware.** [retrohack.eu](https://retrohack.eu/gsm/nokia-5510-dsp-repair-tool/) contributed the 5510 music DSP timing fix. Both FBUS pin layouts now use the APB clock at 115200 baud. The station also releases the UART when the charger cutoff fires after a lost host connection.
+
+See the [upgrade notes, verification results and remaining bench checks](docs/release-0.2.5.md).
+
 ### [0.2.4](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/tag/v0.2.4) — 26 December 2026
 
 - Select a handset in the [library](docs/store.md) with **Ctrl+L**. Its identity revisions, backups, snapshots and write history stay together. Compare revisions, delete a bad read or edit a copy of a snapshot alongside its decoded fields and hex data.
@@ -447,11 +479,13 @@ See the [0.2 release notes](docs/release-0.2.md) and [handset test results](#phy
 
 ## Source and releases
 
-Keep phone images, device identifiers, EEPROM backups and acquisition logs outside Git. The build writes generated files to `build/` and local packages to `dist/`. Run `make source` to archive the committed source at HEAD. From a clean checkout, `make release` builds and checks the source archive, both desktop packages, the ESP32 images and `dist/SHA256SUMS`. Use `make check-release` to verify the existing packages against that checkout. See the [release notes](docs/release-0.2.4.md) and [build guide](docs/native.md#release-files).
+Keep phone images, device identifiers, EEPROM backups and acquisition logs outside Git. The build writes generated files to `build/` and local packages to `dist/`. Run `make source` to archive the committed source at HEAD. From a clean checkout, `make release` builds and checks the source archive, both desktop packages, the ESP32 images and `dist/SHA256SUMS`. Use `make check-release` to verify the existing packages against that checkout. See the [release notes](docs/release-0.2.5.md) and [build guide](docs/native.md#release-files).
 
 ## Credits
 
 **Dario Budimir** supplied the flash clips and JAF replicas used for bench testing.
+
+**[retrohack.eu](https://retrohack.eu/)** identified a byte reception error while servicing the Nokia 5510 music DSP and contributed the ESP32 FBUS clock fix.
 
 The following service tools helped establish how DCT3 phones behave on the cable.
 

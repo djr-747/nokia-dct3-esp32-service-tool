@@ -2,6 +2,7 @@
 // Compile the actual DCT3/2 command parser with simulated pins and an in-memory
 // NOR. The test never takes a device path or enumerates the USB bus.
 #include "core.hpp"
+#include "../native/reset_phone.hpp"
 #include <family_images.h>
 #include <station_images.h>
 #include <algorithm>
@@ -14,6 +15,7 @@
 #include <cstdio>
 #include <poll.h>
 #include <pty.h>
+#include <sstream>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -344,7 +346,7 @@ struct GuestPort {
   }
 };
 void invoke(const fs::path& dir, const string& name, std::vector<string> args, bool success,
-            int stopAtBatch = -1) {
+            int stopAtBatch = -1, const std::function<void(pid_t)>& service = {}) {
   int slave = -1;
   char tty[128] = {};
   require(
@@ -379,7 +381,8 @@ void invoke(const fs::path& dir, const string& name, std::vector<string> args, b
   }
   try {
     if (holdKey) cancelAtArm = child;
-    serve(child, stopAtBatch);
+    if (service) service(child);
+    else serve(child, stopAtBatch);
   } catch (...) {
     kill(child, SIGKILL);
     waitpid(child, nullptr, 0);
@@ -388,9 +391,17 @@ void invoke(const fs::path& dir, const string& name, std::vector<string> args, b
     throw;
   }
   close(slave);
-  close(master);
+  // A service session ends with a final station reply. Dropping the PTY
+  // master here can discard that line before the client has consumed it.
+  if (!service) close(master);
   int status = 0;
-  require(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+  const auto waited = waitpid(child, &status, 0);
+  if (service) {
+    const auto extra = Serial.available();
+    close(master);
+    require(!extra, "Unexpected station command after service finished");
+  }
+  require(waited == child && WIFEXITED(status) &&
               WEXITSTATUS(status) == (stopAtBatch >= 0 || holdKey ? 130 : success ? 0 : 1),
           "Unexpected CLI result. See " + pathText(dir / (name + ".log")));
   std::cout << "PASS " << name << " on a private PTY" << std::endl;
@@ -406,6 +417,116 @@ string consoleOutput(const fs::path& path) {
   require(bool(in.read(text.data(), std::streamsize(size))), "Short test log " + pathText(path));
   return text;
 }
+void runResetTests(const fs::path& dir) {
+  using reset_test::Scenario;
+  for (bool fb : {false, true}) {
+    const string bus = fb ? "fbus" : "mbus";
+    const string tag = fb ? "FBUS" : "MBUS";
+    norBoard = &modelOf(fb ? "3395" : "3410");
+    norChip = &chipOf("00898896");
+    const auto saved = reset_test::settingsImage(*norBoard, fb ? 0x60c : 0x644);
+    image = saved;
+    image[norBoard->settings - Base + 3] = 0xf0;  // unfinished rotation
+    auto runService = [&](reset_test::Phone& phone, pid_t child, bool relay) {
+      require(Serial.command() == bus + (relay ? " open charger" : " open"), "Wrong reset bus");
+      Serial.println(tag + (relay ? " OPEN gpio21=1" : " OPEN gpio21=0"));
+      unsigned holds = 0;
+      for (;;) {
+        auto line = Serial.command();
+        require(line.starts_with(bus + " "), "Unexpected station command during reset");
+        std::istringstream in(line.substr(bus.size() + 1));
+        string op, data;
+        in >> op;
+        Bytes reply;
+        if (op == "xact") {
+          in >> data;
+          phone.write(decode(data));
+          reply = std::exchange(phone.pending, {});
+        } else if (op == "read") {
+          unsigned ms = 0;
+          in >> ms;
+          if (!phone.resets) {
+            if (!fb && ms == 20) reply = mbusFrame(0xff, 0, 0xd0, Bytes{1}, 1);
+          } else if (!phone.sentReport) {
+            if (phone.scenario == Scenario::Disconnect) {
+              Serial.println("ERR disconnected");
+              return;
+            }
+            reply = phone.read(ms);
+          } else {
+            require(relay && phone.ackedReport && ms == 100 && ++holds <= 5,
+                    "Bad power hold after reset");
+            if (holds == 3) {
+              image = saved;
+              require(kill(child, SIGINT) == 0, "Cannot request operator release");
+              usleep(20000);
+            }
+          }
+        } else if (op == "close") {
+          require(phone.ackedReport && (phone.scenario == Scenario::Rejected || !relay || holds >= 3),
+                  "Settings interrupted by close");
+          if (!relay && phone.scenario == Scenario::Delayed) image = saved;
+          Serial.println(tag + " CLOSED gpio21=0");
+          return;
+        } else throw Error("Unexpected reset command");
+        Serial.println(tag + (reply.empty() ? "" : " " + encode(reply)));
+      }
+    };
+    auto attempt = [&](const string& label, Scenario scenario) {
+      reset_test::Phone phone(fb, scenario);
+      // SIGINT is a native console event. Under Wine exercise the fitted
+      // battery path for the successful reset, and a relay for failures.
+      const bool relay = winePrefix.empty() || scenario != Scenario::Delayed;
+      invoke(dir, bus + label,
+             {"service", "--bus", bus, "--power", relay ? "dual-relay" : "button",
+              "--imei", phone.identity.imei15}, scenario == Scenario::Delayed, -1,
+             [&](pid_t child) { runService(phone, child, relay); });
+      auto output = consoleOutput(dir / (bus + label + ".log"));
+      require(phone.resets == 1 && phone.writes == 3 &&
+                  output.find("settings reset sent") != string::npos,
+              "Settings reset missing or identity write replayed");
+      return output;
+    };
+    {
+      const auto lost = attempt("-disconnected", Scenario::Disconnect);
+      require(lost.find("Persistence unconfirmed") != string::npos &&
+                  lost.find("No power-off command sent") != string::npos,
+              "Missing CLI power warning after disconnect");
+      const auto blocked = dir / (bus + "-blocked");
+      invoke(dir, bus + "-still-on", {"backup", "--power", "dual-relay", "-o", pathText(blocked)},
+             false, -1, [&](pid_t) {
+               require(Serial.command() == "status", "Backup failed to check the current supply");
+               Serial.println("STATE status ms=116 gpio21=1 mbus=0 white=0 blue=0");
+             });
+      require(!fs::exists(blocked), "Backup continued while the station held power");
+    }
+    require(attempt("-rejected", Scenario::Rejected).find("FF/65") != string::npos,
+            "CLI ignored the phone's rejection");
+    auto output = attempt("-reset", Scenario::Delayed);
+    const auto base = dir / (bus + "-saved");
+    auto checkPair = [&](const fs::path& out, const string& name, const string& expected) {
+      const auto store = dir / (name + "-library");
+      invoke(dir, name, {"backup", "--power", "dual-relay", "--store", pathText(store),
+                          "-o", pathText(out)}, true);
+      const auto snapshots = store / "boards/00123456/snapshots";
+      const auto meta = consoleOutput(fs::directory_iterator(snapshots)->path());
+      require(meta.find("settings_readback") != string::npos && meta.find(expected) != string::npos,
+              "Incorrect settings warning in the handset library");
+    };
+    checkPair(base, bus + "-backup", "matched");
+    identical(saved, readFile(base / "A.fls"));
+    identical(saved, readFile(base / "B.fls"));
+    require(output.find("Persistence has not been verified") != string::npos,
+            "CLI failed to distinguish handset reply from persistence");
+    require(consoleOutput(dir / (bus + "-backup.log")).find("Verified storage readback") != string::npos,
+            "Missing independent storage check");
+    image[norBoard->settings - Base + 3] = 0xf0;
+    checkPair(dir / (bus + "-interrupted"), bus + "-partial", "incomplete");
+    require(consoleOutput(dir / (bus + "-partial.log")).find("WARNING   Backup saved") != string::npos,
+            "No warning about matching reads captured during rotation");
+  }
+}
+
 void checkRecordedPair(const fs::path& store) {
   // No --cobba or previous library. RS01 reports 00123456 in the bootstrap.
   const auto snapshots = store / "boards/00123456/snapshots";
@@ -1363,12 +1484,14 @@ void runTests(const fs::path& dir, bool full, bool recovery) {
 int main(int argc, char** argv) {
   try {
     umask(0077);
-    bool full = false, recovery = false, serialOnly = false, maps = false;
+    bool full = false, recovery = false, serialOnly = false, maps = false, resets = false;
     for (int i = 1; i < argc; ++i) {
       if (string(argv[i]) == "--usb-only")
         usbOnly = true;
       else if (string(argv[i]) == "--maps")
         maps = true;
+      else if (string(argv[i]) == "--service")
+        resets = true;
       else if (string(argv[i]) == "--eeprom")
         serialOnly = true;
       else if (string(argv[i]) == "--full")
@@ -1385,13 +1508,16 @@ int main(int argc, char** argv) {
       } else
         throw Error(
             "Use --full for backup and write, --recovery to inject a lost reply, --maps for "
-            "address mapping, --eeprom for serial EEPROM, --usb-only for the smaller build "
+            "address mapping, --service for UI reset and backup, --eeprom for serial EEPROM, "
+            "--usb-only for the smaller build "
             "or --wine for the Win64 CLI");
     }
     auto dir = fs::path("build/native") / ("pty-" + std::to_string(getpid()));
     require(fs::create_directories(dir), "Cannot create private test directory");
     std::cout << "Logs in " << dir << std::endl;
-    if (maps)
+    if (resets)
+      runResetTests(dir);
+    else if (maps)
       runMapTests(dir);
     else if (serialOnly)
       runEepromTests(dir);

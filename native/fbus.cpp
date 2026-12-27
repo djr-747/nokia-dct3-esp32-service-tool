@@ -1,86 +1,35 @@
+#include "fbus_frame.hpp"
 #include "service.hpp"
+#include "settings_reset.hpp"
 #include <chrono>
 #include <thread>
 
 namespace dct3 {
 namespace {
 using Clock = std::chrono::steady_clock;
-constexpr uint8_t Phone = 0x00, Pc = 0x0C, Ack = 0x7F;
-
-struct FbusFrame {
-  uint8_t dst = 0, src = 0, type = 0;
-  Bytes body;
-};
-
-Bytes fbusPacket(uint8_t dst, uint8_t src, uint8_t type, View body) {
-  Bytes raw = {0x1E, dst, src, type, uint8_t(body.size() >> 8), uint8_t(body.size())};
-  append(raw, body);
-  if (body.size() & 1u) raw.push_back(0);
-  uint8_t c0 = 0, c1 = 0;
-  for (size_t i = 0; i < raw.size(); ++i) (i & 1u ? c1 : c0) ^= raw[i];
-  raw.push_back(c0);
-  raw.push_back(c1);
-  return raw;
-}
-
-class FbusReader {
- public:
-  void feed(View data) { buf_.insert(buf_.end(), data.begin(), data.end()); }
-  std::optional<FbusFrame> next() {
-    for (;;) {
-      auto it = std::find(buf_.begin(), buf_.end(), uint8_t(0x1E));
-      if (it == buf_.end()) {
-        buf_.clear();
-        return std::nullopt;
-      }
-      if (it != buf_.begin()) buf_.erase(buf_.begin(), it);
-      if (buf_.size() < 6) return std::nullopt;
-      const size_t n = (size_t(buf_[4]) << 8) | buf_[5];
-      if (!n || n >= 492) {
-        buf_.erase(buf_.begin());
-        continue;
-      }
-      const size_t total = 8 + n + (n & 1u);
-      if (buf_.size() < total) return std::nullopt;
-      uint8_t c0 = 0, c1 = 0;
-      for (size_t i = 0; i < total; ++i) (i & 1u ? c1 : c0) ^= buf_[i];
-      if (c0 || c1 || ((n & 1u) && buf_[6 + n] != 0)) {
-        buf_.erase(buf_.begin());
-        continue;
-      }
-      FbusFrame f{buf_[1], buf_[2], buf_[3], Bytes(buf_.begin() + 6, buf_.begin() + 6 + n)};
-      buf_.erase(buf_.begin(), buf_.begin() + ptrdiff_t(total));
-      return f;
-    }
-  }
-
- private:
-  Bytes buf_;
-};
-
 struct FbusTimeout : ServiceUnavailable { using ServiceUnavailable::ServiceUnavailable; };
 
 struct FbusSession {
   ServiceLink& link;
-  FbusReader reader;
+  fbus::Reader reader;
   uint8_t number = 0;
   unsigned timeoutMs;
   bool synced = false;
   uint8_t selector = 0x4F;
 
   void sendAck(uint8_t kind, uint8_t seq) {
-    const std::array<uint8_t, 2> body = {kind, uint8_t(seq & 7)};
-    const auto frame = fbusPacket(Phone, Pc, Ack, View(body));
-    link.write(View(frame));
+    link.write(fbus::acknowledge(kind, seq));
+  }
+
+  uint8_t nextSequence() {
+    const uint8_t seq = uint8_t(0x40 | (number & 7) | (number == 0 ? 0x20 : 0));
+    ++number;
+    return seq;
   }
 
   Bytes exchange(uint8_t kind, View data, uint8_t expectedKind, unsigned overrideMs = 0) {
-    const uint8_t seq = uint8_t(0x40 | (number & 7) | (number == 0 ? 0x20 : 0));
-    ++number;
-    Bytes body(data.begin(), data.end());
-    body.push_back(1);
-    body.push_back(seq);
-    const auto frame = fbusPacket(Phone, Pc, kind, View(body));
+    const auto seq = nextSequence();
+    const auto frame = fbus::request(kind, data, seq);
     Bytes wire;
     if (!synced) {
       wire.assign(32, 0x55);
@@ -95,7 +44,7 @@ struct FbusSession {
       auto chunk = link.read(25);
       if (!chunk.empty()) reader.feed(View(chunk));
       while (auto reply = reader.next()) {
-        if (reply->src != Phone) continue;
+        if (reply->src != fbus::Phone) continue;
         if (reply->dst == 0xff && reply->type == 0xd0) {
           if (sawStartup || acked || number > 1)
             throw ServiceUnavailable(link.relayPowered()
@@ -105,9 +54,9 @@ struct FbusSession {
           continue;
         }
         if (reply->dst == 0x28) continue;  // MU4 board traffic
-        if (reply->dst != Pc) continue;
+        if (reply->dst != fbus::Pc) continue;
         if (reply->type == 0xD0 || reply->type == 0xF4) continue;
-        if (reply->type == Ack) {
+        if (reply->type == fbus::Ack) {
           if (reply->body.size() == 2 && reply->body[0] == kind &&
               (reply->body[1] & 0x7F) == (seq & 7))
             acked = true;
@@ -150,11 +99,17 @@ void fbusPrologue(FbusSession& s, ServiceResult& result,
   say("FBUS record selector 0x" + hex(s.selector, 2));
 }
 
-void fbusDisable(FbusSession& s) {
+void fbusDisable(FbusSession& s, ServiceResult* afterReset = nullptr) {
   const std::array<uint8_t, 4> disable = {0x00, 0x01, 0x64, 0x00};
   try {
-    (void)s.exchange(0x40, View(disable), 0x40);
-  } catch (...) {
+    const auto reply = s.exchange(0x40, View(disable), 0x40);
+    if (afterReset)
+      require(reply.size() >= 3 && reply[2] == 0x64, "No FBUS 64 reply.");
+  } catch (const Error& e) {
+    // Retain the existing best-effort cleanup for reads and --no-reset.
+    // A loss after 65/00 must not silently advance to power release.
+    if (afterReset)
+      afterReset->resetIssue = std::string("Could not confirm FBUS cleanup after reset. ") + e.what();
   }
 }
 
@@ -374,14 +329,15 @@ void fbusWriteAndVerify(FbusSession& s, const ProvisionIdentity* id,
             "Phone did not report the requested original IMEI " + std::string(expectedImei) +
                 " (got " + (result.originalImei.empty() ? "(none)" : result.originalImei) + ")");
   }
-  fbusDisable(s);
+  // 65/08 is an extended command. Disabling first can produce FF/65 even
+  // though the FBUS link acknowledged the packet.
   if (!options.verifyOnly && options.resetSettings) {
-    say("FBUS reset UI settings (65/08)");
-    const std::array<uint8_t, 5> reset = {0x00, 0x01, 0x65, 0x08, 0x00};
-    const auto frame = fbusPacket(Phone, Pc, 0x40, View(reset));
-    s.link.write(View(frame));
-    result.resetSent = true;
+    resetUiSettings(s.link, ServiceBus::Fbus, s.nextSequence(), options, result, say);
+    if (result.resetReported && result.resetIssue.empty()) fbusDisable(s, &result);
+    else if (result.resetRejected) fbusDisable(s);
+    return;
   }
+  fbusDisable(s);
 }
 }  // namespace
 

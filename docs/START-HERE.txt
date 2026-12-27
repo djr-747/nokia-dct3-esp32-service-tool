@@ -1,4 +1,4 @@
-Nokia DCT3 service tool 0.2.4
+Nokia DCT3 service tool 0.2.5
 =============================
 
 An ESP32 over USB connects the desktop or command-line tool to the
@@ -103,6 +103,19 @@ keeps the charger on during service. Dual relay keeps both supplies
 connected until the session ends. With Battery + button, switch on
 normally first. Relay only may give just a short service window.
 After a failed read, Retry uses the battery and repeats only the read.
+
+To start a phone from the charging screen, use a charged battery and
+charger relay. Start with the phone off. Choose Phone > Wake from
+charging (FBUS), or run dct3 service --port COM4 --wake. Dual relay
+holds both supplies until Stop or Ctrl+C.
+
+To skip the UI settings reset, clear Reset settings after writing or
+pass --no-reset. Verify only always skips the reset. A reset report
+means the phone replied. It may still be saving. In any relay mode,
+wait for saving to finish before choosing Release power or Release
+charger, or pressing Ctrl+C. A timeout or lost connection leaves the
+save unconfirmed. Check the phone and relay before starting a backup
+or trying another operation.
 
 Use F8 for Serial passthrough. Choose FBUS, MBUS or 5510 Music DSP.
 Start opens the client port. Close the client connection before Stop.

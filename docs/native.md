@@ -1,4 +1,4 @@
-# DCT3 Flasher 0.2.4
+# DCT3 Flasher 0.2.5
 
 The Linux and Windows desktops share a C++20 programming engine with the
 CLI. The flasher uses the MAD2 boot ROM. It works without a stock firmware
@@ -478,6 +478,30 @@ values leave the current field unchanged. The modal stays open while the
 task runs, and **Read COBBA** still reads COBBA through the cold-start
 BT2/HPI path when preferred.
 
+### Waking a charging phone
+
+Select **Battery + relay** or **Dual relay** and leave a charged battery
+fitted. Begin with the handset off so the tool can see it start charging.
+Choose **Phone → Wake from charging (FBUS)** or run
+
+```sh
+dct3 service --port /dev/ttyUSB0 --wake --power battery-relay
+```
+
+The station uses standard FBUS at 115200 baud. After the startup `D0`,
+the host waits four seconds and asks for phone status (`04/01`). Only
+a matching `04/02` response in mode `04` permits the mapped Power key
+(`0C/42`, key `0D`). The host presses it once, listens during the
+1.35-second hold and sends key-up even if the second `D0` arrived early.
+The second beacon confirms a restart. Check the display for normal
+startup and network registration.
+
+**Battery + relay** releases the charger after restart. **Dual relay**
+keeps both supplies connected until **Stop** or **Ctrl+C**. The sequence
+was observed on an 8210 running 8290 v5.22. Other firmware may behave
+differently. The command uses the stock keypad service and leaves handset
+firmware untouched. It is independent of the 5510 Music DSP cable mode.
+
 ### Service command behavior
 
 The normal MBUS service prologue sends `64/01` (enable extended
@@ -509,11 +533,77 @@ legacy `67` write and verifies with `66`. The service write order is
 `B6` IMEI, `B8` FAID, `BA` SIMlock, `66` IMEI verify, then `CD/01`
 original IMEI and `CC/01` readback. `CD/01` carries the 15 IMEI digits as
 numeric byte values (`3,5,0,...`), matching the 8250 service protocol.
-The final `65/08` UI settings reset is optional with `--no-reset` (or the
-desktop **Reset settings** checkbox). On a physical bridge use
+To skip the final UI settings reset, pass `--no-reset` or clear
+**Reset settings after writing**. On a physical bridge use
 `--power button` when the handset is already powered on. For a charger
 start with the battery fitted use `--power battery-relay` or, when both
 supplies switch together, `--power dual-relay`.
+
+### UI settings reset and storage readback
+
+The identity checks finish before the optional reset. **Verify only**
+and `--no-reset` skip the reset and its power hold. A reset can change
+personal preferences. The workstation sends it once and never retries
+the write after a lost reply.
+
+1. **Sent** means the station took the `65/08` request. FBUS sends
+   `00 01 65 08 00` with the single-frame count and the next sequence
+   number while extended commands are enabled.
+2. **Reported** requires the matching link acknowledgement and the
+   handset's `01 01 65 00` application reply. `01 01 FF 65` is a rejection.
+   An ACK alone, a startup beacon, a fresh identity read or a relay
+   acknowledgement cannot establish persistence.
+3. **Storage readback** is a separate check during a fresh two-pass
+   NOR backup. On known in-flash layouts the tool looks for a single
+   live Store A, checks journal framing and resolves all eight bytes of
+   field `0701`. It checks the entries supplying those bytes and ignores
+   stale check bytes on unrelated or superseded entries. A match confirms
+   what the two reads contain. It cannot tell
+   which command wrote the value or whether every setting has its default
+   value. An incomplete store produces a warning and preserves the raw
+   backup. The Library marks that copy for review, skips automatic Base
+   selection and leaves the handset identity alone. You can still select
+   the copy for recovery. Let the phone finish startup and take a new
+   backup before relying on it for a restore.
+
+The handset can still be programming NOR after **Reported**. Keep
+power connected. With **Battery + button**, leave the battery fitted
+and wait for saving to finish before switching off. All relay modes
+hold the port after the report. This also prevents a subsequent backup
+from requesting an automatic MBUS shutdown on **Battery + relay**.
+Wait for saving to finish before choosing **Release charger** on that
+setup or **Release power** with **Dual relay** or **Relay only**.
+Click the button, or use Tab and Enter. In the CLI press **Ctrl+C**
+after the report to release the relay. If you close the desktop window
+during a reset, it waits for you to release the relay. An unconfirmed
+result keeps the window open so you can read the warning.
+There is no validated service-port signal for the final NOR operation.
+For unattended identity checks use **Verify only**. A write with
+`--no-reset` skips both the settings reset and the operator hold.
+
+If the phone gives no valid reply within 45 seconds, the command reports
+**Unconfirmed** and the CLI exits with an error. This deadline bounds
+the reply wait. It gives no guarantee about hardware save time. On a
+timeout, lost connection or early Stop with a switched supply, the host
+avoids sending a power-off command. If the station still has power, its
+independent charger cutoff remains in effect, normally 26 seconds from
+the last bus transaction. Check the phone and relay before reconnecting.
+The updated station releases the UART at cutoff. With an older station,
+restart the ESP32 after cutoff if it still reports a busy bus.
+
+To check a specific stored value, compare a new backup with a known-good
+image for the same handset and firmware. Use **Compare snapshots** in
+the Library or run
+
+```sh
+dct3 image diff --model 3410 known-good.fls backup/after-reset/A.fls
+```
+
+The comparison follows each live Store A generation to its current field
+`0701`. It reports a match, a difference or an incomplete store separately
+from other changes. A byte-for-byte match of that field verifies its value
+against the reference, even if the journal moved. It cannot establish that
+all other preferences were reset.
 
 `service --read` reports the software version, product code, order
 number, product and basic product serials, manufacture/purchase dates,
@@ -1172,7 +1262,9 @@ for the difference between an Arduino build and a merged image.
 | `make check-recovery` | Lose the first programming reply, reject unrelated flash changes and resume from the verified partial write over a Linux PTY |
 | `make check-win-recovery` | Repeat the interruption and recovery checks with the Win64 executable under Wine |
 | `make check-emulator` | Compare cross-sector writes and restores on isolated loopback ports. With LCD enabled on 3330 and 5510, also check all 4 MiB before and after changing 19 bytes across `0x400000` and after restoration |
-| `make check-service` | Run MBUS/FBUS service sequences against the emulated 8210 and a 3350 service write/verify with generated provisioned images |
+| `make check-service` | Run the reset and backup tests below, then verify identity writes without a UI reset on generated 8210, 3350 and 5210 images in the emulator |
+| `make check-service-backup` | Use private MBUS and FBUS station ports to test a delayed save, rejection, disconnect and immediate backup. Check both full reads and the Library warning for an interrupted save |
+| `make check-win-service-backup` | Repeat the station checks under Wine with a directly fitted battery for the successful reset. The Linux check exercises Ctrl+C on the held relay |
 | `make check-panels` | Check single-page display output and disabled controls across 28 emulated profiles |
 | `make check-fiasco` | Check combined multi-PPM releases from the local corpus in `FIASCO_DIR` |
 | `make check-emu-fiasco` | Flash 8250 and 3310 packs on a virtual 8210 and verify the supplied addresses and retained tail |
@@ -1199,6 +1291,25 @@ and charger sessions, error cleanup and journal recovery. The Wine variant expec
 test prefix. It creates a new COM247 link to the PTY and removes it on
 exit. An existing mapping causes the test to stop. These tests establish
 host and bridge compatibility. They provide no electrical measurements.
+
+In separate [UI reset](#ui-settings-reset-and-storage-readback) replays,
+the emulator stayed powered after the service client received `65/00`
+and exited. The trace continued to log NOR programming on both buses.
+
+| Firmware | Later program requests on MBUS | Later program requests on FBUS | Final field `0701` |
+| --- | ---: | ---: | --- |
+| 3410 v5.46 | 53,130 | 53,157 | Matched the reference on both buses |
+| 3395 v4.03 A | 9,550 | 9,525 | Matched the reference on both buses |
+
+The counts start at the log position recorded when the client returned.
+They depend on the starting image and emulator scheduling. They give no
+hardware timing bound. The 3395 started with a different field value.
+
+All four completed images registered on the simulated network after a
+cold boot. Each retained the reference value through 123 million
+instructions without a restart, even though other settings changed.
+A separate 3410 capture interrupted during rotation had no live Store A,
+so the comparison correctly reported that it could not read the field.
 
 The recovery variants discard the reply after the first erase and five
 page writes have reached simulated NOR. They check that the journal leaves

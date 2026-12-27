@@ -50,6 +50,10 @@ The station and reader build from the same source. Use make station
 or make family and the Arduino CLI instructions in the source README
 to build from source or upload the separate components.
 
+retrohack.eu contributed the FBUS clock fix for the Nokia 5510 music
+DSP. Both standard FBUS and the 5510 mode use the ESP32 APB clock
+at 115200 baud.
+
 Espressif esptool
 https://docs.espressif.com/projects/esptool/en/latest/esp32/esptool/basic-commands.html
 

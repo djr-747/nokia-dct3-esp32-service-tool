@@ -24,7 +24,8 @@ std::string Desktop::latestVerifiedBackup(std::string_view owner, const Model* f
     if (!store.initialized() || !store.boardExists(owner)) return {};
     auto snaps = store.snapshots(std::string(owner));
     for (auto it = snaps.rbegin(); it != snaps.rend(); ++it)
-      if (it->emulated == emulated() && snapshotUsableAsBase(*it) &&
+      if (it->settings != SettingsReadback::Incomplete && it->emulated == emulated() &&
+          snapshotUsableAsBase(*it) &&
           (!fitted || &it->profile() == fitted)) return it->id;
   } catch (const Error&) {
   }
@@ -309,7 +310,8 @@ void Desktop::chooseBase() {
           &it->profile() != &model()) continue;
       auto ref = boardSnapshotReference(activeBoard, it->id);
       bool current = source == ref;
-      std::string kind = it->trust == "verified-readback" ? "Verified readback" : "Verified backup";
+      std::string kind = it->settings == SettingsReadback::Incomplete ? "Check settings" :
+                         it->trust == "verified-readback" ? "Verified readback" : "Verified backup";
       std::string label = std::string(current ? "* " : "  ") + kind + "   " +
                           it->id + "   " + it->model + "   " + it->audit +
                           (firstBackup ? "   latest" : "");
