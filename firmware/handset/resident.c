@@ -37,7 +37,7 @@ _Static_assert(DCT3_XFER_MAX_RAW <= XFER_OUT_CAP, "Batch overlaps compressed inp
 _Static_assert(DCT3_XFER_MAX_RAW + DCT3_XFER_HEADER <= XFER_IN_CAP,
                "Compressed input overlaps hash table");
 #define XFER_READY 0x58503131u
-#if defined(PANEL_Legacy)
+#if defined(PANEL_Legacy) || defined(PANEL_None)
 enum { CFG = 0x28, STATUS = 0x29, CCONT = 0x2a };
 #else
 enum { CFG = 0x2d, STATUS = 0x6d, CCONT = 0x2c };
@@ -60,8 +60,12 @@ struct Command {
 _Static_assert(sizeof(struct Command) == 24, "RS01 header");
 extern void receive_buffer(void*, unsigned);
 extern void send_buffer(const void*, unsigned);
+#ifdef DCT3_LCD
 extern volatile uint32_t lcd_info;
 extern void lcd_finish(void);
+#else
+static inline void lcd_finish(void) {}
+#endif
 #ifdef DCT3_DEVICE
 // Shared writer also owns the CRC table in this build.
 extern uint32_t service_crc(const void*, unsigned);
@@ -406,7 +410,9 @@ static int read_page(const struct Command* q, int compressed) {
   for (unsigned i = 0; i < 1024; ++i) stage[i] = ((const uint32_t*)data)[i];
   IO(0x73) = saved;
   uint32_t check = service_crc(stage, 4096);
+#ifdef DCT3_LCD
   if (q->lcd) lcd_show(1, 0);
+#endif
   if (compressed) {
     if (XFER_STATE != XFER_READY) return 0;
     if (*(volatile uint32_t*)0x40000u != XFER_SAVED_BUSC ||
@@ -460,6 +466,9 @@ void service(void) {
 #endif
 #else
   uint32_t supply = 0;
+#if defined(PANEL_None) && !defined(DCT3_EEPROM)
+  if (board_option != RS_GENOUT1_VPP) return reject(4);
+#endif
 #ifdef CCONT_RAMP
   const uint32_t ramp = board_option & RS_RAMP_MASK;
   if (ramp) {
@@ -501,7 +510,12 @@ void service(void) {
     if (q.sequence != i) return reject(2);
     if (q.check != service_crc(&q, 20)) return reject(3);
 #if !defined(DCT3_EEPROM) && !defined(DCT3_API)
+#ifdef DCT3_LCD
     lcd_info = q.lcd;
+#else
+    // SETUP uses this word for transfer parameters, never for progress.
+    if (q.lcd && q.op != SETUP) return reject(7);
+#endif
 #endif
     if ((q.op == STOP && q.value <= 1 && !q.lcd) ||
         (q.op == POWER && q.value == 0 && !q.lcd)) {

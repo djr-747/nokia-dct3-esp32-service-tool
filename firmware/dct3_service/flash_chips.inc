@@ -55,12 +55,12 @@
 {0x008900a2, "Intel 28F008SA", 1, Family::I28F008, false, SectorMap::IntelUniform},
 {0x008900a6, "Intel 28F008SC-L", 1, Family::I28F008, false, SectorMap::IntelUniform},
 {0x0089889c, "Intel 28F800Cx-T", 1, Family::I28F008, false, SectorMap::IntelBoot},
-// Sharp parts remain read-only except the separately tested LH28F160BVE.
+// Exact top-boot IDs only. The BVE and BG/BGH use WP# and status polling.
 {0x00b00048, "Sharp LH28F160BVE top-boot", 2, Family::Sharp, false},
 {0x00b0004a, "Sharp LH28F800BG", 1, Family::Array, false},
 {0x00b00060, "Sharp LH28F800BG", 1, Family::Array, false},
 {0x00b00061, "Sharp LH28F800SX", 1, Family::Array, false},
-{0x00b00068, "Sharp LH28F160BG", 2, Family::Array, false},
+{0x00b00068, "Sharp LH28F160BG/BGH top-boot", 2, Family::Sharp, false},
 {0x00b000d0, "Sharp LH28FS16SX", 2, Family::Array, false},
 {0x00b000e8, "Sharp LRS1360", 2, Family::Array, false},
 {0x00b000ea, "Sharp LRS13A11 (reported)", 2, Family::Array, false},

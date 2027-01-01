@@ -37,7 +37,7 @@ struct Wire {
   unsigned reset = 0, led = 0, lightMask = 0, lightRegister = 0;
   uint8_t cfg = 0, expectedCfg = 0;
   bool high = true, invalid = false, legacy = false, split = false, api = false;
-  bool b3Write = false, vpp = false, ctrl2Selected = false;
+  bool headless = false, topBootWrite = false, vpp = false, ctrl2Selected = false;
   bool stopPowerOff = false, poweredOff = false;
   unsigned pending = 0, commandAddress = 0, eraseCount = 0, wordCount = 0;
   unsigned errorStatus = 0, switches = 0;
@@ -51,10 +51,10 @@ struct Wire {
     return check;
   }
 };
-// Independent x16 bus for the B3 top-boot tests. Readback uses
+// Independent x16 bus for B3 and Sharp top-boot tests. Readback uses
 // its own backing store, never Unicorn's last command word. A C3 query,
 // unlock command or mutation without the board supply asserted is a test failure.
-void b3Bus(uc_engine* arm, uc_mem_type type, unsigned a, int n, unsigned value, Wire& b) {
+void topBootBus(uc_engine* arm, uc_mem_type type, unsigned a, int n, unsigned value, Wire& b) {
   const unsigned pos = a - Base;
   if (n != 2 || (a & 1) || pos + 2 > b.array.size()) {
     b.invalid = true;
@@ -66,7 +66,7 @@ void b3Bus(uc_engine* arm, uc_mem_type type, unsigned a, int n, unsigned value, 
     if (b.mode == 0xff)
       v = uint16_t((b.array[pos] << 8) | b.array[pos + 1]);
     else if (b.mode == 0x90 && pos <= 2)
-      v = pos ? b.device : 0x89;
+      v = pos ? b.device : b.chipId >> 16;
     else if (b.mode == 0x70)
       v = 0x80 | b.errorStatus;
     else
@@ -127,6 +127,11 @@ bool splitConfigWrite(uint32_t a, uint8_t v) {
 }
 void observe(uc_engine* arm, uc_mem_type type, uint64_t a, int n, int64_t val, void* ctx) {
   auto& b = *static_cast<Wire*>(ctx);
+  // No GENIO lights, CTRL outputs, LCD commands or pixels on the radio unit.
+  if (b.headless && type == UC_MEM_WRITE &&
+      (a == 0x20020 || a == 0x20024 || a == 0x2002b || a == 0x2002c ||
+       a == 0x20032 || a == 0x20033 || a == 0x20072 || a == 0x200b2 || a == 0x200b3))
+    b.invalid = true;
   if (b.api) {
     if (a >= 0x10000 && a < 0x11000) {
       // Direct byte stores corrupt the other byte of an API halfword.
@@ -147,8 +152,8 @@ void observe(uc_engine* arm, uc_mem_type type, uint64_t a, int n, int64_t val, v
     if (type != UC_MEM_WRITE || n != 2 || (a & 1)) b.invalid = true;
     return;
   }
-  if (a >= Base && b.b3Write)
-    b3Bus(arm, type, unsigned(a), n, unsigned(val), b);
+  if (a >= Base && b.topBootWrite)
+    topBootBus(arm, type, unsigned(a), n, unsigned(val), b);
   else if (a >= Base)
     flashProbe(arm, type, a, n, val, b);
   else if (n != 1)
@@ -199,17 +204,17 @@ void observe(uc_engine* arm, uc_mem_type type, uint64_t a, int n, int64_t val, v
         b.invalid = true;
     } else if (val != 0)
       b.invalid = true;
-  } else if (b.b3Write && b.legacy && a == 0x20022) {
+  } else if (b.topBootWrite && b.legacy && a == 0x20022) {
     // CHAPS, audio and the unrelated low bit must survive both transitions.
     if (val != (b.vpp ? 0x31 : 0x33)) b.invalid = true;
     b.vpp = !b.vpp;
     ++b.switches;
-  } else if (b.b3Write && a == 0x20072) {
+  } else if (b.topBootWrite && a == 0x20072) {
     if (b.legacy || val != 0xa1) b.invalid = true;
     b.ctrl2Selected = true;
-  } else if (b.b3Write && a == 0x200b2) {
+  } else if (b.topBootWrite && a == 0x200b2) {
     if (!b.ctrl2Selected || val != 0xde) b.invalid = true;
-  } else if (b.b3Write && a == 0x20032) {
+  } else if (b.topBootWrite && a == 0x20032) {
     if (b.legacy || val != (b.vpp ? 0x42 : 0x63)) b.invalid = true;
     b.vpp = !b.vpp;
     ++b.switches;
@@ -290,7 +295,7 @@ void testInternalRead(const Model& m, RamImage image, bool rejected = false) {
               be(b.steps[2].output, 4) == stopOp, "API NOR data, CRC, bank restore or STOP");
 }
 void run(const Model& m, const Chip* chip, bool dark = false, bool corrupt = false,
-         int clock = -1, bool powerDown = false) {
+         int clock = -1, bool powerDown = false, bool invalidDisplay = false) {
   uint8_t writer[PackedWriter::Limit];
   auto image = chip ? writerImage(m, chip->id, writer) : residentReaderFor(m);
   require(image.data && image.size <= 8192, "Missing RS01 code");
@@ -298,10 +303,12 @@ void run(const Model& m, const Chip* chip, bool dark = false, bool corrupt = fal
   b.stopPowerOff = powerDown;
   if (clock >= 0 || m.board.supply == Supply::Ramp54) b.steps.front().length = 20;
   const auto p = m.panel;
-  b.legacy = p == Panel::Legacy;
+  b.legacy = m.board.earlyHpi;
+  b.headless = p == Panel::None;
+  if (b.headless) dark = !invalidDisplay;
   b.split = p == Panel::Split;
   b.expectedCfg = expectedGensio(p);
-  const bool lights = p != Panel::Rom4 && p != Panel::Navi;
+  const bool lights = !b.headless && p != Panel::Rom4 && p != Panel::Navi;
   b.lightRegister = b.legacy ? 0x20020 : 0x20033;
   b.lightMask = !lights ? 0 : b.legacy ? 0x40 : p == Panel::Business ? 0x20 : 2;
   // Enough space for JEDEC unlock addresses (Atmel 8192 uses word 0x5555)
@@ -317,8 +324,8 @@ void run(const Model& m, const Chip* chip, bool dark = false, bool corrupt = fal
   if (chip) job = b.command(0x43334231, unsigned(packet.size()), dark ? 0 : 0x04006401, 28, packet);
   auto last = b.command(readOp, Base + Page, dark ? 0 : 0x07326401, 4108);
   auto close = b.command(powerDown ? powerOp : stopOp, 0, 0, 8);
-  if (corrupt) {
-    b.steps[1].input[9] ^= 1;
+  if (corrupt || invalidDisplay) {
+    if (corrupt) b.steps[1].input[9] ^= 1;
     b.steps.resize(2);
     b.steps[1].length = 4;
   }
@@ -368,8 +375,9 @@ void run(const Model& m, const Chip* chip, bool dark = false, bool corrupt = fal
               be(b.steps[0].output, offset + 4) == 0x12 &&
               be(b.steps[0].output, offset + 8) == 0x3456,
           "Bad HPI identity in RS01 bootstrap");
-  if (corrupt) {
-    require(b.index == 2 && be(b.steps[1].output) == 0x45520003 && b.pixels.empty() &&
+  if (corrupt || invalidDisplay) {
+    require(b.index == 2 && be(b.steps[1].output) == (invalidDisplay ? 0x45520007u : 0x45520003u) &&
+                b.pixels.empty() && b.commands.empty() &&
                 b.probes == 0 && b.kicks.size() == 1,
             "Damaged command executed");
     return;
@@ -475,7 +483,8 @@ void runXfer(const Model& m, const Chip& chip, bool mirror = false) {
     b.array[i] = uint8_t(i * 37u + (i >> 7) + 11u);
   b.device = chip.id & 65535;
   b.chipId = chip.id;
-  b.legacy = m.panel == Panel::Legacy;
+  b.legacy = m.board.earlyHpi;
+  b.headless = m.panel == Panel::None;
   b.split = m.panel == Panel::Split;
   b.expectedCfg = expectedGensio(m.panel);
   auto batch = probeBatch(b.array, Base, 1);
@@ -516,6 +525,7 @@ void runXfer(const Model& m, const Chip& chip, bool mirror = false) {
   uc(uc_mem_write(arm, 0, image.data, image.size));
   uc(uc_mem_write(arm, Base, b.array.data(), b.array.size()));
   auto put = [&](unsigned addr, uint8_t v) { uc(uc_mem_write(arm, addr, &v, 1)); };
+  if (b.headless) put(4, RS_GENOUT1_VPP >> 24);
   put(0x2000d, 0xa1);
   put(0x20073, 0x2f);
   put(0x200b3, 0x7e);
@@ -776,7 +786,7 @@ void exerciseNewWriters() {
   unsigned tested = 0;
   for (const auto& c : chips) {
     if (c.family != Family::Amd && c.family != Family::Atmel && c.family != Family::I28F008 &&
-        c.family != Family::ST)
+        c.family != Family::ST && c.family != Family::Sharp)
       continue;
     Bytes initial(c.size(), 0x55);
     uint32_t sector = 0, sectorSize = 0;
@@ -814,19 +824,21 @@ void exerciseNewWriters() {
             hex(c.id, 8) + " writer accepted a wrong sector length");
     ++tested;
   }
-  require(tested == 34, "Unexpected new-writer test count");
+  require(tested == 36, "Unexpected new-writer test count");
 }
 
-void exerciseB3(unsigned address, unsigned size, unsigned expectedStatus = 0,
-                unsigned device = 0x8896, bool early = false) {
-  const auto& m = modelOf(early ? "5110" : "6210");
+void exerciseTopBoot(const Model& m, uint32_t writerId, uint32_t observedId,
+                     unsigned address, unsigned size, unsigned expectedStatus = 0) {
+  const bool early = m.board.earlyHpi;
   uint8_t writer[PackedWriter::Limit];
-  const auto image = writerImage(m, early ? 0x00898892 : 0x00898896, writer);
-  require(image.data && image.size <= 8192, "Missing physical B3 service");
+  const auto image = writerImage(m, writerId, writer);
+  require(image.data && image.size <= 8192, "Missing top-boot service");
   Wire b;
-  b.b3Write = true;
+  b.topBootWrite = true;
   b.legacy = early;
-  b.device = device;
+  b.device = observedId & 0xffff;
+  b.chipId = observedId;
+  b.headless = m.panel == Panel::None;
   b.errorStatus = expectedStatus & 0x100 ? expectedStatus & 255 : 0;
   b.lightRegister = early ? 0x20020 : 0x20033;
   b.lightMask = early ? 0x40 : 0x20;
@@ -837,7 +849,7 @@ void exerciseB3(unsigned address, unsigned size, unsigned expectedStatus = 0,
   const Batch batch{{Job{Op::EraseBlind, address, size, crc(blank), crc(blank), {}},
                      Job{Op::Program, address, Page, crc(Bytes(Page, 255)), crc(page), page}}};
   const auto body = batch.encode();
-  const auto tag = b.command(0x43334231, body.size(), 0x05006402, 28, body);
+  const auto tag = b.command(0x43334231, body.size(), b.headless ? 0 : 0x05006402, 28, body);
   if (!expectedStatus) {
     b.command(stopOp, 0, 0, 8);
     auto target = expected.begin() + (address - Base);
@@ -854,7 +866,7 @@ void exerciseB3(unsigned address, unsigned size, unsigned expectedStatus = 0,
   uc(uc_mem_write(arm, 0, image.data, image.size));
   auto put = [&](unsigned addr, uint8_t v) { uc(uc_mem_write(arm, addr, &v, 1)); };
   put(0x20073, 0x2f);
-  put(4, early ? 0x10 : 0x80);  // GENOUT1 on NSE-1, inverted A21 on NPE-3.
+  put(4, early ? 0x10 : 0x80);  // GENOUT1 on NSE-1 and GM8B, inverted A21 on NPE-3.
   put(0x20022, 0x31);
   put(0x20029, 7);
   put(0x20072, 0x80);  // Keep unrelated pins unchanged while enabling both outputs.
@@ -873,12 +885,18 @@ void exerciseB3(unsigned address, unsigned size, unsigned expectedStatus = 0,
   require(!b.invalid && b.index == b.steps.size() && !b.pending && !b.vpp && b.mode == 0xff &&
               b.array == expected && reply.size() == 28 && be(reply) == tag &&
               be(reply, 16) == expectedStatus && crc(View(reply).subspan(4, 20)) == be(reply, 24),
-          "B3 command/geometry error at " + hex(address));
+          "Top-boot command/geometry error at " + hex(address));
   require(b.switches == (expectedStatus ? (b.errorStatus ? 2u : 0u) : 4u) &&
               b.eraseCount == unsigned(!expectedStatus || b.errorStatus) &&
               b.wordCount == (expectedStatus ? 0u : Page / 2),
-          "B3 mutation or VPP count");
+          "Top-boot mutation or VPP count");
   if (!expectedStatus) batch.validate(View(reply).subspan(4));
+}
+
+void exerciseB3(unsigned address, unsigned size, unsigned expectedStatus = 0,
+                unsigned device = 0x8896, bool early = false) {
+  exerciseTopBoot(modelOf(early ? "5110" : "6210"), early ? 0x00898892 : 0x00898896,
+                  0x00890000 | device, address, size, expectedStatus);
 }
 void runXferMany(const Model& m, const Chip& chip, unsigned count) {
   uint8_t writer[PackedWriter::Limit];
@@ -984,6 +1002,9 @@ int main() {
                            BootCase::MissingNul, BootCase::BadSlot, BootCase::BadSum,
                            BootCase::BadTrailer, BootCase::Oversize})
           testBoot(*m, internal, fault);
+    const auto& gm8b = modelOf("6090");
+    for (auto fault : {BootCase::Normal, BootCase::Erased, BootCase::Ram, BootCase::BadSum})
+      testBoot(gm8b, false, fault);
     std::cout << "BT2 checked the upload before ARM handoff on both BusC profiles\n";
     testSerialEeprom();
     for (bool invalid : {false, true}) {
@@ -1012,6 +1033,18 @@ int main() {
     runXfer(modelOf("8210"), chipOf("008988C2"));
     runXfer(modelOf("5210"), chipOf("008988C4"));
     runXfer(modelOf("6210"), chipOf("00898896"));
+    run(gm8b, nullptr, false, false, -1, false, true);  // Forged LCD tag.
+    runXfer(gm8b, chipOf("00B00068"));
+    exerciseTopBoot(gm8b, 0x00898890, 0x00898890, 0x280000, Main);
+    exerciseTopBoot(gm8b, 0x00b00068, 0x00b00068, 0x3e0000, Main);
+    exerciseTopBoot(gm8b, 0x00b00068, 0x00b00068, 0x3f0000, Param);
+    exerciseTopBoot(gm8b, 0x00b00068, 0x00b00068, 0x3fe000, Param);
+    exerciseTopBoot(gm8b, 0x00b00068, 0x00b00068, 0x3f0000, Main, 1);
+    exerciseTopBoot(gm8b, 0x00b00068, 0x00b00069, 0x3f0000, Param, 2);
+    exerciseTopBoot(gm8b, 0x00b00068, 0x00890068, 0x3f0000, Param, 2);
+    exerciseTopBoot(gm8b, 0x00b00068, 0x00b00068, 0x3fe000, Param, 0x1a2);
+    exerciseTopBoot(gm8b, 0x00b00068, 0x00b00068, 0x280000, Main, 0x1a8);
+    std::cout << "6090 headless read, write, VPP and failure cases passed\n";
     exerciseB3(0x3e0000, Main);
     exerciseB3(0x3f0000, Main);
     exerciseB3(0x400000, Main);

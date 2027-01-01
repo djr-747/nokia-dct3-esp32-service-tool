@@ -5,6 +5,14 @@
 namespace dct3::ui {
 void Desktop::changePhone(const Model& m) {
   if (options.request.model != &m) {
+    if (!options.powerSpecified && model().board.chargerStart != m.board.chargerStart) {
+      if (!m.board.chargerStart) {
+        handsetPower = options.request.power;
+        options.request.power = Power::Button;
+      } else {
+        options.request.power = handsetPower;
+      }
+    }
     clearBoard();
     options.target.bounds = {};
   }

@@ -58,7 +58,7 @@ void check(const fs::path& file, bool writable) {
     if (guest && (!physical || !std::equal(guest, guest + 4096, physical)))
       require(!contains(bytes, View(guest, 4096)), "D3FP-only writer in " + label);
   }
-  require(writers == 42 &&
+  require(writers == 43 &&
               be(View(lcdWriterFor(modelOf("8210"), 0x008988c2), 8), 4) == 0x43334f50 &&
               !contains(bytes, guestLcdClassic00898890),
           "Unexpected LCD payload selection in " + label);
@@ -70,8 +70,9 @@ void check(const fs::path& file, bool writable) {
       continue;
     }
     auto r = lcdReaderFor(m);
-    require(r.data && contains(bytes, View(r.data, r.size)),
-            "Missing LCD reader " + std::string(m.name));
+    const bool screen = m.panel != Panel::None;
+    require(bool(r.data) == screen && (!screen || contains(bytes, View(r.data, r.size))),
+            "Wrong LCD reader selection for " + std::string(m.name));
     require(bool(eeReader.data) == bool(m.board.i2c.kib) &&
                 bool(eeWriter.data) == bool(m.board.i2c.kib),
             "Wrong external EEPROM selection for " + std::string(m.name));
@@ -109,8 +110,8 @@ void check(const fs::path& file, bool writable) {
         require(!invalid.unpack(writerDictionary, storage).data, "Invalid dictionary index accepted");
       }
       auto guest = guestLcdWriterFor(m, c.id);
-      require(bool(code) == (eligible && c.standaloneWritable()) &&
-                  bool(guest) == (eligible && c.emulatorWritable()),
+      require(bool(code) == (screen && eligible && c.standaloneWritable()) &&
+                  bool(guest) == (screen && eligible && c.emulatorWritable()),
               "Incompatible LCD writer selection");
       if (code && !m.dualBankRisk)
         require(be(View(code, 8), 4) == 0x43334f50, "NOR display writer placement");

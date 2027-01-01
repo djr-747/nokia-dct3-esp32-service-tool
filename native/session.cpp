@@ -306,7 +306,7 @@ std::string Session::prefix() const {
 }
 void Session::prepareStart() {
   if (resident) return;
-  if (firstStart && !link.emulated()) obs.say(flashStartHint(request.power));
+  if (firstStart && !link.emulated()) obs.say(flashStartHint(request.power, request.model));
   if (!firstStart) link.pause(1050);
   firstStart = false;
 }
@@ -519,7 +519,7 @@ void Session::openResident(bool writing, bool eeprom, bool refresh) {
                            : eeprom ? (writing ? "eerestore" : "eeread")
                                     : (writing ? "write" : "read");
   prepareRelayStart();
-  obs.say("Start " + profileKey(*request.model) + "    " + powerName(request.power) +
+  obs.say("Start " + profileKey(*request.model) + "    " + powerName(request.power, request.model) +
           "    " + (writing && !eeprom ? "NOR writer" : mode));
   prepareStart();
   link.command("v3 open " + prefix() + " " + mode);
@@ -536,7 +536,24 @@ void Session::openResident(bool writing, bool eeprom, bool refresh) {
   const auto f = fields(report, "BOOT");
   romAck = get(f, "ack");
   bootReady = get(f, "ready");
-  const auto r = fields(message(6000), "RESIDENT");
+  // The bridge sends BOOT even if it has to refuse the detected NOR.
+  // Consume its failure first, then explain the specific ID or size problem.
+  std::string ready;
+  try {
+    ready = message(6000);
+  } catch (const Error& e) {
+    if (!eeprom && std::string_view(e.what()).starts_with("FAIL rs_command")) {
+      const auto* chip = findChip(id.chip);
+      require(chip, "Unknown flash ID " + hex(id.chip, 8));
+      require(chip->size() == request.model->size(),
+              "Flash capacity differs from the selected board. Check Flash layout.");
+      require(!id.second, "Dual flash detected. Separate bank mapping required.");
+      require(!writing || chip->stationWritable(),
+              "No station writer for " + hex(id.chip, 8) + " (" + chip->name + ")");
+    }
+    throw;
+  }
+  const auto r = fields(ready, "RESIDENT");
   require(get(r, "magic", 16) == 0x52533031 && get(r, "time") > bootReady &&
               get(r, "time") < 26000000 &&
               get(r, "gpio21") == unsigned(usesRelay(request.power)) &&
@@ -751,8 +768,8 @@ const Chip& Session::device(bool writing) {
             "Legacy reader requires A1, header 2065 and 008988C2");
   if (writing) {
     require(station, "Install the station ESP32 build for writes");
-    require(link.emulated() || resident || !request.model->invertedA21(),
-            "Update the station for inverted A21 flash wiring");
+    require(link.emulated() || resident || !request.model->needsResidentWriter(),
+            "This board needs the RS01 station for its flash wiring");
     require(!request.model->vpp(), "This board requires external VPP for NOR programming.");
     require(link.emulated() || !request.model->dualBankRisk, "Dual-bank hardware is read only");
     if (link.emulated())
@@ -772,11 +789,13 @@ void Session::evidence(const std::string& s) {
 }
 uint32_t Session::lcdTag(LcdStage stage, unsigned done, unsigned end, unsigned total,
                          unsigned units) const {
-  if (request.internalRam || !request.lcd.value_or(true)) return 0;
+  // A GUI session can keep the previous handset's display preference.
+  if (request.internalRam || !request.lcd.value_or(true) ||
+      (request.model && request.model->panel == Panel::None)) return 0;
   // Older DR34 bridges have just the tested 8210/C3 code. DR34F selects
   // a prelinked panel driver for the model and the detected flash size.
   bool available =
-      hasLcd && request.model && request.model->panel != Panel::None &&
+      hasLcd && request.model &&
       (familyLcd || (request.model->board.layout == Layout::Journal && id.chip == LegacyChip));
   if (!available) {
     require(!request.lcd.value_or(false), "Update the ESP32 to DR34F for this handset display");

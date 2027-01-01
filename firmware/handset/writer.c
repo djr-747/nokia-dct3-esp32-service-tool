@@ -43,21 +43,26 @@ _Static_assert(BOOT_BOTTOM == 0 || BOOT_BOTTOM == 1, "Missing parameter-block ma
 #if defined(DCT3_RESIDENT)
 extern int resident_vpp_settle(void);
 #endif
+#ifdef DCT3_RESIDENT
+static uint32_t genout1_vpp(unsigned enabled) {
+  // UP8R/UP8S, UG3/UG3MA and GM8B. MAD2 pin 7 is output 1.
+  // Preserve the other outputs, including CHAPS and audio.
+  volatile uint8_t* genout = (volatile uint8_t*)0x20022u;
+  const uint8_t old = *genout;
+  *genout = enabled ? (uint8_t)(old | 2u) : (uint8_t)(old & ~2u);
+  return (uint32_t)*genout << 16;
+}
+#endif
 #if defined(DCT3_LCD)
 extern uint32_t panel_flash_vpp(unsigned enabled);
 static uint32_t flash_vpp(unsigned enabled) {
 #ifdef DCT3_RESIDENT
-  if (board_option & RS_GENOUT1_VPP) {
-    // UP8R/UP8S and UG3/UG3MA, sheet 5. MAD2 pin 7 is output 1.
-    // GENOUT is a dedicated output latch. Preserve CHAPS and audio.
-    volatile uint8_t* genout = (volatile uint8_t*)0x20022u;
-    const uint8_t old = *genout;
-    *genout = enabled ? (uint8_t)(old | 2u) : (uint8_t)(old & ~2u);
-    return (uint32_t)*genout << 16;
-  }
+  if (board_option & RS_GENOUT1_VPP) return genout1_vpp(enabled);
 #endif
   return panel_flash_vpp(enabled);
 }
+#elif defined(DCT3_RESIDENT)
+static uint32_t flash_vpp(unsigned enabled) { return genout1_vpp(enabled); }
 #else
 // The LCD-free legacy image is only selected for CTRL3-wired boards.
 static uint32_t flash_vpp(unsigned enabled) {

@@ -90,8 +90,11 @@ std::string makeCatalogue() {
   };
   for (const auto& m : models) {
     require(boards.insert(m.name).second, "Duplicate board " + std::string(m.name));
-    require((m.panel != Panel::None) == (m.config != 0), "Missing panel configuration");
     if (!m.config) continue;
+    if (m.panel == Panel::None)
+      require(m.board.genOut1Vpp && m.board.earlyHpi && m.board.supply == Supply::Direct &&
+                  m.board.fixedWindow && m.mib == 2 && m.config == 0x61,
+              "Unsupported headless service wiring for " + std::string(m.name));
     const auto style = panelName(m.panel);
     auto [hpi, inserted] = earlyHpi.emplace(style, m.board.earlyHpi);
     require(inserted || hpi->second == m.board.earlyHpi, "Conflicting HPI map for " + style);
@@ -111,7 +114,8 @@ std::string makeCatalogue() {
     for (unsigned mib : {1u, 2u, 4u}) {
       if (!supportsWindow(m, mib)) continue;
       const auto size = capacity(mib);
-      lists["LCD_" + size].insert(style);
+      lists["READ_" + size].insert(style);
+      if (m.panel != Panel::None) lists["LCD_" + size].insert(style);
       if (!m.vpp()) lists["WRITE_" + size].insert(style);
       auto [it, added] = supply.emplace(style + size, flags);
       require(added || it->second == flags, "Conflicting supply drivers for " + style + size);
@@ -221,8 +225,7 @@ std::string displays(const fs::path& base, ProgramBus target, bool writer,
   const bool packStation = writer && !resident && !guest && stationDictionary;
   std::set<std::pair<std::string, unsigned>> types;
   for (const auto& m : models) {
-    require((m.panel != Panel::None) == (m.config != 0), "Missing panel configuration");
-    if (!m.config || (writer && m.vpp())) continue;
+    if (!m.config || (!resident && m.panel == Panel::None) || (writer && m.vpp())) continue;
     for (unsigned mib : {1u, 2u, 4u})
       if (supportsWindow(m, mib)) types.emplace(panelName(m.panel), mib);
   }

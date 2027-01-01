@@ -111,7 +111,7 @@ KNK container (16-byte little-endian KNOK header plus flat flash bytes)
   knk export --start HEX [--full] FILE -o FILE  Wrap a flat image; full must use 200000
 
 External I2C EEPROM (select a board with --model M)
-  Nokia 6090 (NME-3) uses an 8192-byte file. Only offline commands are available.
+  Nokia 6090 (NME-3) uses 8192 bytes. Its RS01 loader has no display or lights.
   eeprom view    FILE|DIR [--cobba HEX] [--msid HEX]
                                                  Decode record map, identity, SIMlock and checksums
   eeprom diff    A B [--recipe ID --store DIR] [--cobba HEX] [--msid HEX]
@@ -226,7 +226,7 @@ The emulator reports its model.
 On USB, choose --model except for status
 and pulse. PORT may be COM3, /dev/ttyUSB0, or auto with one serial port.
 Choose the physical setup with --power SETUP
-  battery-relay  Charged battery and charger relay (default except bridge).
+  battery-relay  Charged battery and charger relay (default for handsets).
                  MBUS shuts down a running phone before the loader starts.
                  The relay stays on for MBUS and FBUS service.
   dual-relay     GPIO21 connects the battery and charger together.
@@ -234,7 +234,7 @@ Choose the physical setup with --power SETUP
   relay-only     Remove the battery. Supports all loader operations including
                  NOR writes and external EEPROM. Service may restart.
                  The older spelling charger still selects this setup.
-  button         Charged battery, charger unplugged (default for bridge).
+  button         Manual start, relay off (default for 6090 and bridge).
                  Flash, EEPROM and COBBA start off. At WAIT switch off or
                  reseat the battery. At ARMED briefly press power once.
                  Switch on normally before MBUS or FBUS service.
@@ -691,6 +691,10 @@ Options parse(const std::vector<std::string>& args) {
     const auto map = wiring.value_or(fittedMiB == 4 ? board.flashMap() : FlashMap::Direct);
     o.request.model = &configuredWindow(board, fittedMiB, map);
   }
+  if (cmd != "gui" && o.request.model && !o.request.model->board.chargerStart && !o.powerSpecified)
+    o.request.power = Power::Button;
+  if (o.request.model && o.request.model->panel == Panel::None)
+    require(!o.request.lcd.value_or(false), "This model has no local display. Omit --lcd.");
   if (o.target.bounds.specified()) {
     require(programScope(o.target.scope), "Program boundaries apply only to program, mcu or ppm");
     require(cmd != "split" || !o.target.start || !o.target.bounds.ppm,

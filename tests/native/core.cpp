@@ -119,10 +119,20 @@ void externalEeprom(const fs::path& dir) {
     const auto board = buildIdentity(car, "490154206090013", View(serial));
     check(board.flashCrc == stock, "6090 uses the NME-3 5.13 A flash CRC");
   }
-  check(!car.config && !car.apiRecovery() && chip6090.bytes() == 8192 && !chip6090.banked() &&
-            chip6090.scl == 2 && chip6090.writeControl == 3 &&
-            chip6090.records == RecordMap::Nme3 && profileStatus(car) == "Offline EEPROM only",
-        "GM8B has an offline D601 profile and no qualified loader");
+  check(car.config == 0x61 && car.busc == 0x6a0f6120 && car.ramKib == 128 &&
+            !car.apiRecovery() && car.panel == Panel::None && car.board.earlyHpi &&
+            car.board.genOut1Vpp && car.needsResidentWriter() && !car.vpp() &&
+            chip6090.bytes() == 8192 && !chip6090.banked() && chip6090.scl == 2 &&
+            chip6090.writeControl == 3 && chip6090.records == RecordMap::Nme3 &&
+            profileStatus(car) == "Experimental",
+        "GM8B 2061, headless RS01, external D601 and controlled NOR supply");
+  check(parse({"id", "--model", "6090", "--port", "absent"}).request.power == Power::Button &&
+            parse({"id", "--model", "6090", "--port", "absent", "--power", "dual-relay"})
+                    .request.power == Power::DualRelay,
+        "6090 defaults to a manual start and preserves explicit power choices");
+  reject([&] { parse({"gui", "--model", "6090", "--lcd"}); }, "6090 has no LCD loader");
+  reject([&] { flashProfile("6090@1D"); }, "6090 requires a 2 MiB flash");
+  reject([&] { flashProfile("6090@4I"); }, "6090 has no mapped A21");
   Bytes nme3(chip6090.bytes(), 1);
   nme3[0x74] = 7;
   nme3[0x75] = 9;
@@ -214,6 +224,9 @@ void externalEeprom(const fs::path& dir) {
   };
   auto offline = parse({"eeprom", "read", "--model", "6090", "--port", "absent",
                         "-o", pathText(dir / "no-hardware.bin")});
+  auto fileOnly = car;
+  fileOnly.config = 0;
+  offline.request.model = &fileOnly;
   for (const auto* action : {"read", "backup", "verify", "restore", "refresh"}) {
     offline.eepromAction = action;
     refuseBeforePort(offline, "offline EEPROM operations only");
@@ -632,7 +645,7 @@ void virtualOrder() {
       check(physical.sectors.back().start == Base, "physical recovery still leaves vectors last");
     }
   }
-  check(writable == 50, "all writable NOR schedules checked");
+  check(writable == 51, "all writable NOR schedules checked");
   const auto& m = modelOf("5210");
   for (auto id : {"008988C4", "008988C5"}) {
     const auto& c = chipOf(id);
@@ -1078,6 +1091,12 @@ void geometry() {
     checkOrder(fastPlan(linear, b3, target, Scope::Full, 0, 0, true));
     checkOrder(plan(b3, blankB3, target, linear.settings, 0, linear.flashMap()));
   }
+  const auto& bg = chipOf("00b00068");
+  check(bg.stationWritable() && !bg.emulatorWritable() && bg.family == Family::Sharp &&
+            bg.size() == modelOf("6090").size() && !bg.bottom &&
+            bg.sectorSize(0x3effff) == Main && bg.sectorSize(0x3f0000) == Param &&
+            bg.sectorStart(0x3fffff) == 0x3fe000,
+        "GM8B Sharp BG/BGH top-boot boundary");
   const auto& sharp = chipOf("00b00048");
   check(sharp.stationWritable() && !sharp.bottom && sharp.size() == 2 * MiB &&
             sharp.sectorSize(Base) == Main && sharp.sectorStart(0x202000) == Base &&
@@ -1621,7 +1640,7 @@ void gui() {
   a.perform(Lcd);
   for (auto& m : models) {
     Desktop physical(parse({"gui", "--model", m.name}));
-    check(physical.lcd() == bool(m.config), "profile LCD default");
+    check(physical.lcd() == (m.panel != Panel::None), "profile LCD default");
   }
 }
 void provisioning(const fs::path& dir) {

@@ -138,7 +138,7 @@ void runSerial(const Model& m, bool writing, EeFault fault = EeFault::None, bool
     b.api = true;
     b.steps.front().length = 8;
   }
-  b.legacy = m.panel == Panel::Legacy;
+  b.legacy = m.board.earlyHpi;
   const bool success = fault == EeFault::None;
   const bool wantWrite = writing || fault == EeFault::ReadOnly;
   const auto crcTag = crc(target) ^ uint32_t(fault == EeFault::BadCrc);
@@ -221,14 +221,13 @@ void runSerial(const Model& m, bool writing, EeFault fault = EeFault::None, bool
 void testSerialEeprom() {
   unsigned count = 0;
   for (const auto& m : models) {
-    // A file layout alone (6090) must never select a physical EEPROM service.
     if (!m.config || !m.board.i2c.kib) {
       require(!eeReadFor(m).data && !eeWriteFor(m).data,
               "Unexpected serial EEPROM service for " + std::string(m.name));
       continue;
     }
     runSerial(m, false);
-    if (m.board.earlyHpi) {
+    if (m.apiRecovery()) {
       runSerial(m, false, EeFault::None, false, true);
       runSerial(m, false, EeFault::ReadOnly, false, true);
       runSerial(m, false, EeFault::ReadOnly, true, true);

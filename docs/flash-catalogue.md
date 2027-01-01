@@ -97,6 +97,44 @@ restores the original with the LCD disabled and compares both complete
 images. This exercises the virtual flash bus. It cannot verify the
 physical gate on a Business panel.
 
+## Programming supplies
+
+### Nokia 6090 radio
+
+Select **6090 (NME-3)** for the GM8B radio. NME-3 5.13 A starts with
+`20 61 0F 6A`. The station selects the 2061 BT2 build, BusC
+`6A0F6120`, the early HPI map and 128 KiB of SRAM. Only the 2 MiB
+NOR window at `200000–3FFFFF` is available. Settings live in
+[the separate D601 EEPROM](eeprom.md#nokia-6090).
+
+The GM8B_06 CPU drawing (A-2) and GM8B_07 drawing (A-30) route MAD2
+MCUGenOut1 to D602 WP# and the VPP regulator control. The RS01 writer
+changes only bit 1 of GENOUT. It waits for the regulator before a
+mutation and drops the output after success or error. The older writer
+uses a different supply switch, so the station refuses that path.
+The radio service omits the display driver. The RTE-2HJ handset has its
+own controller.
+
+BT2 must report a single known part of the right size. A write also
+requires a matching RS01 writer. The ARM code checks both ID words again
+before changing the array. The Sharp LH28F160BG/BGH-TL top-boot part
+reports `00B00068`. Its [data sheet](https://datasheet4u.com/pdf/62800/LH28F160BGH-TL.pdf#page=12)
+gives the ID in table 3, the command set in table 2 and the block map in
+figure 1. It has 31 main blocks of 64 KiB and eight 8 KiB blocks from
+`3F0000` upwards. The bottom-boot ID `00B00069` has no writer.
+
+**Experimental.** ARM bus tests exercise erase and program on Sharp
+`00B00068` and Intel `00898890`, check the VPP transitions and reject
+wrong IDs, bad erase sizes and status errors. A simulated station also
+restored a 2 MiB test image and verified all 512 pages.
+
+The D3FP emulator ran NME-3 5.13 A with virtual ASIC `23`. On Intel
+`00898890`, a test edit and the subsequent restore both matched full
+readback. On Intel `008988C2`, the two compressed backups matched the
+original and a full compressed write passed readback. D3FP has its own
+virtual supply gate. The physical GM8B cable, start sequence and supply
+timing still need a hardware check.
+
 ### 5110 and 6110 write supply
 
 The NSE-1 UP8R and UP8S CPU schematics show MCUGenOut1 controlling the
@@ -216,7 +254,8 @@ The [ST M28W160C data sheet](https://www.mouser.com/datasheet/2/671/M28W160C-128
 covers `002088CE`, now included in the ST family writer. The Sharp
 `00B000EA` description is provisional. [Field reports](https://forum.gsmhosting.com/vbb/f148/2100-contact-service-121183/)
 place it in a 2100, but [reported boot layouts differ](https://forum.gsmhosting.com/vbb/f18/nokia-2100-loader-dejan-flasher-88753/).
-Only `00B00048` has a Sharp writer. See the [Sharp bench notes](sharp-lh28f160bve.md).
+Sharp writers cover [`00B00048` on the bench](sharp-lh28f160bve.md)
+and [`00B00068` in bus tests](#nokia-6090-radio).
 New-family writers reject a wrong live manufacturer/device ID and a job
 whose length is not the chip's sector size; Unicorn tests exercise erase,
 program, wrong-ID and wrong-length rejection for every catalogue ID in the

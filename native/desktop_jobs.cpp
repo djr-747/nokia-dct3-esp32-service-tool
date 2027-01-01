@@ -86,7 +86,7 @@ void Desktop::launch(Options o, bool ask) {
           result.review =
               std::string("Nokia ") + m.name + "    " + m.product + "    " + r.chip->name + "\n" +
               o.request.port + "    " +
-              (r.emulated ? "Emulator" : powerName(o.request.power)) +
+              (r.emulated ? "Emulator" : powerName(o.request.power, o.request.model)) +
               "    FAST WRITE    " + ScopeLabels[int(o.target.scope)] + "\n" +
               quantity(p.changes, "changed byte") + "    " + quantity(p.eraseCount, "erase") +
               "    " + quantity(p.programCount, "page") + "\n" + recoveryNote +
@@ -108,7 +108,7 @@ void Desktop::launch(Options o, bool ask) {
               (r.emulated
                    ? (o.stay ? "The emulator will remain parked after the write."
                              : "The emulator will boot the written image.")
-                   : std::string(flashStartHint(o.request.power)) +
+                   : std::string(flashStartHint(o.request.power, o.request.model)) +
                          "\nKeep power connected until the write finishes.");
         } else {
           auto reviewData = review(o, obs, true);
@@ -130,7 +130,7 @@ void Desktop::launch(Options o, bool ask) {
           result.review =
               std::string("Nokia ") + m.name + "    " + m.product + "    " +
               reviewData.source.chip->name + "\n" + o.request.port + "    " +
-              (emu ? "Emulator" : powerName(o.request.power)) + "    " +
+              (emu ? "Emulator" : powerName(o.request.power, o.request.model)) + "    " +
               ScopeLabels[int(o.target.scope)] + "\n" + quantity(p.changes, "changed byte") +
               "    " + quantity(p.eraseCount, "erase") + "    " +
               quantity(p.programCount, "page") + "\n" +
@@ -143,7 +143,7 @@ void Desktop::launch(Options o, bool ask) {
               "\n\nFinal SHA-256\n" + result.digest + "\n\n" +
               (emu ? (o.stay ? "The emulator will remain parked after verification."
                              : "The emulator will boot the verified image.")
-                   : std::string(flashStartHint(o.request.power)) +
+                   : std::string(flashStartHint(o.request.power, o.request.model)) +
                          "\nKeep power connected until verification finishes.");
         }
         if (o.allowIdentityChange && result.overwrite)

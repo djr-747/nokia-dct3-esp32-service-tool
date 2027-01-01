@@ -1814,21 +1814,16 @@ void testCarEeprom(const fs::path& dir) {
   };
   app.resize(MinW, MinH);
   app.paint(canvas);
-  require(has(Phone) && has(EeCheck) && has(EeRepair) && has(EeProvision) &&
-              !has(Port) && !has(Identify) && !has(Read) && !has(Backup) && !has(Write) &&
-              !has(Verify) && !has(Passthrough) && app.offlineEeprom(),
-          "6090 must show file actions instead of station controls");
-  for (Control id : {Identify, Read, Backup, Write, Verify, Preflight, Passthrough, Service}) {
-    app.perform(id);
-    require(!app.busy && app.modal == Modal::Closed && app.lastResult != "Error",
-            "6090 accepted an unsupported station shortcut");
-  }
+  require(has(Phone) && has(Port) && has(Identify) && has(Read) && has(Backup) &&
+              has(Write) && has(Verify) && has(SerialMemoryMenu) && !has(Lcd) &&
+              !app.offlineEeprom() && !app.lcd() && app.options.request.power == Power::Button,
+          "6090 needs station and EEPROM controls without a local display");
   app.perform(Menu, 1);
   auto enabled = [&](Control id) {
     return std::any_of(app.items.begin(), app.items.end(),
                        [id](const Item& item) { return item.id == id && item.enabled; });
   };
-  require(enabled(SerialMemoryMenu) && !enabled(Identify) && !enabled(Service),
+  require(enabled(SerialMemoryMenu) && enabled(Identify) && !enabled(Lcd),
           "6090 phone menu must keep file operations available");
   app.perform(Cancel);
   auto choosePhone = [&](std::string_view name) {
@@ -1840,10 +1835,19 @@ void testCarEeprom(const fs::path& dir) {
   };
   choosePhone("6110");
   app.paint(canvas);
-  require(has(Port) && has(Identify) && has(Read) && has(Backup) && !has(EeCheck),
+  require(has(Port) && has(Identify) && has(Read) && has(Backup) && has(Lcd),
           "Switching from 6090 to 6110 must restore the station controls");
+  app.options.request.power = Power::DualRelay;
   choosePhone("6090");
-  app.perform(EeCheck);
+  app.paint(canvas);
+  require(app.options.request.power == Power::Button, "6090 must default to relay off");
+  choosePhone("6110");
+  require(app.options.request.power == Power::DualRelay, "Lost the previous handset power setup");
+  choosePhone("6090");
+  app.paint(canvas);
+  require(!has(Lcd) && !app.lcd(), "6090 must ignore a handset display preference");
+  openMemory(app);
+  pick(app, EeCheck);
   require(app.modal == Modal::Browser && app.owner == EeCheck, "6090 file button did not open");
   app.perform(Cancel);
 
@@ -1874,13 +1878,8 @@ void testCarEeprom(const fs::path& dir) {
   app.paint(canvas);
   require(app.modal == Modal::EepromProvision && !app.busy, "6090 offline form missing");
   require(has(EepInputBrowse) && has(EepCobba) && has(EepBuild) &&
-              !has(EepReadCobba) && !has(EepReadIdentity) && !has(EepFbus),
-          "6090 file dialog must not offer physical reads");
-  for (Control id : {EepReadCobba, EepReadIdentity, EepFbus, EeRead, EeBackup, EeVerify, EeRestore}) {
-    app.perform(id);
-    require(!app.busy && !app.eepromForm.fbus && app.modal == Modal::EepromProvision,
-            "6090 file dialog accepted an inactive hardware action");
-  }
+              has(EepReadCobba) && has(EepReadIdentity) && has(EepFbus),
+          "6090 must keep the file tools and offer connected reads");
 }
 
 void testEepromProvision(const fs::path& dir) {

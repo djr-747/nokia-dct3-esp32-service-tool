@@ -15,7 +15,7 @@ EEPROM profile here.
 | 5110, 5130 | 2,048 | Bank and one byte | NSE-1 |
 | 5110i | 4,096 | Two bytes | NSE-2 |
 | 5190 | 4,096 | Two bytes | NSB |
-| 6090 | 8,192 | Two bytes | NME-3, offline only |
+| 6090 | 8,192 | Two bytes | NME-3, experimental |
 | 6110, 6130 | 8,192 | Two bytes | NSE-3 |
 | 6190 | 8,192 | Two bytes | NSB |
 | 6150 | 16,384 | Two bytes | NSM-1 |
@@ -35,11 +35,16 @@ The GM8B radio stores its settings in an AT24C64N at D601. Use the
 SIM readers use the same radio settings. A 6110 file has the right
 length but a different record layout.
 
-Select **6090 (NME-3)** on the desktop. **Check file** verifies both
-checksums. **Repair a copy** saves a separate file under the output
-folder. Check the saved copy before using it. These actions are also
-under **Phone → External EEPROM**. They work without a serial port,
-ESP32 or phone. This profile cannot read or write a physical 6090.
+Select **6090 (NME-3) → EEPROM** or **Phone → External EEPROM**.
+**Check file** verifies both checksums. **Repair a copy** saves a
+separate file under the output folder. Check the saved copy before
+using it. Both actions work without a serial port, ESP32 or phone.
+
+With the [GM8B station profile](flash-catalogue.md#nokia-6090-radio),
+**Back up 8 KiB twice** reads D601 independently of the NOR. Restore
+uses the separate EEPROM service and its usual approval and readback
+checks. The ARM bus and host tests use simulated hardware. No physical
+6090 EEPROM has been written in these tests.
 
 ```sh
 dct3 eeprom check --model 6090 radio.bin

@@ -170,6 +170,8 @@ int mbedtls_sha256(const uint8_t* p, size_t n, uint8_t* out, int mode) {
 void readPages(uint32_t start, unsigned pages, unsigned half, unsigned gap, uint32_t id,
                const uint8_t* code, size_t size, uint32_t lcd) {
   require(locked && timer && powered != manualStart && bootConfig == (eeBoard ? eeBoard->config : norBoard->config), "Boot sequencing");
+  if (!(eeBoard ? eeBoard : norBoard)->board.chargerStart)
+    require(manualStart && !powered, "Unexpected charger start on the 6090");
   rejectedStart = missedStarts != 0;
   if (rejectedStart) {
     --missedStarts;
@@ -536,7 +538,7 @@ void checkRecordedPair(const fs::path& store) {
 }
 void runEepromTests(const fs::path& dir) {
   image[0] = 0x20;
-  for (const auto& name : {"5110", "6110", "6150", "8810"}) {
+  for (const auto& name : {"5110", "6090", "6110", "6150", "8810"}) {
     eeBoard = &modelOf(name);
     serialImage.resize(eeBoard->board.i2c.bytes());
     for (unsigned i = 0; i < serialImage.size(); ++i) serialImage[i] = uint8_t(i * 17 + (i >> 7));
@@ -544,7 +546,7 @@ void runEepromTests(const fs::path& dir) {
     const auto before = eeWrites;
     const string prefix = string(name) + "-";
     auto file = [&](const string& s) { return pathText(dir / (prefix + s)); };
-    if (eeBoard->board.earlyHpi) {
+    if (eeBoard->apiRecovery()) {
       invoke(dir, prefix + "api-backup",
              {"eeprom", "backup", "--internal-ram", "-o", file("api")}, true);
       require(readFile(dir / (prefix + "api") / "A.bin") == original &&
@@ -649,11 +651,12 @@ void runMapTests(const fs::path& dir) {
   };
   const Case boards[] = {{"6210", 0x5f0000}, {"6250", 0x5f0000}, {"5210", 0x3f0000},
                          {"3330", 0x3f0000}, {"3350", 0x3f0000}, {"3410", 0x5f0000},
-                         {"5110", 0x2f0000}, {"8210@4D", 0x3f0000}, {"8210@4I", 0x5f0000}};
+                         {"5110", 0x2f0000}, {"6090", 0x3f0000},
+                         {"8210@4D", 0x3f0000}, {"8210@4I", 0x5f0000}};
   for (auto [name, top] : boards) {
     norBoard = &flashProfile(name);
     const auto& m = *norBoard;
-    norChip = &chipOf(m.mib == 1 ? "00898892" :
+    norChip = &chipOf(m.mib == 1 ? "00898892" : m.mib == 2 ? "00B00068" :
                       std::string_view(m.name) == "8210" ? "008988C4" : "00898896");
     const string prefix = string(name) + "-";
     auto path = [&](const string& s) { return pathText(dir / (prefix + s)); };
@@ -671,12 +674,14 @@ void runMapTests(const fs::path& dir) {
     saveNew(dir / (prefix + "full.fls"), target);
     auto restore = [&](const string& label, bool success) {
       sent = 0;
-      const unsigned previousStarts = starts;
+      const unsigned previousStarts = starts, previousKeys = keys;
       std::vector<string> args{"write", "--fast", "--scope", "full", "--overwrite-eeprom", "--base",
                                path("original.fls"), "--custom", "--verify", "--confirm",
                                hash(target), "-o", path(label + ".fls"), path("full.fls")};
       invoke(dir, prefix + label, args, success);
-      require(starts == previousStarts + 1, "Unexpected power cycle for " + label);
+      require(starts == previousStarts + unsigned(m.board.chargerStart) &&
+                  keys == previousKeys + unsigned(!m.board.chargerStart),
+              "Unexpected relay or manual start count for " + label);
       if (!success) {
         identical(image, original);
         require(!fs::exists(dir / (prefix + label + ".fls")), "Result saved after a refusal");
@@ -690,6 +695,25 @@ void runMapTests(const fs::path& dir) {
       const bool small = s.start >= top && s.start < top + Main;
       require(s.size == (small ? Param : Main), "Physical erase map differs from schematic");
       for (const auto& batch : s.batches) expected.push_back(batch);
+    }
+    if (prefix == "6090-") {
+      // Let the real station parse the ID. A known name alone never permits a write.
+      const auto* supported = norChip;
+      const auto loads = serviceLoads;
+      auto unknown = *supported;
+      unknown.id = 0x00b00069;
+      norChip = &unknown;
+      restore("unknown-id", false);
+      norChip = &chipOf("00B000EA");
+      restore("read-only", false);
+      norChip = &chipOf("00898892");
+      restore("wrong-size", false);
+      require(!sent && serviceLoads == loads, "Loaded a service for an ineligible 6090 write");
+      require(consoleOutput(path("unknown-id.log")).find("Unknown flash ID 00B00069") != string::npos &&
+                  consoleOutput(path("read-only.log")).find("No station writer for 00B000EA") != string::npos &&
+                  consoleOutput(path("wrong-size.log")).find("Flash capacity differs") != string::npos,
+              "Wrong explanation for a rejected 6090 write");
+      norChip = supported;
     }
     if (prefix == "6210-") {
       omitWiring = true;

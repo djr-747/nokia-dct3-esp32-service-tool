@@ -60,7 +60,7 @@ writers so those assumptions stay out of the station.
 | Native emulator | Single top-boot Intel B3 or C3. The guest runs its NOR driver on the emulated ARM. |
 | 3210 | Externally supplied programming voltage required. No VPP hardware on this cable. |
 | 7110 / second device | No physical writes on the dual-bank-risk profile. A second detected device also blocks the single-array reader. |
-| 6090 | [Offline 8 KiB EEPROM files](eeprom.md#nokia-6090). No verified BT2 configuration. |
+| 6090 | [GM8B radio](flash-catalogue.md#nokia-6090-radio), 2061 BT2, headless RS01, 2 MiB NOR and [8 KiB D601](eeprom.md#nokia-6090). Tested on simulated buses only. |
 
 Serial EEPROM operations use their own [RAM service](eeprom.md). The
 station selects it from the board profile after validating the boot

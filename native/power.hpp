@@ -25,7 +25,9 @@ inline void requireWakePower(Power p) {
 }
 constexpr bool cutsSupply(Power p) { return p == Power::RelayOnly || p == Power::DualRelay; }
 constexpr const char* stationPower(Power p) { return usesRelay(p) ? "charger" : "button"; }
-constexpr const char* powerName(Power p) { return setupOf(p).label; }
+constexpr const char* powerName(Power p, const Model* m = nullptr) {
+  return m && !m->board.chargerStart && p == Power::Button ? "Radio + button" : setupOf(p).label;
+}
 constexpr const char* powerArgument(Power p) { return setupOf(p).argument; }
 inline std::optional<Power> parsePower(std::string_view value) {
   // Older scripts documented --power charger with the battery removed.
@@ -52,7 +54,9 @@ inline std::string batteryReadSteps(Power power) {
 inline const char* relayReleased(Power p) {
   return p == Power::DualRelay ? "Battery and charger disconnected." : "Charger relay off.";
 }
-inline const char* connectionHint(Power p) {
+inline const char* connectionHint(Power p, const Model* m = nullptr) {
+  if (m && !m->board.chargerStart && p == Power::Button)
+    return "Use the radio supply. The charger relay stays off. Wait for ARMED before starting.";
   if (p == Power::DualRelay)
     return "The battery and charger switch together. Start connects both. Stop disconnects both.";
   if (p == Power::BatteryRelay)
@@ -61,7 +65,9 @@ inline const char* connectionHint(Power p) {
     return "Battery removed. The relay powers the loader for flash and EEPROM. Service may need a battery.";
   return "Unplug the charger. For flash, switch off and wait for ARMED. For MBUS or FBUS, switch on.";
 }
-inline const char* flashStartHint(Power p) {
+inline const char* flashStartHint(Power p, const Model* m = nullptr) {
+  if (m && !m->board.chargerStart && p == Power::Button)
+    return "Leave the radio off. Wait for ARMED before starting it. The charger relay stays off.";
   if (p == Power::DualRelay)
     return "Leave both relays connected. The loader releases both supplies when it finishes.";
   if (p == Power::BatteryRelay)

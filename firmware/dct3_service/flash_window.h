@@ -8,7 +8,7 @@ namespace dct3 {
 // receiving board or a fitted part from firmware strings.
 constexpr bool supportsWindow(const Model& board, unsigned mib) {
   if (mib == board.mib) return true;
-  if (!board.config || (mib != 1 && mib != 2 && mib != 4)) return false;
+  if (board.board.fixedWindow || !board.config || (mib != 1 && mib != 2 && mib != 4)) return false;
   if (mib == 1 && board.config != 0x61) return false;  // BT2 window
   return !board.settings || board.end() - board.settings < mib * MiB;
 }

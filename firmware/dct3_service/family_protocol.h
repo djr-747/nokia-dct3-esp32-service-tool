@@ -120,7 +120,7 @@ bool bindPacket(char** args, const FamilyRequest* live = nullptr) {
   FamilyRequest& f = bound.f;
   if (!parseProfile(args[1], args[2], f) || !parseChip(args[3], f) || f.model->vpp() ||
       f.model->dualBankRisk ||
-      (!live && f.model->invertedA21()) ||
+      (!live && f.model->needsResidentWriter()) ||
       !(live ? residentWriterFor(*f.model, f.chip->id).index : writerFor(f.chip->id)) ||
       (live ? (live->model != f.model || live->chip != f.chip || live->button != f.button)
             : gpio_get_level(CHARGER)))

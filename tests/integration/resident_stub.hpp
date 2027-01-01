@@ -80,8 +80,10 @@ bool validFrame() { return !rejectedStart; }
 bool validInfo(uint32_t chip, bool requireA1) {
   return chip == norChip->id && (!requireA1 || info[1] == 0xa1);
 }
+unsigned serviceLoads = 0;
 bool loadAlgorithm(const uint8_t* p, size_t n, unsigned a, unsigned b, const uint8_t* payload,
                    size_t extra, uint32_t lcd, uint32_t busc) {
+  ++serviceLoads;
   apiRefreshing = apiBoot && eeBoard && p == apiRefresh;
   if (apiBoot) {
     const auto& board = eeBoard ? *eeBoard : *norBoard;
@@ -166,6 +168,8 @@ void executeWire() {
               be(commandBytes, 20) == crc(View(commandBytes).first(20)),
           "Bad RS01 header, sequence or CRC");
   const uint32_t cmd = be(commandBytes, 8), arg = be(commandBytes, 12), lcd = be(commandBytes, 16);
+  const bool headless = !eeBoard && norBoard->panel == Panel::None;
+  if (headless && cmd != 0x53555450u) require(!lcd, "LCD request on a headless radio");
   cursor = 0;
   returned.clear();
   add32(returned, be(commandBytes, 20));
@@ -207,7 +211,7 @@ void executeWire() {
     add32(returned, cmd);
     add32(returned, rejectSetup ? 3u : 0u);
   } else if (cmd == 0x52454144) {
-    require((expectDark ? !lcd : (lcd & 255) == 1) && arg >= Base && arg % Page == 0 &&
+    require(((expectDark || headless) ? !lcd : (lcd & 255) == 1) && arg >= Base && arg % Page == 0 &&
                 arg - Base + Page <= image.size() && commandBytes.size() == 24,
             "Bad resident read");
     auto data = View(image).subspan(arg - Base, Page);

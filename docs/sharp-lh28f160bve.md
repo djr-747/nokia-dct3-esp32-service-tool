@@ -4,7 +4,8 @@ The station writer supports Sharp manufacturer `00B0`, device `0048`.
 This is the **top-boot** 2 MiB x16 part. The [Sharp LH28F160BVE-TTL90
 datasheet, LHF16V01](https://www.datasheetarchive.com/datasheet/LH28F160BVE-TTL90/Sharp?term=lh28f160bve-t&version=2)
 gives the ID in Table 5 and the block layout in Figure 3. The bottom-boot
-BTL90 has device code `0049`. Only `00B00048` is enabled for Sharp writes.
+BTL90 has device code `0049`. Only `00B00048` selects this BVE writer.
+The [BG/BGH writer](flash-catalogue.md#nokia-6090-radio) checks for `00B00068`.
 
 The datasheet uses word addresses. The flasher uses CPU byte addresses.
 

@@ -265,8 +265,8 @@ std::string panelName(Panel type) {
     STYLE(Business);
     STYLE(Rom4);
     STYLE(Navi);
+    STYLE(None);
 #undef STYLE
-    case Panel::None: break;
   }
   throw Error("No wiring for this profile");
 }

@@ -208,7 +208,11 @@ void reader() {
   require(algorithm == reader4, "4 MiB reader");
   for (auto bad : {"01006402", "01006501", "05006401", "01FF0001", "01000X01", "1"})
     reject(string("read 8210 charger 008988C2 200000 1 10 20 ") + bad);
+  issue("read 6090 charger 00B00068 3ff000 1 10 20");
+  require(algorithm == reader2 && !tag, "6090 headless 2 MiB read");
   reject("read 6090 charger 008988C2 200000 1 10 20 01006401");
+  reject("read 6090 charger 008988C4 200000 1 10 20");
+  reject("read 6090@4D charger 008988C4 200000 1 10 20");
   reject("read 8210 charger 008988C4 200000 1 10 20");
   reject("read 8210 charger 008988C2 3ff000 2 10 20");
   reject("read 8210 charger 008988C2 200000 32 20 80");
@@ -228,8 +232,15 @@ void familyDisplays() {
   const auto root = encode(chain({batch})[0]);
   unsigned profiles = 0, reads = 0, writes = 0, sharpWrites = 0;
   for (const auto& m : models) {
-    if (!m.config) {
-      require(!lcdReaderFor(m).data, "Display code for catalogue-only model");
+    if (!m.config || m.panel == Panel::None) {
+      require(!lcdReaderFor(m).data, "Display code for headless model");
+      if (m.config) {
+        require(residentReaderFor(m).data && residentWriterFor(m, 0x00b00068).index &&
+                    !residentWriterFor(m, 0x00b00069).index &&
+                    !residentWriterFor(m, 0x008988c4).index,
+                "GM8B resident selection must check exact ID and capacity");
+        reject("bind 6090 charger 00B00068 program 1 " + root);
+      }
       continue;
     }
     ++profiles;
@@ -241,7 +252,7 @@ void familyDisplays() {
                   algorithm == lcdReaderFor(m).data && tag == 0x07006401,
               "Family read " + spec);
       ++reads;
-      if (!c.standaloneWritable() || m.vpp() || m.dualBankRisk || m.invertedA21()) {
+      if (!c.standaloneWritable() || m.vpp() || m.dualBankRisk || m.needsResidentWriter()) {
         reject("bind " + spec + " program 1 " + root);
         continue;
       }
@@ -250,14 +261,14 @@ void familyDisplays() {
                   algorithm == lcdWriterFor(m, c.id) && tag == 0x04006401,
               "Family check " + spec);
       ++writes;
-      if (c.id == 0x00b00048u) ++sharpWrites;
+      if (c.family == Family::Sharp) ++sharpWrites;
     }
   }
   std::cout << profiles << " profiles, " << reads << " LCD reads, " << writes
             << " station writer selections, including " << sharpWrites << " Sharp\n";
   unsigned expectedSharp = 0, expectedWriters = 0;
   for (const auto& m : models) {
-    if (!m.config || m.vpp() || m.dualBankRisk || m.invertedA21()) continue;
+    if (!m.config || m.vpp() || m.dualBankRisk || m.needsResidentWriter()) continue;
     for (const auto& c : chips) {
       if (!c.standaloneWritable() || c.size() != m.size()) continue;
       ++expectedWriters;

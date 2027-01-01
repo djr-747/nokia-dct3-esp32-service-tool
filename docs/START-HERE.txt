@@ -1,4 +1,4 @@
-Nokia DCT3 service tool 0.2.6
+Nokia DCT3 service tool 0.2.7
 =============================
 
 An ESP32 over USB connects the desktop or command-line tool to the
@@ -14,20 +14,21 @@ Windows    Open dct3-gui.exe or run dct3.exe --help in a console.
            We tested 6090 files under Wine 11.0 on Ubuntu 26.04.1 LTS.
            Native Windows and its USB serial drivers remain untested.
 
-Nokia 6090 files
+Nokia 6090 radio
 ----------------
-For a 6090 (NME-3) file, skip the bridge installation and phone backup
-steps. No phone or ESP32 is needed. Select 6090 and choose Check file
-or Repair a copy for an 8,192-byte D601 image. The same actions are
-available under Phone > External EEPROM.
-Use a new filename for the copy and keep your original. A 6110 image
-has the same size but uses a different layout.
+Select 6090 (NME-3), then EEPROM. Check file and Repair a copy work
+without an ESP32 or phone. Use an 8,192-byte D601 image. Keep the
+original. A 6110 image has the same size but a different layout.
 
     dct3 eeprom check --model 6090 radio.bin
     dct3 eeprom repair --model 6090 radio.bin -o checked.bin
     dct3 eeprom check --model 6090 checked.bin
 
-This version cannot read or write a physical 6090.
+Station support is experimental. Tests used simulated buses. The radio
+uses the 2061 bootstrap. Radio + button leaves the charger relay off.
+Watch progress on the computer. The loader leaves the handset display
+and lights alone. Back up the 2 MiB flash and D601 separately. NOR
+writes require station.bin and a matching writer for the detected ID.
 
 Connect a supported handset
 ---------------------------

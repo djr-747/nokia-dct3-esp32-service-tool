@@ -96,7 +96,7 @@ void Desktop::paint(Canvas& c) {
 
   p.group({8, 93, w - 16, 77}, offlineEeprom() ? "External EEPROM" : "Connection");
   if (!offlineEeprom() && !emu) {
-    const string tip = connectionHint(options.request.power);
+    const string tip = connectionHint(options.request.power, &m);
     const int width = std::min(w - 128, c.measure(tip, Face::Small) + 10);
     p.fill({108, 85, width, 16}, Silver);
     p.value({109, 85, width - 2, 16}, tip, tip, Face::Small, Deep);
@@ -121,11 +121,13 @@ void Desktop::paint(Canvas& c) {
     p.word(20, 149, "Power");
     const auto& setup = setupOf(options.request.power);
     const int lcdX = w - 244 - c.measure("LCD + lights", Normal);
-    p.combo({73, 136, 173, 25}, PowerList, emu ? "Emulator" : setup.label);
+    p.combo({73, 136, 173, 25}, PowerList, emu ? "Emulator" : powerName(setup.mode, &m));
     const string outputHint = emu ? "Local connection" : setup.output;
     p.value({260, 137, lcdX - 271, 23}, outputHint, outputHint, Normal, Deep);
-    bool display = m.panel != Panel::None;
-    p.choice(lcdX, 149, display ? Lcd : Nil, "LCD + lights", lcd());
+    if (m.panel != Panel::None)
+      p.choice(lcdX, 149, Lcd, "LCD + lights", lcd());
+    else if (m.board.i2c.kib)
+      p.push({lcdX, 137, w - 224 - lcdX, 24}, SerialMemoryMenu, "EEPROM...");
     if (emu)
       p.choice(w - 210, 149, Stay, "Stay in flash mode", options.stay);
     else
@@ -248,12 +250,14 @@ void Desktop::paint(Canvas& c) {
       case PowerPrompt::PressPower:
         title = "Power button";
         headline = "ARMED    Press and release the power key now";
-        tip = "A brief press is enough. Leave the charger unplugged.";
+        tip = m.board.chargerStart ? "A brief press is enough. Leave the charger unplugged."
+                                   : "Start the radio now. The charger relay stays off.";
         break;
       case PowerPrompt::SwitchOff:
         title = "Power button";
         headline = "WAIT    Switch the phone off";
-        tip = "Reseat the battery if needed. Wait for ARMED before pressing power.";
+        tip = m.board.chargerStart ? "Reseat the battery if needed. Wait for ARMED before pressing power."
+                                   : "Switch off the radio and wait for ARMED.";
         break;
       case PowerPrompt::StartingService:
         title = powerName(options.request.power);

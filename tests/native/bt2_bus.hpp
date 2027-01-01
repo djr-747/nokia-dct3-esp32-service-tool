@@ -4,12 +4,15 @@ struct BootBus {
   Bytes upload, sent, nor;
   size_t frame = 0, at = 0;
   unsigned bits = 0, byte = 0, markers = 0, failedCell = ~0u, tagReads = 0;
-  uint8_t config = 0;
+  uint8_t config = 0, device = 0x48;
   bool high = true, bad = false, injected = false;
 };
 void bootBus(uc_engine* arm, uc_mem_type type, uint64_t a, int n, int64_t value, void* opaque) {
   auto& b = *static_cast<BootBus*>(opaque);
   const auto count = b.sent.size();
+  if (type == UC_MEM_WRITE && (a == 0x20020 || a == 0x20022 || a == 0x20024 ||
+                               a == 0x2002b || a == 0x2002c || a == 0x20033 || a == 0x200b3))
+    b.bad = true;
   if (a >= Base) {
     if (type == UC_MEM_WRITE) {
       if (a != Base || n != 2) b.bad = true;
@@ -20,7 +23,7 @@ void bootBus(uc_engine* arm, uc_mem_type type, uint64_t a, int n, int64_t value,
       if (b.nor.size() == 2 && a >= Base + 0x301 &&
           (n != 1 || a != Base + 0x301 + b.tagReads++ || b.tagReads > 64)) b.bad = true;
       if (b.nor.size() == 1) {
-        const uint8_t id[] = {0, 0xb0, 0, 0x48};
+        const uint8_t id[] = {0, 0xb0, 0, b.device};
         if (uc_mem_write(arm, Base, id, sizeof id) != UC_ERR_OK) b.bad = true;
       }
     }
@@ -74,6 +77,7 @@ void testBoot(const Model& m, bool internal, BootCase fault) {
   const Bytes header = fault == BootCase::Erased ? Bytes{255, 255} : Bytes{0x20, m.config};
   BootBus bus;
   bus.config = m.config;
+  if (m.panel == Panel::None) bus.device = 0x68;
   bus.frame = 3 + 46 + expectedTag.size();
   if (broken) bus.failedCell = entry;
   add32(bus.upload, m.busc);
@@ -137,7 +141,7 @@ void testBoot(const Model& m, bool internal, BootCase fault) {
   for (unsigned i = 0; i < 32; ++i) expected.push_back(0);
   for (char c : expectedTag) expected.push_back(uint8_t(c));
   expected.push_back(0);
-  add32(expected, 0x00b00048);
+  add32(expected, 0x00b00000 | bus.device);
   add32(expected, 0);
   uint8_t check = 255;
   for (size_t i = 4; i < expected.size(); ++i) check -= expected[i];

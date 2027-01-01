@@ -1,4 +1,4 @@
-# DCT3 Flasher 0.2.6
+# DCT3 Flasher 0.2.7
 
 The Linux and Windows desktops share a C++20 programming engine with the
 CLI. The flasher uses the MAD2 boot ROM. It works without a stock firmware
@@ -816,7 +816,13 @@ desktop and CLI use the same station commands. GPIO21 reports its logic
 level only. The station cannot tell whether a battery is fitted or which
 contacts actually closed.
 
-- **Battery + relay** (`--power battery-relay`, the default) keeps the
+The **6090** defaults to **Radio + button** (`--power button`). GM8B
+ties VCHAR and ICHAR to ground, so charger detection cannot start this
+radio. Wait for `ARMED` with the radio off. Follow progress on the
+computer. The [station support](flash-catalogue.md#nokia-6090-radio)
+has been tested only on simulated buses.
+
+- **Battery + relay** (`--power battery-relay`, the handset default) keeps the
   battery connected. GPIO21 switches the charger. Start with the phone
   off, or let the workstation request MBUS shutdown if the phone is on.
   The loader releases the charger and requests CCONT shutdown at the end.
@@ -1135,7 +1141,7 @@ evidence about its contents. It cannot prove which silicon is present.
 | Native emulator | RAM transfers on 5110, 8210, 3330 and 5510 with 1, 2 and 4 MiB Intel top-boot B3 and C3. LCD tests on 30 profiles. |
 | 3210 | NOR reads and backups only. The external VPP circuit has yet to be built. The station has no support for it and rejects NOR writes before the first batch. |
 | 7110, dual devices | Possible second flash. Physical writes disabled. Separate bank mapping is required for a second ID. |
-| 6090 (NME-3) | [Offline checks and repairs](eeprom.md#nokia-6090) for 8 KiB D601 files. No physical loader. |
+| 6090 (NME-3) | [2061 BT2 and headless RS01](flash-catalogue.md#nokia-6090-radio), single 2 MiB NOR, [8 KiB D601](eeprom.md#nokia-6090). Experimental, no physical test. |
 | Other chips | Some entries only support array reads or offline planning. |
 
 Do not infer other handset compatibility from the catalogue. The

@@ -86,6 +86,12 @@ Desktop::Desktop(const Options& o) : options(o) {
   } catch (const Error& e) {
     say(std::string("Could not load preferences. ") + e.what(), Red);
   }
+  // A saved charger relay preference belongs to the handsets. GM8B has
+  // VCHAR tied low and uses the existing manual start protocol by default.
+  if (!o.powerSpecified && !m.board.chargerStart) {
+    handsetPower = options.request.power;
+    options.request.power = Power::Button;
+  }
   say(std::string(Version) +
           (offlineEeprom() ? "    Offline EEPROM files"
                            : emulated() ? "    Local emulator    D3FP/1"
@@ -619,7 +625,7 @@ void Desktop::doAction(Control id, int value) {
     case PowerList: {
       std::vector<Item> rows;
       for (const auto& setup : powerSetups)
-        rows.push_back({setup.label, PowerList, int(setup.mode)});
+        rows.push_back({powerName(setup.mode, &model()), PowerList, int(setup.mode)});
       rows.push_back({"Emulator", Emulator});
       popup(PowerList, std::move(rows), emulated() ? int(std::size(powerSetups))
                                                   : int(options.request.power), 173);

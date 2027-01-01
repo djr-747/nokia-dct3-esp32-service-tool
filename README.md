@@ -4,7 +4,7 @@ Back up a Nokia DCT3 handset, inspect its firmware and restore it over USB.
 An ESP32 connects the phone’s FBUS and MBUS pins to the Windows or Linux
 desktop. The same operations are available from the command line.
 
-**[Download 0.2.6](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/tag/v0.2.6)** · [Get started](#get-started) · [First backup](#first-backup) · [Handset library](#board-profiles-and-libraries) · [Wiring](#esp32-wiring) · [What’s new](#changelog)
+**[Download 0.2.7](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/tag/v0.2.7)** · [Get started](#get-started) · [First backup](#first-backup) · [Handset library](#board-profiles-and-libraries) · [Wiring](#esp32-wiring) · [What’s new](#changelog)
 
 [![DCT3 Flasher programming an 8210 at 67 percent, with the MCU, PPM and EEPROM map above the sector verification log](docs/images/workstation-write.png)](docs/images/workstation-write.png)
 
@@ -17,9 +17,9 @@ desktop. The same operations are available from the command line.
 
 ## Get started
 
-**Nokia 6090 (NME-3)** users can skip the bridge setup below. Download the [Windows](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/download/v0.2.6/dct3-flasher-win64.zip) or [Linux](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/download/v0.2.6/dct3-flasher-linux-x86_64.tar.gz) package, select **6090** and [open an 8 KiB EEPROM file](docs/eeprom.md#nokia-6090). No phone or ESP32 is required.
+**Nokia 6090 (NME-3)** support is experimental. Use the matching 0.2.7 host and ESP32 images for the [GM8B radio](docs/release-0.2.7.md). The loader has passed simulated tests only. You can still [check or repair an 8 KiB EEPROM file](docs/eeprom.md#nokia-6090) without a phone or ESP32.
 
-1. Download the [Windows x64](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/download/v0.2.6/dct3-flasher-win64.zip) or [Linux x86-64](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/download/v0.2.6/dct3-flasher-linux-x86_64.tar.gz) package and the matching [ESP32 images](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/download/v0.2.6/dct3-esp32.zip). Check the [release hashes](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/download/v0.2.6/SHA256SUMS) before extracting.
+1. Download the [Windows x64](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/download/v0.2.7/dct3-flasher-win64.zip) or [Linux x86-64](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/download/v0.2.7/dct3-flasher-linux-x86_64.tar.gz) package and the matching [ESP32 images](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/download/v0.2.7/dct3-esp32.zip). Check the [release hashes](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/download/v0.2.7/SHA256SUMS) before extracting.
 2. With the phone disconnected, [install the ESP32 bridge](#install-the-esp32-bridge). Start with the read-only `family.bin` for backups. Use `station.bin` when you need to write.
 3. Open `dct3-gui.exe` on Windows or `./dct3` on Linux. Select the USB port and click **Check**. Look for **DCT3 reader (read only)** or **DCT3 station**.
 4. Check the [wiring](#esp32-wiring), select the physical board under **Phone** and match **Power** to your bench. Make a [verified backup](#first-backup) before changing anything.
@@ -32,7 +32,7 @@ We tested the 6090 file tools under Wine 11.0 on Ubuntu 26.04.1 LTS. Earlier tes
 
 ### Choose the power setup
 
-The ESP32 reports the state of GPIO21. It cannot detect a battery. **Battery + relay** is the default.
+The ESP32 reports the state of GPIO21. It cannot detect a battery. **Battery + relay** is the handset default. The 6090 defaults to **Radio + button** with the charger relay off.
 
 | Power | Flash, COBBA and external EEPROM | MBUS and FBUS service |
 | --- | --- | --- |
@@ -40,6 +40,7 @@ The ESP32 reports the state of GPIO21. It cannot detect a battery. **Battery + r
 | **Dual relay** · `--power dual-relay` | GPIO21 switches the battery and charger together. The loader acknowledges completion before both supplies disconnect. | Start connects both supplies. They stay on for the whole session and disconnect at the end. |
 | **Relay only** · `--power relay-only` | Remove the battery. The relay powers all supported loader operations, including NOR programming and I²C reads and writes. | The phone can restart repeatedly. Use a battery for a steady session. |
 | **Battery + button** · `--power button` | Fit a charged battery and unplug the charger. Start with the phone off. At `WAIT` switch off or reseat the battery. Press power briefly at `ARMED`. | Switch on normally and wait for startup before choosing a service action. The relay stays off. |
+| **Radio + button** · `--power button` | 6090 only. Leave the radio off until `ARMED`. The charger relay stays off. | The radio uses its own power supply. Physical service operation remains untested. |
 
 All relay setups use GPIO21 to control the charger's positive lead. The older spelling `--power charger` selects **Relay only**. If a relay-powered identity read fails, the desktop can retry just that read after you switch on manually. [Power and recovery](docs/native.md#power-and-recovery) covers timing, retries and the supported bridge versions.
 
@@ -103,6 +104,8 @@ On supported phones the loader shows the current operation and progress on the h
 
 Clear **LCD + lights** or use `--no-lcd` to leave the display and lights off. Use `--lcd` to require display support.
 
+The 6090 service runs in the radio unit. The separate RTE-2HJ handset controls its own LCD and lights. Follow progress on the computer. The 6090 loader omits the display driver. The CLI rejects `--lcd` for this model.
+
 ## Hardware support
 
 During a normal start, BT2 identifies the flash chip and loads the service into handset RAM. The service reads the COBBA ID through HPI before it accepts a command. The host receives both IDs in the same start. The build assembles BT2 and the handset services from source in this repository.
@@ -138,7 +141,8 @@ The catalogue recognises 58 manufacturer and device IDs. Each ID contains two bi
 | ST | 29LV top | — | — | — | `002000D7` | — | — | Yes | No |
 | ST | M28W160T bottom | — | — | — | — | `00200091` | — | Yes | No |
 | ST | M28W160T top | — | — | — | `00208892` | `002088CE` `00200090` | `002088BA` `002088BC` | Yes | No |
-| Sharp | Array only | — | — | — | `00B0004A` `00B00060` `00B00061` | `00B00068` `00B000D0` `00B000E8` `00B000EA` | — | No | No |
+| Sharp | Array only | — | — | — | `00B0004A` `00B00060` `00B00061` | `00B000D0` `00B000E8` `00B000EA` | — | No | No |
+| Sharp | LH28F160BG/BGH top | — | — | — | — | `00B00068` | — | Yes | No |
 | Sharp | LH28F160BVE top | — | — | — | — | `00B00048` | — | Yes | No |
 
 ### Physical handset tests
@@ -248,7 +252,7 @@ These boards hold settings in a separate chip. A NOR dump leaves that memory out
 | 32 KiB | 8810 |
 <!-- END serial capacities -->
 
-**[Nokia 6090](docs/eeprom.md#nokia-6090)** works offline only. Select **6090** and choose **Check file** or **Repair a copy** for the 8,192-byte D601 file. The 6110 uses a different record layout at the same size.
+For the **[Nokia 6090](docs/eeprom.md#nokia-6090)** select **6090 → EEPROM**. Use **Check file** or **Repair a copy** for a saved 8,192-byte D601 file. The station can also back up and restore D601 separately from the 2 MiB NOR. The 6110 uses a different record layout at the same size.
 
 For phones with a supported loader, choose **Phone → External EEPROM**. The menu shows the chip size. Use **Back up** to save two reads. Select the backup folder or its `pair.txt` when restoring so the tool checks the handset identity. **Repair a copy** and **Provision identity offline...** work offline. Provisioning writes the handset IMEI, COBBA, security code and model-specific identity records into a new EEPROM file; see [external EEPROM](docs/eeprom.md#provision-identity-offline) for the record map and CLI example.
 
@@ -421,6 +425,12 @@ Open an issue or send a pull request with the following details.
 Remove IMEI, COBBA ID, serial numbers and personal data. Keep dumps, raw logs and backups private. To add a verified result, update [the bench ledger](native/bench.hpp), run `make ledger` and include the README change in the same pull request.
 
 ## Changelog
+
+### [0.2.7](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/tag/v0.2.7) — 1 January 2027
+
+- **Nokia 6090 (NME-3)** now uses the 2061 BT2 loader, a headless RS01 service and a separate [8 KiB D601 EEPROM service](docs/eeprom.md#nokia-6090). Progress stays on the computer. Manual start leaves the charger relay off.
+- **NOR writes** require a single matching 2 MiB device with a compiled writer. The [Sharp BG/BGH top-boot part](docs/flash-catalogue.md#nokia-6090-radio) uses ID `00B00068`. Boards that switch VPP through MCUGenOut1 require RS01 for programming.
+- **Test coverage** includes simulated ARM buses and a complete 6090 restore and readback through a simulated station. A physical GM8B radio has yet to be tested. See the [6090 station guide and test results](docs/release-0.2.7.md).
 
 ### [0.2.6](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/tag/v0.2.6) — 1 January 2027
 

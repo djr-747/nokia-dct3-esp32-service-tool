@@ -73,6 +73,8 @@ struct BoardOptions {
   FlashMap flash = FlashMap::Direct;
   bool genOut1Vpp = false;  // MAD2 pin 7 drives the external regulator enable.
   bool earlyHpi = false;  // DSP 0x0800 is at MCU 0x10000 instead of 0x11000.
+  bool fixedWindow = false;  // Only the fitted NOR capacity is supported.
+  bool chargerStart = true;  // VCHAR can signal a start to CCONT.
 };
 struct Model {
   const char* name;
@@ -107,6 +109,8 @@ struct Model {
   }
   constexpr bool invertedA21() const { return mib == 4 && board.flash == FlashMap::Linear; }
   constexpr bool vpp() const { return externalVpp; }
+  // Per-batch writers have neither the A21 mapping nor the GENOUT1 switch.
+  constexpr bool needsResidentWriter() const { return invertedA21() || board.genOut1Vpp; }
   constexpr bool compressed() const { return busc != 0 && ramKib >= 128 && config != 0; }
 };
 // Host code passes catalogue entries between translation units by address.

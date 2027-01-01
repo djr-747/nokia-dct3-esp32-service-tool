@@ -122,7 +122,7 @@ $(PAYLOAD)/$(4)$(1)$(2).bin: $(ARM)/writer_start.S $(ARM)/pup_tx.inc $(ARM)/writ
 	arm-none-eabi-objcopy -O binary -j .image $$@.elf $$@
 endef
 $(foreach m,1 2 4,$(foreach p,$(LCD_$(m)),$(eval $(call LCD_READER_RULE,$(p),$(m)))))
-$(foreach m,1 2 4,$(foreach p,$(WRITE_$(m)),\
+$(foreach m,1 2 4,$(foreach p,$(filter $(LCD_$(m)),$(WRITE_$(m))),\
   $(foreach c,$(BATCH_$(m)),$(eval $(call LCD_WRITER_RULE,$(p),$(c),BATCH,lcd)))\
   $(foreach c,$(EMU_$(m)),$(eval $(call LCD_WRITER_RULE,$(p),$(c),EMU,guestLcd,guest-)))))
 # The one-start bridge uses a single SRAM program per transaction. Keep
@@ -134,14 +134,23 @@ $(PAYLOAD)/rs-panel-%.o: $(ARM)/lcd.c $(ARM)/progress.h
 	arm-none-eabi-gcc $(RS_FLAGS) -DPANEL_$* -mthumb -c $< -o $@
 $(PAYLOAD)/rs-writer-%.o: $(ARM)/writer.c $(ARM)/board_option.h $(ARM)/nor_status.h $(ARM)/progress.h $(PAYLOAD)/crc_table.inc
 	arm-none-eabi-gcc $(RS_FLAGS) $(NOR_$*) -mthumb -c $< -o $@
+# The GM8B radio has no local display. Keep the LCD code and its CTRL3
+# power path out of both the service and the separately compiled writer.
+RS_NO_LCD := $(filter-out -DDCT3_LCD,$(RS_FLAGS))
+$(PAYLOAD)/rs-headless-%.o: $(ARM)/writer.c $(ARM)/board_option.h $(ARM)/nor_status.h $(ARM)/progress.h $(PAYLOAD)/crc_table.inc
+	arm-none-eabi-gcc $(RS_NO_LCD) $(NOR_$*) -mthumb -c $< -o $@
 define RESIDENT_RULE
 RS_$(if $(3),WRITERS,READERS) += $(PAYLOAD)/rs$(1)$(or $(3),$(2)).bin
-$(PAYLOAD)/rs$(1)$(or $(3),$(2)).bin: $(RS_DEPS) $(PAYLOAD)/rs-panel-$(1).o $(if $(3),$(PAYLOAD)/rs-writer-$(3).o)
-	arm-none-eabi-gcc $(RS_FLAGS) -DPANEL_$(1) $(HPI_$(1)) -DRESIDENT_MIB=$(2) $(SUPPLY_$(1)$(2)) $(if $(3),-DDCT3_DEVICE=0x$(3)u) -mthumb -c $$< -o $$@.o
+$(PAYLOAD)/rs$(1)$(or $(3),$(2)).bin: $(RS_DEPS) \
+    $(if $(filter-out None,$(1)),$(PAYLOAD)/rs-panel-$(1).o) \
+    $(if $(3),$(PAYLOAD)/rs-$(if $(filter None,$(1)),headless,writer)-$(3).o)
+	arm-none-eabi-gcc $(if $(filter None,$(1)),$(RS_NO_LCD),$(RS_FLAGS)) \
+	  -DPANEL_$(1) $(HPI_$(1)) -DRESIDENT_MIB=$(2) $(SUPPLY_$(1)$(2)) \
+	  $(if $(3),-DDCT3_DEVICE=0x$(3)u) -mthumb -c $$< -o $$@.o
 	arm-none-eabi-gcc $(RS_FLAGS) $(ARM)/resident_start.S $$@.o $$(filter %.o,$$^) -o $$@.elf
 	arm-none-eabi-objcopy -O binary -j .image $$@.elf $$@
 endef
-$(foreach m,1 2 4,$(foreach p,$(LCD_$(m)),$(eval $(call RESIDENT_RULE,$(p),$(m)))))
+$(foreach m,1 2 4,$(foreach p,$(READ_$(m)),$(eval $(call RESIDENT_RULE,$(p),$(m)))))
 $(foreach m,1 2 4,$(foreach p,$(WRITE_$(m)),\
   $(foreach c,$(RS_$(m)),$(eval $(call RESIDENT_RULE,$(p),$(m),$(c))))))
 # Serial EEPROM operations have their own RAM images. The read image has no

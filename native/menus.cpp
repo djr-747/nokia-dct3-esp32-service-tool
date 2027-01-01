@@ -418,7 +418,7 @@ void Desktop::selectItem(int i) {
       }
       options.request.power = powerSetups[item.v].mode;
       saveUiPreference(PowerList);
-      say(connectionHint(options.request.power));
+      say(connectionHint(options.request.power, &model()));
     }
     setFocus(PowerList);
     return;

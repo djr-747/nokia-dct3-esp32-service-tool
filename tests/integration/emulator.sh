@@ -246,10 +246,20 @@ one() {
   printf '\xff\xff\xff\xffRAW\x00\x01\xff\x00\x55\xaa\xf0\x0f\xff\xff\xff\xff' >"$d/raw.fls"
   cp "$fw" "$d/expected.fls"
   dd if="$d/raw.fls" of="$d/expected.fls" bs=1 seek="$((16#$start - 0x200000))" conv=notrunc status=none
-  "$tool" emu-flash --port "$endpoint" --stay --scope raw --start "$start" "${permission[@]}" \
-      -o "$d/readback.fls" "$d/raw.fls" >"$d/flash.log" 2>&1 || { tail -8 "$d/flash.log"; return 1; }
+  local -a change=(--scope raw --start "$start" "${permission[@]}")
+  local input="$d/raw.fls" expected="$d/expected.fls"
+  if [[ $model == 6090 ]]; then
+    # The radio checks this MCU range. Fix only the private test copy.
+    "$tool" image fix --model "$model" "$expected" -o "$d/checked.fls" --fix-checksums \
+        >"$d/checksums.log" 2>&1 || { tail -8 "$d/checksums.log"; return 1; }
+    input="$d/checked.fls"
+    expected=$input
+    change=(--scope full)
+  fi
+  "$tool" emu-flash --port "$endpoint" --stay "${change[@]}" \
+      -o "$d/readback.fls" "$input" >"$d/flash.log" 2>&1 || { tail -8 "$d/flash.log"; return 1; }
   cmp "$fw" "$d/readback.fls.before"
-  cmp "$d/expected.fls" "$d/readback.fls"
+  cmp "$expected" "$d/readback.fls"
   "$tool" verify --model "$model" --port "$endpoint" --start "$start" \
       "$d/raw.fls" >"$d/verify.log" 2>&1
   "$tool" emu-flash --port "$endpoint" --stay --scope full --no-lcd "${permission[@]}" \
@@ -323,7 +333,7 @@ one() {
   server=""
   printf 'PASS %s %s %d bytes, both directions\n' "$model" "$chip" "$size"
   # Keep evidence, discard only the successful run's firmware copies.
-  rm -f "$d"/{expected,readback,reverse}.fls "$d"/{readback,reverse}.fls.before
+  rm -f "$d"/{checked,expected,readback,reverse}.fls "$d"/{readback,reverse}.fls.before
   if [[ -d "$d/pair" ]]; then rm -f "$d/pair/A.fls" "$d/pair/B.fls"; fi
 }
 nsm3="$emu/firmware/8210/NSM-3/v5.31/Nokia 8210 NSM-3 v5.31 A (EEPROM).fls"
@@ -373,6 +383,7 @@ elif ((compressed)); then
     one 5190 008988C0 "$nsb1" A1
     one 5210 008988C4 "$nsm5" A1
     one 5510 008988C4 "$npm5" A1
+    one 6090 008988C2 "$emu/firmware/6090/NME-3/v5.13/Nokia 6090 NME-3 v5.13 A.fls" 23
     one 6110 008988C0 "$nse3" A1
     one 6130 008988C0 "$nsk3" A1
     one 6150 008988C2 "$nsm1" A1
@@ -398,6 +409,7 @@ else
   nse1="$emu/firmware/5110/NSE-1/v5.29/Nokia 5110 NSE-1 v5.29 A.fls"
   one 8210 008988C2 "$nsm3" A1
   one 8210 00898890 "$nsm3" A2
+  one 6090 00898890 "$emu/firmware/6090/NME-3/v5.13/Nokia 6090 NME-3 v5.13 A.fls" 23
   one 5110 00898892 "$nse1" A1
   one 5110 008988C0 "$nse1" A1
   one 3330 008988C4 "$nhm6" A1

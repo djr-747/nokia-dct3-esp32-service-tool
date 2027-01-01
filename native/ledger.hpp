@@ -18,7 +18,10 @@ inline std::string ledger() {
       case Family::C3: family = "C3"; break;
       case Family::B3: family = "B3"; break;
       case Family::ST: family = "M28W160T"; break;
-      case Family::Sharp: family = "LH28F160BVE"; break;
+      case Family::Sharp:
+        family = name.substr(maker.size() + 1);
+        family = family.substr(0, family.find(' '));
+        break;
       case Family::Amd: family = "29LV"; break;
       case Family::Atmel: family = "49BV"; break;
       case Family::I28F008: family = "28F008"; break;

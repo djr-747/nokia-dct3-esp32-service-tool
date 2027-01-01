@@ -455,6 +455,7 @@ struct TextPoint {
 struct Desktop {
   int w = DefaultW, h = DefaultH;
   Options options;
+  Power handsetPower = Power::BatteryRelay;
   std::string first, last, source, output, port, browserText, progress = "Ready",
                                                               lastResult = "Idle";
   std::vector<std::string> available;

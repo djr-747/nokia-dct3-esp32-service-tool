@@ -50,14 +50,14 @@ void Desktop::reviewEepromRestore(Options o) {
   o.request.overwrite = true;
   title = "Restore the entire external EEPROM?";
   body = std::string("Nokia ") + m.name + "    " + m.product + "    " + o.request.port + "    " +
-         powerName(o.request.power) + "    " + std::to_string(m.board.i2c.bytes()) + " bytes\n" +
+         powerName(o.request.power, o.request.model) + "    " + std::to_string(m.board.i2c.bytes()) + " bytes\n" +
          "Source    " + pathText(path) + "\n" +
          (review.handsetBound ? "The handset must match this backup.\n"
                               : "WARNING   Raw file. Check that it belongs to this handset.\n") +
          "WARNING   This replaces identity, settings and calibration.\n\n" +
          "Image SHA-256\n" + review.digest + "\n\n" +
          "Two matching reads will be saved before programming.\n" + pathText(o.output) +
-         "\n" + flashStartHint(o.request.power) +
+         "\n" + flashStartHint(o.request.power, o.request.model) +
          "\nKeep power connected until the full readback finishes.";
   if (!o.source.empty()) body += "\nOriginal backup    " + pathText(o.source);
   if (o.allowIdentityChange) body += "\nWARNING   The donor identity will be written.";
