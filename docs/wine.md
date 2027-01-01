@@ -2,7 +2,8 @@
 
 ## Using the Windows flasher
 
-We tested the Win64 programs only under Wine 10.0 on Ubuntu 26.04.1 LTS.
+The 6090 [offline file tests](eeprom.md#nokia-6090) used Wine 11.0 on
+Ubuntu 26.04.1 LTS. Earlier 6110 bench tests used Wine 10.0.
 Native Windows and its USB serial drivers remain untested.
 
 The project's `dct3-gui.exe` and `dct3.exe` speak the ESP32 station

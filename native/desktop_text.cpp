@@ -257,6 +257,7 @@ void Desktop::paste(std::string s) {
 }
 std::string Desktop::statusText(int part) const {
   if (!part) return progress;
+  if (part == 1 && offlineEeprom()) return "Offline EEPROM";
   if (part == 1) return port.empty() ? "No port selected" : port;
   return lastResult;
 }

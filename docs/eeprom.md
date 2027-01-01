@@ -15,6 +15,7 @@ EEPROM profile here.
 | 5110, 5130 | 2,048 | Bank and one byte | NSE-1 |
 | 5110i | 4,096 | Two bytes | NSE-2 |
 | 5190 | 4,096 | Two bytes | NSB |
+| 6090 | 8,192 | Two bytes | NME-3, offline only |
 | 6110, 6130 | 8,192 | Two bytes | NSE-3 |
 | 6190 | 8,192 | Two bytes | NSB |
 | 6150 | 16,384 | Two bytes | NSM-1 |
@@ -26,6 +27,36 @@ before opening the menu. The first entry shows its expected capacity.
 When the file picker opens, choose the backup folder or `pair.txt` to
 retain the handset association. The menu uses the same engine as the
 commands below.
+
+## Nokia 6090
+
+The GM8B radio stores its settings in an AT24C64N at D601. Use the
+**8,192-byte EEPROM file**. The 2 MiB radio flash is separate. Both
+SIM readers use the same radio settings. A 6110 file has the right
+length but a different record layout.
+
+Select **6090 (NME-3)** on the desktop. **Check file** verifies both
+checksums. **Repair a copy** saves a separate file under the output
+folder. Check the saved copy before using it. These actions are also
+under **Phone → External EEPROM**. They work without a serial port,
+ESP32 or phone. This profile cannot read or write a physical 6090.
+
+```sh
+dct3 eeprom check --model 6090 radio.bin
+dct3 eeprom repair --model 6090 radio.bin -o checked.bin
+dct3 eeprom check --model 6090 checked.bin
+```
+
+Use a new output name. Repair replaces incorrect checksums and leaves
+the rest of the file intact. It cannot recover missing or damaged data.
+
+For NME-3 5.13 A, the four-byte checksum starts at `0x003C` and the
+two-byte checksum at `0x014A`. The latter covers `0x0040` through
+`0x0149`, including the calibration bytes at `0x0074` and `0x0075`.
+
+To prepare a new virtual radio, follow the [emulator setup guide](https://github.com/djr-747/nokia-dct3-emulator/blob/16fdb80f4337c874c6e5e6b5d4e2bb09384f1275/docs/6090.md#start-the-radio).
+The stock firmware preset applies to NME-3 5.13 A. See the
+[release notes](release-0.2.6.md) for the desktop screen and tests.
 
 ## Back up and check
 
@@ -114,6 +145,7 @@ as `0x070A`. Offsets are hexadecimal byte offsets:
 | 5110i | 0018 | 0044–0223, 20 verbatim | 025C | 04A0 | 0500/0528, markers 0530/0531 |
 | 5130 | 0014 | 0020, 1 verbatim | 005C | 02A0 | — |
 | 5190 | 0014 | 0020–010F, 10 verbatim | 013C | 04A8 | — |
+| 6090 | 0014 | 0020, 1 verbatim | 005C | 0328 | — |
 | 6110 | 0014 | 0020, 1 masked | 005C | 0380 | — |
 | 6130 | 0014 | 0020, 1 masked | 005C | 03B0 | — |
 | 6150 | 0014 | 0020, 1 masked | 005C | 03CC | — |

@@ -64,8 +64,10 @@
   false, false, "",
   0x590f6520u, 256, {}},
 {"6090", "NME-3", 2, 0x00, Panel::None, 0x000000, {0x380000},
-  false, false, "Catalogue only. No verified loader configuration.",
-  0x6a0f6120u, 128, {}},
+  false, false, "Offline EEPROM only. No verified loader configuration.",
+  0x6a0f6120u, 128,
+  // GM8B_06/07 D601, AT24C64N. The handset uses a separate controller.
+  {.i2c = {8, 2, RecordMap::Nme3, 3}, .earlyHpi = true}},
 {"6110", "NSE-3", 1, 0x61, Panel::Legacy, 0x000000, {0x2c0000},
   false, false, "",
   0x6a0f6120u, 64,  // UP8T D220 is 64K x 8.

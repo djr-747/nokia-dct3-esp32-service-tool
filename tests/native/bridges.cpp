@@ -63,11 +63,15 @@ void check(const fs::path& file, bool writable) {
               !contains(bytes, guestLcdClassic00898890),
           "Unexpected LCD payload selection in " + label);
   for (auto& m : models) {
-    if (!m.config) continue;
+    const auto eeReader = eeReadFor(m), eeWriter = eeWriteFor(m);
+    if (!m.config) {
+      require(!eeReader.data && !eeWriter.data,
+              "Offline profile selected a serial EEPROM payload for " + std::string(m.name));
+      continue;
+    }
     auto r = lcdReaderFor(m);
     require(r.data && contains(bytes, View(r.data, r.size)),
             "Missing LCD reader " + std::string(m.name));
-    const auto eeReader = eeReadFor(m), eeWriter = eeWriteFor(m);
     require(bool(eeReader.data) == bool(m.board.i2c.kib) &&
                 bool(eeWriter.data) == bool(m.board.i2c.kib),
             "Wrong external EEPROM selection for " + std::string(m.name));

@@ -51,7 +51,7 @@ struct PackedWriter {
   }
 };
 // Checksum locations describe a firmware record format, not a chip size.
-enum class RecordMap : uint8_t { None, Nse1, Nse2, Nse3, Nse8, Nsm1, Nsb };
+enum class RecordMap : uint8_t { None, Nse1, Nse2, Nse3, Nse8, Nsm1, Nsb, Nme3 };
 struct SerialMemory {
   uint8_t kib = 0, scl = 0;
   RecordMap records = RecordMap::None;

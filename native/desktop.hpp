@@ -581,6 +581,8 @@ struct Desktop {
   ~Desktop();
   const Model& model() const { return *options.request.model; }
   bool emulated() const { return emulatorPort(port); }
+  bool offlineEeprom() const { return !model().config && model().board.i2c.kib; }
+  bool supports(Control id) const;
   bool lcd() const { return model().panel != Panel::None && options.request.lcd.value_or(true); }
   void paint(Canvas& canvas);
   void resize(int width, int height);

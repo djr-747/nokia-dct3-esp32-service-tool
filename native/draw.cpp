@@ -74,7 +74,8 @@ void Desktop::paint(Canvas& c) {
     if (open) p.fill(box, Navy);
     p.centre(box, menus[i], Normal, open ? White : Black);
   }
-  string heading = emu ? "D3FP/1     Emulator" : "ESP32     921600 8N1";
+  string heading = offlineEeprom() ? "Offline EEPROM" :
+                   emu ? "D3FP/1     Emulator" : "ESP32     921600 8N1";
   p.word(w - c.measure(heading, Normal) - 12, 12, heading, Normal, Deep);
   p.frame({0, 23, w, 2}, Shadow, White);
   const Control tools[] = {StoreProfiles, Open, Add, Inspect, Identify, Read, Backup,
@@ -93,8 +94,8 @@ void Desktop::paint(Canvas& c) {
   }
   p.panel({x + 3, 29, w - x - 12, 51});
 
-  p.group({8, 93, w - 16, 77}, "Connection");
-  if (!emu) {
+  p.group({8, 93, w - 16, 77}, offlineEeprom() ? "External EEPROM" : "Connection");
+  if (!offlineEeprom() && !emu) {
     const string tip = connectionHint(options.request.power);
     const int width = std::min(w - 128, c.measure(tip, Face::Small) + 10);
     p.fill({108, 85, width, 16}, Silver);
@@ -102,24 +103,34 @@ void Desktop::paint(Canvas& c) {
   }
   p.word(20, 119, "Phone");
   p.combo({73, 106, 173, 25}, Phone, string(m.name) + "    " + m.product);
-  p.word(263, 119, "Port");
-  p.input({299, 106, w - 626, 25}, Port, port, "COM or /dev/ttyUSB", false, false);
-  p.push({w - 327, 106, 20, 25}, PortList, "");
-  p.push({w - 298, 106, 75, 25}, Refresh, emu ? "Detect" : "Refresh");
-  p.push({w - 216, 106, 73, 25}, emu ? Profile : State, emu ? "Details" : "Check");
-  p.push({w - 136, 106, 116, 25}, emu ? Resume : Profile, emu ? "Run emulator" : "Phone details");
-  p.word(20, 149, "Power");
-  const auto& setup = setupOf(options.request.power);
-  const int lcdX = w - 244 - c.measure("LCD + lights", Normal);
-  p.combo({73, 136, 173, 25}, PowerList, emu ? "Emulator" : setup.label);
-  const string outputHint = emu ? "Local connection" : setup.output;
-  p.value({260, 137, lcdX - 271, 23}, outputHint, outputHint, Normal, Deep);
-  bool display = m.panel != Panel::None;
-  p.choice(lcdX, 149, display ? Lcd : Nil, "LCD + lights", lcd());
-  if (emu)
-    p.choice(w - 210, 149, Stay, "Stay in flash mode", options.stay);
-  else
-    p.push({w - 216, 137, 196, 24}, Passthrough, "Serial passthrough...    F8");
+  if (offlineEeprom()) {
+    const int step = (w - 263 - 20 + 8) / 4;
+    p.push({263, 106, step - 8, 25}, EeCheck, "Check file...");
+    p.push({263 + step, 106, step - 8, 25}, EeRepair, "Repair a copy...");
+    p.push({263 + 2 * step, 106, step - 8, 25}, EeProvision, "Provision file...");
+    p.push({263 + 3 * step, 106, step - 8, 25}, Profile, "Phone details");
+    p.word(20, 149, "Use an " + std::to_string(m.board.i2c.kib) +
+                    " KiB EEPROM file. No phone or ESP32 required. Repair saves a new copy.", Normal, Deep);
+  } else {
+    p.word(263, 119, "Port");
+    p.input({299, 106, w - 626, 25}, Port, port, "COM or /dev/ttyUSB", false, false);
+    p.push({w - 327, 106, 20, 25}, PortList, "");
+    p.push({w - 298, 106, 75, 25}, Refresh, emu ? "Detect" : "Refresh");
+    p.push({w - 216, 106, 73, 25}, emu ? Profile : State, emu ? "Details" : "Check");
+    p.push({w - 136, 106, 116, 25}, emu ? Resume : Profile, emu ? "Run emulator" : "Phone details");
+    p.word(20, 149, "Power");
+    const auto& setup = setupOf(options.request.power);
+    const int lcdX = w - 244 - c.measure("LCD + lights", Normal);
+    p.combo({73, 136, 173, 25}, PowerList, emu ? "Emulator" : setup.label);
+    const string outputHint = emu ? "Local connection" : setup.output;
+    p.value({260, 137, lcdX - 271, 23}, outputHint, outputHint, Normal, Deep);
+    bool display = m.panel != Panel::None;
+    p.choice(lcdX, 149, display ? Lcd : Nil, "LCD + lights", lcd());
+    if (emu)
+      p.choice(w - 210, 149, Stay, "Stay in flash mode", options.stay);
+    else
+      p.push({w - 216, 137, 196, 24}, Passthrough, "Serial passthrough...    F8");
+  }
 
   p.group({8, 183, w - 16, 151}, "Flash files");
   const int left = 101;
@@ -442,17 +453,24 @@ void Desktop::paintModal(Canvas& c, Modal page) {
     row("EEPROM image", EepInput, eepromForm.input,
         "Binary image or paired backup folder", false, EepInputBrowse);
     row("IMEI", EepImei, eepromForm.imei, "15 digits");
+    const bool canRead = model().config != 0;
     p.word(x, y + 12, "COBBA");
-    p.input({inputX, y, inputW - 104, 24}, EepCobba, eepromForm.cobba, "8 hex digits", true);
-    p.push({right - 96, y, 96, 24}, EepReadCobba, "Read COBBA");
+    p.input({inputX, y, inputW - (canRead ? 104 : 0), 24}, EepCobba, eepromForm.cobba,
+            "8 hex digits", true);
+    if (canRead) p.push({right - 96, y, 96, 24}, EepReadCobba, "Read COBBA");
     y += 34;
     row("Security code", EepSeccode, eepromForm.seccode, "12345");
     row("Flash CRC", EepFlashCrc, eepromForm.flashCrc, "Optional 8 hex digits");
     row("Output", EepOutput, eepromForm.output, "Automatic dct3-output/", false);
-    p.push({x, y, 150, 24}, EepReadIdentity, "Read identity");
-    p.choice(x + 165, y + 12, EepFbus, "Use FBUS", eepromForm.fbus);
-    y += 34;
-    note(x, y + 10, right, identityStartHint(options.request.power));
+    if (canRead) {
+      p.push({x, y, 150, 24}, EepReadIdentity, "Read identity");
+      p.choice(x + 165, y + 12, EepFbus, "Use FBUS", eepromForm.fbus);
+      y += 34;
+      note(x, y + 10, right, identityStartHint(options.request.power));
+    } else {
+      note(x, y + 10, right, string("Nokia ") + model().name +
+           " supports EEPROM files only. No phone connection is required.");
+    }
     note(x, y + 28, right, "Build EEPROM file saves a new image and leaves the original untouched.");
     int by = dialog.y + height - 38;
     p.push({x, by, 210, 27}, EepBuild, "Build EEPROM file", 0, Red);

@@ -580,6 +580,8 @@ bool parseImei(std::string_view input, std::string& imei14, std::string& imei15)
 
 std::array<uint8_t, 4> defaultFlashCrc(std::string_view model) {
   if (model == "5110") return {0x05, 0x4B, 0x7D, 0x89};
+  // Stock NME-3 5.13 A, as reported by the development radio on ROM4.
+  if (model == "6090") return {0x94, 0x53, 0x45, 0x0B};
   return be32(fnv1a32(model));
 }
 

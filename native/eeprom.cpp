@@ -169,6 +169,15 @@ EepromLayoutInfo eepromLayout(const Model& m) {
            .verbatimSimlock = true, .recordAreaCksum = false,
            .originalImeiOff = 0x13C, .secStateOff = 0x4A8, .secLevelOff = 0x4CF,
            .secCodeNewKey = false};
+  } else if (m.board.i2c.records == RecordMap::Nme3) {
+    // NME-3 5.13 A. Record 0702 starts at 0330, with the level at index 32.
+    // NME-3 5.13 A transfers a single pair unchanged. The 6110 has
+    // the same chip size but a different record format.
+    map.verbatimSimlock = true;
+    map.secStateOff = 0x328;
+    map.secLevelOff = 0x350;
+    map.secCodeNewKey = true;
+    map.recordAreaCksum = false;
   } else if (name == "6110") {
     map = {.flidOff = 0x14, .simlockOff = 0x20, .simlockPairs = 1,
            .verbatimSimlock = false, .recordAreaCksum = true,
@@ -290,6 +299,12 @@ EepromCheck checkEeprom(const Model& m, View data) {
   };
   const auto map = m.board.i2c.records;
   switch (map) {
+    case RecordMap::Nme3:
+      // GM8B uses a four-byte sum and includes both calibration bytes
+      // in the second sum. The 8 KiB NSE-3 layout differs in both fields.
+      record(0, 0x3c, 4);
+      record(0x40, 0x14a);
+      break;
     case RecordMap::Nse1:
     case RecordMap::Nse3:
       record(0, 0x3e);
@@ -537,6 +552,8 @@ CommandResult eepromCommand(const Options& o, const Observer& obs) {
   const bool read = action == "read", verify = action == "verify";
   const bool local = action == "check" || action == "repair" || action == "provision";
   require(read || backup || verify || restore || local, "Unknown EEPROM action");
+  require(local || m.config, std::string(m.name) +
+          " supports offline EEPROM operations only. No verified loader configuration.");
   require(o.files.size() == unsigned(!(backup || read)), "Incorrect EEPROM input count");
   if (!verify && action != "check")
     require(!o.output.empty() && !fs::exists(o.output), "Choose a new EEPROM output path");

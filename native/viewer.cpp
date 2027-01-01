@@ -353,6 +353,10 @@ MemoryView inspectMemory(const Model& m, View data, bool eeprom,
         calStart = 0x120;
         calLen = 0x124;
         break;
+      case RecordMap::Nme3:
+        calStart = 0x40;
+        calLen = 0x14A - calStart;
+        break;
       case RecordMap::Nsm1:
         calStart = 0x40;
         calLen = 0x124;
@@ -365,7 +369,7 @@ MemoryView inspectMemory(const Model& m, View data, bool eeprom,
     addField(view, cal, "Calibration/tune region", "(non-identity data)", origin, "unknown",
              calStart, calLen, "calibration/tune/unknown bytes; not editable as identity");
     for (const auto& r : check.records)
-      if (r.offset == 0x3E || r.offset == 0x164 || r.offset == 0x11C)
+      if (r.offset == 0x3E || r.offset == 0x164 || r.offset == 0x11C || r.offset == 0x14A)
         addField(view, cal, "Calibration/tune checksum @ 0x" + hex(r.offset, 4),
                  hex(r.stored, 2 * r.width), "derived",
                  checksumStatus(r.stored == r.expected), r.offset, r.width,

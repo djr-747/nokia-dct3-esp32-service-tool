@@ -290,7 +290,7 @@ std::string norBenchModels(const Chip& c) {
   return names;
 }
 std::string profileStatus(const Model& m) {
-  if (!m.config) return "Catalogue only";
+  if (!m.config) return m.board.i2c.kib ? "Offline EEPROM only" : "Catalogue only";
   if (m.vpp()) return "Read only - external VPP";
   if (m.dualBankRisk) return "Read only - check chip count";
   std::string ids;

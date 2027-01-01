@@ -177,10 +177,10 @@ std::string apiImages(const fs::path& base) {
 std::string serialImages(const fs::path& base, bool write) {
   const std::string prefix = write ? "eeWrite" : "eeRead";
   std::string data, select = "inline dct3::RamImage " + prefix +
-                             "For(const dct3::Model& m){\nif(!m.board.i2c.kib) return {};\n";
+                             "For(const dct3::Model& m){\nif(!m.config || !m.board.i2c.kib) return {};\n";
   std::set<Panel> seen;
   for (const auto& m : models) {
-    if (!m.board.i2c.kib || !seen.insert(m.panel).second) continue;
+    if (!m.config || !m.board.i2c.kib || !seen.insert(m.panel).second) continue;
     const auto style = panelName(m.panel), name = prefix + style;
     const auto code = readFile(base / (name + ".bin"));
     require(code.size() > 512 && code.size() <= 8192 && !(code.size() % 4) &&

@@ -111,7 +111,7 @@ struct Skin {
     push({r.x + r.w - 23, r.y + 6, 17, 17}, Cancel, "x", -1);
   }
   bool active(Control id) const {
-    if (id == Nil) return false;
+    if (id == Nil || !d.supports(id)) return false;
     if (id == Stop) return d.busy && !d.stopping;
     if (id == ReleasePower)
       return d.busy && d.powerPrompt == PowerPrompt::ReleaseAfterReset && !d.releasePower;

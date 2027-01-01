@@ -111,6 +111,7 @@ KNK container (16-byte little-endian KNOK header plus flat flash bytes)
   knk export --start HEX [--full] FILE -o FILE  Wrap a flat image; full must use 200000
 
 External I2C EEPROM (select a board with --model M)
+  Nokia 6090 (NME-3) uses an 8192-byte file. Only offline commands are available.
   eeprom view    FILE|DIR [--cobba HEX] [--msid HEX]
                                                  Decode record map, identity, SIMlock and checksums
   eeprom diff    A B [--recipe ID --store DIR] [--cobba HEX] [--msid HEX]

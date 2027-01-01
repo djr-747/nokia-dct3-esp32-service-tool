@@ -108,9 +108,31 @@ void externalEeprom(const fs::path& dir) {
   check(modelOf("2100").board.supply == modelOf("3610").board.supply &&
             modelOf("5210").board.supply == Supply::Ramp54,
         "2100, 3610 and 5210 share the 5.4 V supply ramp");
-  check(count == 10 && modelOf("5110").board.i2c.banked() &&
+  check(count == 11 && modelOf("5110").board.i2c.banked() &&
             modelOf("6110").board.i2c.bytes() == 8192 && modelOf("3210").board.i2c.scl == 3 &&
             !modelOf("5510").board.i2c.kib, "External EEPROM profile sizes and clock pins");
+  const auto& car = modelOf("6090");
+  const auto& chip6090 = car.board.i2c;
+  {
+    const std::array<uint8_t, 4> serial{0x00, 0x60, 0x90, 0x42};
+    const std::array<uint8_t, 4> stock{0x94, 0x53, 0x45, 0x0B};
+    const auto board = buildIdentity(car, "490154206090013", View(serial));
+    check(board.flashCrc == stock, "6090 uses the NME-3 5.13 A flash CRC");
+  }
+  check(!car.config && !car.apiRecovery() && chip6090.bytes() == 8192 && !chip6090.banked() &&
+            chip6090.scl == 2 && chip6090.writeControl == 3 &&
+            chip6090.records == RecordMap::Nme3 && profileStatus(car) == "Offline EEPROM only",
+        "GM8B has an offline D601 profile and no qualified loader");
+  Bytes nme3(chip6090.bytes(), 1);
+  nme3[0x74] = 7;
+  nme3[0x75] = 9;
+  const auto sums = checkEeprom(car, nme3);
+  check(sums.records.size() == 2 && sums.records[0].offset == 0x3c &&
+            sums.records[0].width == 4 && sums.records[1].offset == 0x14a &&
+            sums.records[1].width == 2 && be(sums.corrected, 0x3c, 4) == 60 &&
+            be(sums.corrected, 0x14a, 2) == 266 + 6 + 8 &&
+            sums.corrected[0x11e] == 1 && sums.corrected[0x11f] == 1,
+        "NME-3 uses its own sum width, range and calibration coverage");
   const auto& up8t = modelOf("6110").board;
   check(up8t.genOut1Vpp && up8t.i2c.scl == 2 && up8t.i2c.writeControl == 3 &&
             up8t.link == LinkPreset::Slow && !modelOf("6110").compressed(),
@@ -190,6 +212,12 @@ void externalEeprom(const fs::path& dir) {
     }
     throw Error("Unexpected access to an unapproved EEPROM");
   };
+  auto offline = parse({"eeprom", "read", "--model", "6090", "--port", "absent",
+                        "-o", pathText(dir / "no-hardware.bin")});
+  for (const auto* action : {"read", "backup", "verify", "restore", "refresh"}) {
+    offline.eepromAction = action;
+    refuseBeforePort(offline, "offline EEPROM operations only");
+  }
   for (const auto& invalid : {source, rescue}) {
     auto guarded = parse({"eeprom", "restore", "--model", "5110", "--port", "absent",
                           "--overwrite-eeprom", "--confirm", hash(known), "--base", pathText(invalid),
@@ -226,6 +254,7 @@ void externalEeprom(const fs::path& dir) {
         {"5110i", 0x18, 0x44, 0x25C, 0x500, 0x528, 0x530, 0x531, 0x4A0, 20, true, false},
         {"5130", 0x14, 0x20, 0x5C, 0, 0, 0, 0, 0x2A0, 1, true, true},
         {"5190", 0x14, 0x20, 0x13C, 0, 0, 0, 0, 0x4A8, 10, true, false},
+        {"6090", 0x14, 0x20, 0x5C, 0, 0, 0, 0, 0x328, 1, true, true},
         {"6110", 0x14, 0x20, 0x5C, 0, 0, 0, 0, 0x380, 1, false, true},
         {"6130", 0x14, 0x20, 0x5C, 0, 0, 0, 0, 0x3B0, 1, false, true},
         {"6150", 0x14, 0x20, 0x5C, 0, 0, 0, 0, 0x3CC, 1, false, false},

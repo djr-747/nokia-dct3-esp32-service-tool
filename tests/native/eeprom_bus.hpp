@@ -221,8 +221,10 @@ void runSerial(const Model& m, bool writing, EeFault fault = EeFault::None, bool
 void testSerialEeprom() {
   unsigned count = 0;
   for (const auto& m : models) {
-    if (!m.board.i2c.kib) {
-      require(!eeReadFor(m).data && !eeWriteFor(m).data, "Unexpected serial EEPROM service");
+    // A file layout alone (6090) must never select a physical EEPROM service.
+    if (!m.config || !m.board.i2c.kib) {
+      require(!eeReadFor(m).data && !eeWriteFor(m).data,
+              "Unexpected serial EEPROM service for " + std::string(m.name));
       continue;
     }
     runSerial(m, false);

@@ -1,4 +1,4 @@
-# DCT3 Flasher 0.2.5
+# DCT3 Flasher 0.2.6
 
 The Linux and Windows desktops share a C++20 programming engine with the
 CLI. The flasher uses the MAD2 boot ROM. It works without a stock firmware
@@ -1135,7 +1135,8 @@ evidence about its contents. It cannot prove which silicon is present.
 | Native emulator | RAM transfers on 5110, 8210, 3330 and 5510 with 1, 2 and 4 MiB Intel top-boot B3 and C3. LCD tests on 30 profiles. |
 | 3210 | NOR reads and backups only. The external VPP circuit has yet to be built. The station has no support for it and rejects NOR writes before the first batch. |
 | 7110, dual devices | Possible second flash. Physical writes disabled. Separate bank mapping is required for a second ID. |
-| 6090 and other chips | 6090 lacks a loader configuration. Other entries may only support array reads or offline planning. |
+| 6090 (NME-3) | [Offline checks and repairs](eeprom.md#nokia-6090) for 8 KiB D601 files. No physical loader. |
+| Other chips | Some entries only support array reads or offline planning. |
 
 Do not infer other handset compatibility from the catalogue. The
 [protocol measurements](protocol.md) refer to the original NSM-3 setup.
@@ -1197,9 +1198,10 @@ make check-native
 
 The Windows target cross-compiles on Linux with a 64-bit MinGW-w64
 toolchain supporting C++ threads. The CLI binary can also open the
-desktop. The GUI binary selects the Windows subsystem. Testing of both
-executables was limited to Wine 10.0 on Ubuntu 26.04.1 LTS. The GUI
-identified a physical 6110, completed a fast write with loader CRC checks
+desktop. The GUI binary selects the Windows subsystem. Both executables
+handled 6090 file repairs under Wine 11.0 on Ubuntu 26.04.1 LTS. In earlier
+tests under Wine 10.0, the GUI identified a physical 6110, completed a fast
+write with loader CRC checks
 and read its 8 KiB EEPROM. The [bench ledger](../README.md#physical-handset-tests)
 distinguishes that run from the full Linux readback. The serial test
 suite uses simulated handsets. Native Windows and its USB serial drivers

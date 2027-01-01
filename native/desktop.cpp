@@ -87,7 +87,9 @@ Desktop::Desktop(const Options& o) : options(o) {
     say(std::string("Could not load preferences. ") + e.what(), Red);
   }
   say(std::string(Version) +
-          (emulated() ? "    Local emulator    D3FP/1" : "    ESP32 service cable    921600 8N1"),
+          (offlineEeprom() ? "    Offline EEPROM files"
+                           : emulated() ? "    Local emulator    D3FP/1"
+                                        : "    ESP32 service cable    921600 8N1"),
       Blue);
   say(std::string("Nokia ") + m.name + "  /  " + m.product + "    " + std::to_string(m.mib) +
       " MiB    " + range(Base, m.end()));
@@ -99,7 +101,9 @@ Desktop::Desktop(const Options& o) : options(o) {
   if (!options.files.empty()) {
     advise();
     perform(Inspect);
-  } else
+  } else if (offlineEeprom())
+    say("Ready. Choose Check file to verify the EEPROM checksums.", Good);
+  else
     say("Ready. Choose Identify to check the phone or Open to inspect an image.", Good);
 }
 Desktop::~Desktop() {
@@ -291,7 +295,38 @@ void Desktop::perform(Control id, int value) {
     }
   }
 }
+// Apply the same profile restrictions to buttons, menus and keyboard shortcuts.
+bool Desktop::supports(Control id) const {
+  switch (id) {
+    case EeRead:
+    case EeBackup:
+    case EeVerify:
+    case EeRestore:
+    case EepReadCobba:
+    case EepReadIdentity:
+    case EepFbus:
+      return model().config != 0;
+    case Identify:
+    case Read:
+    case Backup:
+    case Write:
+    case Verify:
+    case Preflight:
+    case State:
+    case Refresh:
+    case Passthrough:
+    case Service:
+    case WakePhone:
+    case PowerOffPhone:
+    case Emulator:
+    case Resume:
+      return !offlineEeprom();
+    default:
+      return true;
+  }
+}
 void Desktop::doAction(Control id, int value) {
+  if (!supports(id)) return;
   switch (id) {
     case RecoveryMode:
       options.recovery = !options.recovery;
@@ -332,6 +367,12 @@ void Desktop::doAction(Control id, int value) {
         return;
       }
       const auto size = std::to_string(chip.kib) + " KiB";
+      if (!model().config) {
+        popup(SerialMemoryMenu, {{"Check " + size + " file checksums...", EeCheck},
+                                 {"Repair a copy...", EeRepair},
+                                 {"Provision identity offline...", EeProvision}}, 0, 260);
+        return;
+      }
       popup(SerialMemoryMenu, {{"Back up " + size + " twice", EeBackup},
                                {"Read " + size + " once", EeRead},
                                {"Check file checksums...", EeCheck},
@@ -646,6 +687,18 @@ void Desktop::doAction(Control id, int value) {
       logFromEnd = 0;
       return;
     case Help:
+      if (offlineEeprom()) {
+        alert("External EEPROM files",
+              std::string("Nokia ") + model().name + "    " + model().product + "\n\n"
+              "1   Keep the original " + std::to_string(model().board.i2c.kib) +
+              " KiB EEPROM file as your backup.\n"
+              "2   Choose Check file to check the stored checksums.\n"
+              "3   Repair a copy writes a new file and keeps your original.\n"
+              "4   Check the saved copy before using it.\n\n"
+              "This profile works offline. No phone or ESP32 is needed.\n"
+              "A checksum repair cannot recover missing or damaged data.");
+        return;
+      }
       alert("Quick start",
             "1   Select the physical phone model and ESP32 port. Check tests the cable.\n"
             "2   Match Power to your cable and battery. The ESP32 cannot detect a battery.\n"

@@ -4,7 +4,7 @@ Back up a Nokia DCT3 handset, inspect its firmware and restore it over USB.
 An ESP32 connects the phone’s FBUS and MBUS pins to the Windows or Linux
 desktop. The same operations are available from the command line.
 
-**[Download 0.2.5](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/tag/v0.2.5)** · [Get started](#get-started) · [First backup](#first-backup) · [Handset library](#board-profiles-and-libraries) · [Wiring](#esp32-wiring) · [What’s new](#changelog)
+**[Download 0.2.6](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/tag/v0.2.6)** · [Get started](#get-started) · [First backup](#first-backup) · [Handset library](#board-profiles-and-libraries) · [Wiring](#esp32-wiring) · [What’s new](#changelog)
 
 [![DCT3 Flasher programming an 8210 at 67 percent, with the MCU, PPM and EEPROM map above the sector verification log](docs/images/workstation-write.png)](docs/images/workstation-write.png)
 
@@ -17,7 +17,9 @@ desktop. The same operations are available from the command line.
 
 ## Get started
 
-1. Download the [Windows x64](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/download/v0.2.5/dct3-flasher-win64.zip) or [Linux x86-64](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/download/v0.2.5/dct3-flasher-linux-x86_64.tar.gz) package and the matching [ESP32 images](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/download/v0.2.5/dct3-esp32.zip). Check the [release hashes](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/download/v0.2.5/SHA256SUMS) before extracting.
+**Nokia 6090 (NME-3)** users can skip the bridge setup below. Download the [Windows](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/download/v0.2.6/dct3-flasher-win64.zip) or [Linux](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/download/v0.2.6/dct3-flasher-linux-x86_64.tar.gz) package, select **6090** and [open an 8 KiB EEPROM file](docs/eeprom.md#nokia-6090). No phone or ESP32 is required.
+
+1. Download the [Windows x64](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/download/v0.2.6/dct3-flasher-win64.zip) or [Linux x86-64](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/download/v0.2.6/dct3-flasher-linux-x86_64.tar.gz) package and the matching [ESP32 images](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/download/v0.2.6/dct3-esp32.zip). Check the [release hashes](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/download/v0.2.6/SHA256SUMS) before extracting.
 2. With the phone disconnected, [install the ESP32 bridge](#install-the-esp32-bridge). Start with the read-only `family.bin` for backups. Use `station.bin` when you need to write.
 3. Open `dct3-gui.exe` on Windows or `./dct3` on Linux. Select the USB port and click **Check**. Look for **DCT3 reader (read only)** or **DCT3 station**.
 4. Check the [wiring](#esp32-wiring), select the physical board under **Phone** and match **Power** to your bench. Make a [verified backup](#first-backup) before changing anything.
@@ -26,7 +28,7 @@ desktop. The same operations are available from the command line.
 
 > **IMEI and identity records.** Changing an IMEI may be illegal in many jurisdictions. This program is released to support device repair and restoration, including restoring the correct IMEI and identity records in flash or I²C EEPROM. What you do with this software is between you and God.
 
-We tested the Windows build under Wine 10.0 on Ubuntu 26.04.1 LTS, including identifying and programming a physical 6110. Native Windows and its USB serial drivers still need testing.
+We tested the 6090 file tools under Wine 11.0 on Ubuntu 26.04.1 LTS. Earlier tests under Wine 10.0 included identifying and programming a physical 6110. Native Windows and its USB serial drivers still need testing.
 
 ### Choose the power setup
 
@@ -157,7 +159,7 @@ On 26 December 2026, the **8210 with Intel 008988C2** ran 8210 v5.31 pack A and 
 
 In a separate **6110 test under Wine**, the Windows GUI completed a fast write. The loader confirmed all 53 batches by CRC. This run omitted full NOR readback. The subsequent 8 KiB I²C read matched the repaired EEPROM file byte for byte. The 52-batch restore in the table used Linux and included full NOR readback.
 
-The catalogue includes per-part sector maps and source-built writers for the legacy NOR families listed above. Array-only entries supply a name and capacity when the handset returns the ID. Some parts may need a different ID command. Recognition alone provides no evidence of a successful hardware read or write. The station also checks ASIC support, capacity, bank count and board power control. The 7110 needs a confirmed bank map. The 6090 has no qualified bootstrap configuration. The new writers are source-built and emulator/Unicorn-verified; they are not additions to the physical handset table.
+The catalogue includes per-part sector maps and source-built writers for the legacy NOR families listed above. Array-only entries supply a name and capacity when the handset returns the ID. Some parts may need a different ID command. Recognition alone provides no evidence of a successful hardware read or write. The station also checks ASIC support, capacity, bank count and board power control. The 7110 needs a confirmed bank map. The 6090 supports [offline EEPROM work](docs/eeprom.md#nokia-6090) and has no qualified bootstrap configuration. The new writers are source-built and emulator/Unicorn-verified; they are not additions to the physical handset table.
 
 > **Nokia 3210** — You can read and back up the NOR flash. Erasing and programming the NOR require an external programming voltage (VPP). We haven’t built the VPP circuit or added support for it to the tool. The charger relay only switches handset power.
 
@@ -241,12 +243,14 @@ These boards hold settings in a separate chip. A NOR dump leaves that memory out
 | --- | --- |
 | 2 KiB | 5110, 5130 |
 | 4 KiB | 5110i, 5190 |
-| 8 KiB | 6110, 6130, 6190 |
+| 8 KiB | 6090, 6110, 6130, 6190 |
 | 16 KiB | 3210, 6150 |
 | 32 KiB | 8810 |
 <!-- END serial capacities -->
 
-In the desktop, choose **Phone → External EEPROM…**. The menu shows the chip size. Use **Back up** to save two reads. Select the backup folder or its `pair.txt` when restoring so the tool checks the handset identity. **Repair a copy** and **Provision identity offline...** work offline. Provisioning writes the handset IMEI, COBBA, security code and model-specific identity records into a new EEPROM file; see [external EEPROM](docs/eeprom.md#provision-identity-offline) for the record map and CLI example.
+**[Nokia 6090](docs/eeprom.md#nokia-6090)** works offline only. Select **6090** and choose **Check file** or **Repair a copy** for the 8,192-byte D601 file. The 6110 uses a different record layout at the same size.
+
+For phones with a supported loader, choose **Phone → External EEPROM**. The menu shows the chip size. Use **Back up** to save two reads. Select the backup folder or its `pair.txt` when restoring so the tool checks the handset identity. **Repair a copy** and **Provision identity offline...** work offline. Provisioning writes the handset IMEI, COBBA, security code and model-specific identity records into a new EEPROM file; see [external EEPROM](docs/eeprom.md#provision-identity-offline) for the record map and CLI example.
 
 To back up a 6110 and check its records offline, run
 
@@ -418,6 +422,13 @@ Remove IMEI, COBBA ID, serial numbers and personal data. Keep dumps, raw logs an
 
 ## Changelog
 
+### [0.2.6](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/tag/v0.2.6) — 1 January 2027
+
+- **[Nokia 6090 EEPROM files](docs/eeprom.md#nokia-6090)** can be checked, compared and repaired on Linux and Windows. Repairs preserve the original and write a new file.
+- **6090 desktop controls** give direct access to the file tools and disable unavailable station commands. The CLI also supports preparing a virtual NME-3 5.13 A radio for the [DCT3 emulator](https://github.com/djr-747/nokia-dct3-emulator/blob/16fdb80f4337c874c6e5e6b5d4e2bb09384f1275/docs/6090.md#start-the-radio).
+
+See the [6090 walkthrough and test results](docs/release-0.2.6.md). This release does not add a physical 6090 loader.
+
 ### [0.2.5](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/tag/v0.2.5) — 27 December 2026
 
 - **Wake from charging.** Choose [Phone → Wake from charging (FBUS)](#waking-a-charging-phone) to start a charging phone without pressing the power button or patching its firmware.
@@ -479,7 +490,7 @@ See the [0.2 release notes](docs/release-0.2.md) and [handset test results](#phy
 
 ## Source and releases
 
-Keep phone images, device identifiers, EEPROM backups and acquisition logs outside Git. The build writes generated files to `build/` and local packages to `dist/`. Run `make source` to archive the committed source at HEAD. From a clean checkout, `make release` builds and checks the source archive, both desktop packages, the ESP32 images and `dist/SHA256SUMS`. Use `make check-release` to verify the existing packages against that checkout. See the [release notes](docs/release-0.2.5.md) and [build guide](docs/native.md#release-files).
+Keep phone images, device identifiers, EEPROM backups and acquisition logs outside Git. The build writes generated files to `build/` and local packages to `dist/`. Run `make source` to archive the committed source at HEAD. From a clean checkout, `make release` builds and checks the source archive, both desktop packages, the ESP32 images and `dist/SHA256SUMS`. Use `make check-release` to verify the existing packages against that checkout. See the [release notes](docs/release-0.2.6.md) and [build guide](docs/native.md#release-files).
 
 ## Credits
 

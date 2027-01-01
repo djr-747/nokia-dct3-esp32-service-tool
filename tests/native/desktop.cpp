@@ -1740,6 +1740,12 @@ void test(const fs::path& dir) {
                   }), "Serial EEPROM offered on NOR-only model");
       continue;
     }
+    if (!m.config) {
+      require(app.items.size() == 3 && app.items.front().title.find("8 KiB") != std::string::npos &&
+                  app.items[0].id == EeCheck && app.items[1].id == EeRepair &&
+                  app.items[2].id == EeProvision, "NME-3 menu must offer only offline actions");
+      continue;
+    }
     require(app.items.size() == 7 && app.items.front().title.find(
                 std::to_string(m.board.i2c.kib) + " KiB") != std::string::npos,
             "Wrong menu capacity");
@@ -1790,6 +1796,90 @@ void test(const fs::path& dir) {
     app.perform(Cancel);
     require(!app.busy && app.approved.approval.empty() && app.modal == Modal::Closed,
             "Cancel retained EEPROM write approval");
+  }
+}
+
+void testCarEeprom(const fs::path& dir) {
+  Options options;
+  const auto& m = modelOf("6090");
+  options.request.model = &m;
+  options.output = dir;
+  Desktop app(options);
+  app.port.clear();
+
+  TestCanvas canvas;
+  auto has = [&](Control id) {
+    return std::any_of(app.controls.begin(), app.controls.end(),
+                       [id](const Hit& h) { return h.id == id; });
+  };
+  app.resize(MinW, MinH);
+  app.paint(canvas);
+  require(has(Phone) && has(EeCheck) && has(EeRepair) && has(EeProvision) &&
+              !has(Port) && !has(Identify) && !has(Read) && !has(Backup) && !has(Write) &&
+              !has(Verify) && !has(Passthrough) && app.offlineEeprom(),
+          "6090 must show file actions instead of station controls");
+  for (Control id : {Identify, Read, Backup, Write, Verify, Preflight, Passthrough, Service}) {
+    app.perform(id);
+    require(!app.busy && app.modal == Modal::Closed && app.lastResult != "Error",
+            "6090 accepted an unsupported station shortcut");
+  }
+  app.perform(Menu, 1);
+  auto enabled = [&](Control id) {
+    return std::any_of(app.items.begin(), app.items.end(),
+                       [id](const Item& item) { return item.id == id && item.enabled; });
+  };
+  require(enabled(SerialMemoryMenu) && !enabled(Identify) && !enabled(Service),
+          "6090 phone menu must keep file operations available");
+  app.perform(Cancel);
+  auto choosePhone = [&](std::string_view name) {
+    app.perform(Phone);
+    auto row = std::find_if(app.items.begin(), app.items.end(),
+                            [&](const Item& item) { return name == models[item.v].name; });
+    require(row != app.items.end(), "Missing phone profile");
+    app.perform(Choice, int(row - app.items.begin()));
+  };
+  choosePhone("6110");
+  app.paint(canvas);
+  require(has(Port) && has(Identify) && has(Read) && has(Backup) && !has(EeCheck),
+          "Switching from 6090 to 6110 must restore the station controls");
+  choosePhone("6090");
+  app.perform(EeCheck);
+  require(app.modal == Modal::Browser && app.owner == EeCheck, "6090 file button did not open");
+  app.perform(Cancel);
+
+  // A same-size 6110 repair would alter a different pair of bytes.
+  Bytes image(m.board.i2c.bytes());
+  for (unsigned i = 0; i < image.size(); ++i) image[i] = uint8_t(13 * i + 7);
+  const auto valid = checkEeprom(m, image).corrected;
+  auto damaged = valid;
+  damaged[0x3c] ^= 1;
+  damaged[0x14b] ^= 1;
+  const auto input = dir / "d601.bin";
+  saveNew(input, damaged);
+  selectInput(app, EeRepair, input);
+  finishOffline(app);
+  fs::path copy;
+  for (const auto& file : fs::directory_iterator(dir / "6090-NME-3_unassigned")) {
+    if (!file.path().filename().string().ends_with("_EEPROM-repair.bin")) continue;
+    require(copy.empty(), "Repair should produce exactly one D601 file");
+    copy = file.path();
+  }
+  require(!copy.empty() && readFile(copy) == valid && readFile(input) == damaged,
+          "6090 repair must correct both sums in a new copy");
+  selectInput(app, EeCheck, copy);
+  finishOffline(app);
+
+  openMemory(app);
+  pick(app, EeProvision);
+  app.paint(canvas);
+  require(app.modal == Modal::EepromProvision && !app.busy, "6090 offline form missing");
+  require(has(EepInputBrowse) && has(EepCobba) && has(EepBuild) &&
+              !has(EepReadCobba) && !has(EepReadIdentity) && !has(EepFbus),
+          "6090 file dialog must not offer physical reads");
+  for (Control id : {EepReadCobba, EepReadIdentity, EepFbus, EeRead, EeBackup, EeVerify, EeRestore}) {
+    app.perform(id);
+    require(!app.busy && !app.eepromForm.fbus && app.modal == Modal::EepromProvision,
+            "6090 file dialog accepted an inactive hardware action");
   }
 }
 
@@ -2541,6 +2631,7 @@ int main() {
     test(dir);
     testChecksumPrompt(dir);
     testProvisionIdentity();
+    testCarEeprom(dir);
     testEepromProvision(dir);
     testWorkspace(dir);
     testModelProfiles();

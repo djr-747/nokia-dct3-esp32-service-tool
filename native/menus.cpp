@@ -65,6 +65,7 @@ void Desktop::chooseMenu(int i) {
     if (item.id == Lcd) item.enabled = model().panel != Panel::None;
     if (item.id == Stop) item.enabled = busy && !stopping;
     if (item.id == Resume) item.enabled = emulated();
+    if (!supports(item.id)) item.enabled = false;
   }
   popup(Menu, std::move(commands), 0, 256);
 }
