@@ -16,19 +16,23 @@ Windows    Open dct3-gui.exe or run dct3.exe --help in a console.
 
 Nokia 6090 radio
 ----------------
-Select 6090 (NME-3), then EEPROM. Check file and Repair a copy work
-without an ESP32 or phone. Use an 8,192-byte D601 image. Keep the
-original. A 6110 image has the same size but a different layout.
+Select 6090 (NME-3), then EEPROM. Choose "Check file checksums" or
+"Repair a copy" without an ESP32 or phone. Use an 8,192-byte D601
+image. Keep the original. The 6110 layout differs at the same size.
 
     dct3 eeprom check --model 6090 radio.bin
     dct3 eeprom repair --model 6090 radio.bin -o checked.bin
     dct3 eeprom check --model 6090 checked.bin
 
-Station support is experimental. Tests used simulated buses. The radio
-uses the 2061 bootstrap. Radio + button leaves the charger relay off.
-Watch progress on the computer. The loader leaves the handset display
-and lights alone. Back up the 2 MiB flash and D601 separately. NOR
-writes require station.bin and a matching writer for the detected ID.
+Station support is experimental. We have yet to test a physical 6090.
+Use Radio + button (the default for this model) with the radio's own
+supply. The charger relay stays off. Wait for ARMED before starting the
+radio. Watch progress on the computer. The 2061 loader leaves the
+handset display and lights alone.
+
+Back up the 2 MiB flash and D601 separately with family.bin. A NOR
+write requires station.bin and a matching writer for the detected ID.
+The 5110, 6090, 6110 and 6150 require RS01 for NOR programming.
 
 Connect a supported handset
 ---------------------------

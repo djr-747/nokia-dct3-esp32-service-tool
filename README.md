@@ -28,7 +28,7 @@ desktop. The same operations are available from the command line.
 
 > **IMEI and identity records.** Changing an IMEI may be illegal in many jurisdictions. This program is released to support device repair and restoration, including restoring the correct IMEI and identity records in flash or I²C EEPROM. What you do with this software is between you and God.
 
-We tested the 6090 file tools under Wine 11.0 on Ubuntu 26.04.1 LTS. Earlier tests under Wine 10.0 included identifying and programming a physical 6110. Native Windows and its USB serial drivers still need testing.
+We tested the 6090 file tools and simulated station under Wine 11.0 on Ubuntu 26.04.1 LTS. Earlier tests under Wine 10.0 included identifying and programming a physical 6110. Native Windows and its USB serial drivers still need testing.
 
 ### Choose the power setup
 
@@ -163,7 +163,9 @@ On 26 December 2026, the **8210 with Intel 008988C2** ran 8210 v5.31 pack A and 
 
 In a separate **6110 test under Wine**, the Windows GUI completed a fast write. The loader confirmed all 53 batches by CRC. This run omitted full NOR readback. The subsequent 8 KiB I²C read matched the repaired EEPROM file byte for byte. The 52-batch restore in the table used Linux and included full NOR readback.
 
-The catalogue includes per-part sector maps and source-built writers for the legacy NOR families listed above. Array-only entries supply a name and capacity when the handset returns the ID. Some parts may need a different ID command. Recognition alone provides no evidence of a successful hardware read or write. The station also checks ASIC support, capacity, bank count and board power control. The 7110 needs a confirmed bank map. The 6090 supports [offline EEPROM work](docs/eeprom.md#nokia-6090) and has no qualified bootstrap configuration. The new writers are source-built and emulator/Unicorn-verified; they are not additions to the physical handset table.
+The catalogue includes per-part sector maps and source-built writers for the legacy NOR families listed above. Array-only entries supply a name and capacity when the handset returns the ID. Some parts may need a different ID command. Recognition alone provides no evidence of a successful hardware read or write. The station also checks ASIC support, capacity, bank count and board power control. The 7110 needs a confirmed bank map. The physical handset table lists completed bench tests only.
+
+The [6090 radio](docs/flash-catalogue.md#nokia-6090-radio) uses 2061 BT2. Its RS01 service can program one matching 2 MiB chip. The [8 KiB EEPROM](docs/eeprom.md#nokia-6090) has a separate service. Both passed simulated tests. We have yet to test a physical 6090.
 
 > **Nokia 3210** — You can read and back up the NOR flash. Erasing and programming the NOR require an external programming voltage (VPP). We haven’t built the VPP circuit or added support for it to the tool. The charger relay only switches handset power.
 
@@ -252,7 +254,7 @@ These boards hold settings in a separate chip. A NOR dump leaves that memory out
 | 32 KiB | 8810 |
 <!-- END serial capacities -->
 
-For the **[Nokia 6090](docs/eeprom.md#nokia-6090)** select **6090 → EEPROM**. Use **Check file** or **Repair a copy** for a saved 8,192-byte D601 file. The station can also back up and restore D601 separately from the 2 MiB NOR. The 6110 uses a different record layout at the same size.
+For the **[Nokia 6090](docs/eeprom.md#nokia-6090)** select **6090 → EEPROM**. Use **Check file checksums** or **Repair a copy** for a saved 8,192-byte D601 file. The station can also back up and restore D601 separately from the 2 MiB NOR. The 6110 uses a different record layout at the same size.
 
 For phones with a supported loader, choose **Phone → External EEPROM**. The menu shows the chip size. Use **Back up** to save two reads. Select the backup folder or its `pair.txt` when restoring so the tool checks the handset identity. **Repair a copy** and **Provision identity offline...** work offline. Provisioning writes the handset IMEI, COBBA, security code and model-specific identity records into a new EEPROM file; see [external EEPROM](docs/eeprom.md#provision-identity-offline) for the record map and CLI example.
 
@@ -429,7 +431,7 @@ Remove IMEI, COBBA ID, serial numbers and personal data. Keep dumps, raw logs an
 ### [0.2.7](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/tag/v0.2.7) — 1 January 2027
 
 - **Nokia 6090 (NME-3)** now uses the 2061 BT2 loader, a headless RS01 service and a separate [8 KiB D601 EEPROM service](docs/eeprom.md#nokia-6090). Progress stays on the computer. Manual start leaves the charger relay off.
-- **NOR writes** require a single matching 2 MiB device with a compiled writer. The [Sharp BG/BGH top-boot part](docs/flash-catalogue.md#nokia-6090-radio) uses ID `00B00068`. Boards that switch VPP through MCUGenOut1 require RS01 for programming.
+- **6090 NOR writes** require a single matching 2 MiB device with a compiled writer. The [Sharp BG/BGH top-boot part](docs/flash-catalogue.md#nokia-6090-radio) uses ID `00B00068`. The 5110, 6090, 6110 and 6150 switch VPP through MCUGenOut1 and require RS01 for programming.
 - **Test coverage** includes simulated ARM buses and a complete 6090 restore and readback through a simulated station. A physical GM8B radio has yet to be tested. See the [6090 station guide and test results](docs/release-0.2.7.md).
 
 ### [0.2.6](https://github.com/djr-747/nokia-dct3-esp32-service-tool/releases/tag/v0.2.6) — 1 January 2027

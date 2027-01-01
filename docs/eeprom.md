@@ -36,7 +36,7 @@ SIM readers use the same radio settings. A 6110 file has the right
 length but a different record layout.
 
 Select **6090 (NME-3) → EEPROM** or **Phone → External EEPROM**.
-**Check file** verifies both checksums. **Repair a copy** saves a
+**Check file checksums** checks both stored sums. **Repair a copy** saves a
 separate file under the output folder. Check the saved copy before
 using it. Both actions work without a serial port, ESP32 or phone.
 
